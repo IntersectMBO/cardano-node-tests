@@ -11,6 +11,7 @@
   const SVG = "http://www.w3.org/2000/svg";
 
   let data = null;
+  let runMetadata = new Map();
   let days = 30;
   let kind = "all";
   let source = "all";
@@ -48,12 +49,8 @@
 
   // A testrun is a name plus its source: a local "nightly" is not the CI "nightly".
   const keyOf = (e) => `${e.name}|${e.source}`;
-  function typeOf(name) {
-    const t = data.test_runs.find((r) => r.name === name);
-    return t ? t.type : "regression";
-  }
-  const isRelease = (name) => data.test_runs.some((r) => r.name === name && r.release);
-  const kindMatch = (e) => kind === "all" || typeOf(e.name) === kind;
+  const typeOf = (key) => runMetadata.get(key)?.type ?? "regression";
+  const kindMatch = (e) => kind === "all" || typeOf(keyOf(e)) === kind;
   const sourceMatch = (e) => source === "all" || e.source === source;
   const filterMatch = (e) => kindMatch(e) && sourceMatch(e) && (!only || keyOf(e) === only);
 
@@ -85,8 +82,8 @@
     return step;
   }
 
-  function empty(svg) {
-    svg.appendChild(svgEl("text", { class: "empty", x: W / 2, y: H / 2, "text-anchor": "middle" }, "No runs in this window"));
+  function empty(svg, message = "No runs in this window") {
+    svg.appendChild(svgEl("text", { class: "empty", x: W / 2, y: H / 2, "text-anchor": "middle" }, message));
   }
 
   function bars(container, rows, series, unit) {
@@ -116,7 +113,7 @@
     const vals = rows.map((r) => r[key]).filter((v) => v !== null);
     if (!vals.length) {
       axes(svg, rows, 0, 1);
-      empty(svg);
+      empty(svg, opts.emptyMessage);
       container.replaceChildren(svg);
       return;
     }
@@ -140,17 +137,18 @@
 
   function typeCell(e, steps) {
     const c = h("td");
-    const t = typeOf(e.name);
+    const key = keyOf(e);
+    const t = typeOf(key);
     c.append(h("span", `tag t-${t}`, TYPE_LABELS[t] || t));
     if (steps > 1) c.append(h("span", "steps", `${steps} steps`));
     if (e.source === "local") c.append(h("span", "tag local", "Local"));
-    else if (isRelease(e.name)) c.append(h("span", "tag release", "Release"));
+    else if (e.release === true) c.append(h("span", "tag release", "Release"));
     return c;
   }
 
-  function noRows(cols) {
+  function noRows(cols, message = "No runs in this window") {
     const tr = h("tr");
-    const c = h("td", "none", "No runs in this window");
+    const c = h("td", "none", message);
     c.colSpan = cols;
     tr.append(c);
     return [tr];
@@ -159,29 +157,41 @@
   function renderRunList(windowDaily) {
     const counts = new Map();
     for (const d of windowDaily) {
-      if (kindMatch(d) && sourceMatch(d)) counts.set(keyOf(d), (counts.get(keyOf(d)) || 0) + d.runs);
+      if (!kindMatch(d) || !sourceMatch(d)) continue;
+      const key = keyOf(d);
+      const group = counts.get(key) || { runs: 0, release: true };
+      group.runs += d.runs;
+      group.release = group.release && d.release === true;
+      counts.set(key, group);
     }
     if (only && !counts.has(only)) only = null;
-    const total = [...counts.values()].reduce((s, n) => s + n, 0);
+    const total = [...counts.values()].reduce((s, group) => s + group.runs, 0);
     const split = (key) => { const i = key.lastIndexOf("|"); return { name: key.slice(0, i), source: key.slice(i + 1) }; };
-    const order = (k) => { const e = split(k); return [e.source === "local", isRelease(e.name), e.name]; };
+    const order = (k) => { const e = split(k); return [e.source === "local", counts.get(k).release, e.name]; };
     const keys = [...counts.keys()].sort((a, b) => {
       const x = order(a);
       const y = order(b);
       return (x[0] - y[0]) || (x[1] - y[1]) || x[2].localeCompare(y[2]);
     });
-    const items = [["All test runs", null, total, null], ...keys.map((k) => [split(k).name, k, counts.get(k), split(k)])];
-    byId("runlist").replaceChildren(...items.map(([label, value, n, e]) => {
+    const items = [["All test runs", null, total, null], ...keys.map((k) => [split(k).name, k, counts.get(k).runs, split(k)])];
+    const list = byId("runlist");
+    const active = document.activeElement;
+    const focusedKey = list.contains(active) ? active.dataset.runKey : undefined;
+    let focusedButton;
+    list.replaceChildren(...items.map(([label, value, n, e]) => {
       const li = h("li");
       const b = h("button");
       b.type = "button";
+      b.dataset.runKey = value ?? "";
+      if (b.dataset.runKey === focusedKey) focusedButton = b;
       b.setAttribute("aria-pressed", String(only === value));
-      const kindCls = e ? (e.source === "local" ? "kind local" : `kind ${typeOf(e.name)}`) : "kind";
+      const kindCls = e ? (e.source === "local" ? "kind local" : `kind ${typeOf(value)}`) : "kind";
       b.append(h("span", kindCls), h("span", "nm", e && e.source === "local" ? `${label} (local)` : label), h("span", "ct", fmt(n)));
       b.addEventListener("click", () => { only = value; render(); });
       li.append(b);
       return li;
     }));
+    if (focusedKey !== undefined) (focusedButton || list.querySelector("button")).focus({ preventScroll: true });
   }
 
   function renderImpact(impact) {
@@ -243,18 +253,18 @@
     }));
   }
 
-  function renderSync(start) {
+  function renderSync(inWindow, ref) {
     const panel = byId("sync");
     const sync = data.sync;
     const usable = sync && Array.isArray(sync.runs);
-    const anySync = data.test_runs.some((e) => SYNC_TYPES.includes(e.type));
-    const onlyType = only ? typeOf(only.slice(0, only.lastIndexOf("|"))) : null;
-    const hidden = !usable || !anySync || (kind !== "all" && !SYNC_TYPES.includes(kind)) || (only && !SYNC_TYPES.includes(onlyType));
+    const syncTotals = [...runMetadata.values()].filter((e) => SYNC_TYPES.includes(e.type));
+    const onlyType = only ? typeOf(only) : null;
+    const hidden = !usable || !syncTotals.length || (kind !== "all" && !SYNC_TYPES.includes(kind)) || (only && !SYNC_TYPES.includes(onlyType));
     panel.hidden = hidden;
     if (hidden) return;
     const typeOfRun = (r) => (r.kind === "dbsync" ? "db-sync" : "node-sync");
     const nameOf = (r) => `sync-${r.kind}-${r.network}`;
-    const runs = sync.runs.filter((r) => r.started.slice(0, 10) >= start && sourceMatch(r)
+    const runs = sync.runs.filter((r) => inWindow(r.started.slice(0, 10)) && sourceMatch(r)
       && (network === "all" || r.network === network)
       && (kind === "all" || typeOfRun(r) === kind)
       && (!only || keyOf({ name: nameOf(r), source: r.source }) === only));
@@ -274,18 +284,17 @@
     byId("y-mainnet-hint").textContent = [...byNetwork].map(([n, c]) => `${fmt(c)} ${n}`).join(" · ") || "no other network";
     const latestMainnet = mainnet.find((r) => r.kind === "node" && r.completed);
     byId("y-latest").textContent = latestMainnet ? dur(latestMainnet.seconds) : "–";
-    byId("y-latest-hint").textContent = latestMainnet ? `cardano-node ${latestMainnet.node || "?"} · ${latestMainnet.started.slice(0, 10)}` : "no mainnet node sync in this window";
+    byId("y-latest-hint").textContent = latestMainnet ? `cardano-node ${latestMainnet.node || "?"} · ${latestMainnet.started.slice(0, 10)}` : "no completed mainnet node sync in this window";
 
     // All-time figures under the same filters, from the per test run totals.
-    const allTime = data.test_runs.filter((e) => SYNC_TYPES.includes(e.type) && filterMatch(e)
+    const allTime = syncTotals.filter((e) => filterMatch(e)
       && (network === "all" || e.name.endsWith(`-${network}`)));
     const atSum = (list, k) => list.reduce((s, e) => s + e[k], 0);
     byId("y-runs-all").textContent = `${fmt(atSum(allTime, "runs"))} all time`;
     byId("y-time-all").textContent = `${dur(atSum(allTime, "seconds"))} all time`;
     byId("y-mainnet-all").textContent = `${fmt(atSum(allTime.filter((e) => e.name.endsWith("-mainnet")), "runs"))} all time`;
-    byId("y-latest-all").textContent = `${fmt(atSum(allTime.filter((e) => e.type === "node-sync"), "runs"))} node syncs all time`;
+    byId("y-latest-all").textContent = `${fmt(atSum(allTime.filter((e) => e.type === "node-sync"), "runs"))} node sync attempts all time`;
 
-    const ref = Date.parse(data.generated_at.slice(0, 10));
     const perDay = [];
     for (let i = days - 1; i >= 0; i -= 1) {
       const date = dateOf(ref - i * DAY_MS);
@@ -293,7 +302,7 @@
       const hours = (net) => today.filter((r) => r.network === net).reduce((s, r) => s + r.seconds, 0) / 3600;
       perDay.push({ date, mainnet: hours("mainnet"), preview: hours("preview"), preprod: hours("preprod") });
     }
-    bars(byId("chart-sync-hours"), perDay, ["mainnet", "preview", "preprod"], (k) => `${k} sync hours`);
+    bars(byId("chart-sync-hours"), perDay, ["mainnet", "preview", "preprod"], (k) => `hours spent on ${k} sync attempts`);
     const trend = mainnet.filter((r) => r.kind === "node" && r.completed).reverse().map((r) => ({ date: r.started.slice(0, 10), hours: r.seconds / 3600 }));
     line(byId("chart-sync-trend"), trend.length ? trend : [{ date: dateOf(ref), hours: null }], "hours", { cls: "lineS", dot: "endpt", area: true, zero: true });
 
@@ -309,61 +318,69 @@
     });
     byId("releases").replaceChildren(...(releases.length ? releases : [h("li", "sub", "No release runs yet")]));
     renderImpact(data.impact);
+    const hasReleaseSplit = data.daily.some((d) => typeof d.release === "boolean");
+    byId("suite-release-note").textContent = hasReleaseSplit ? "Release runs are excluded."
+      : "This feed does not separate release runs.";
   }
 
   function render() {
     if (!data) return;
-    const ref = Date.parse(data.generated_at.slice(0, 10));
+    const end = data.generated_at.slice(0, 10);
+    const ref = Date.parse(end);
     const start = dateOf(ref - (days - 1) * DAY_MS);
-    const windowDaily = data.daily.filter((d) => d.date >= start);
+    const inWindow = (date) => date >= start && date <= end;
+    const windowDaily = data.daily.filter((d) => inWindow(d.date));
     renderRunList(windowDaily);
     const daily = windowDaily.filter(filterMatch);
 
     const onlyLabel = only ? only.replace(/\|ci$/, "").replace(/\|local$/, " (local)") : null;
     byId("heading").textContent = onlyLabel || (kind === "all" ? "Cardano testing at a glance" : `${TYPE_LABELS[kind]} testing`);
     // The "What we test" cards follow the selected type, or the selected test run's type.
-    const shownType = only ? typeOf(only.slice(0, only.lastIndexOf("|"))) : kind;
+    const shownType = only ? typeOf(only) : kind;
     for (const card of document.querySelectorAll("[data-about]")) {
       card.hidden = shownType !== "all" && !card.dataset.about.split(" ").includes(shownType);
     }
     byId("subheading").textContent = `Last ${days} days · ${source === "all" ? "CI and local runs" : source === "ci" ? "CI runs" : "local runs"}`;
 
     const sum = (list, k) => list.reduce((s, d) => s + d[k], 0);
+    const runsByType = (list, type) => sum(list.filter((d) => typeOf(keyOf(d)) === type), "runs");
     const runs = sum(daily, "runs");
-    const byType = (type) => sum(daily.filter((d) => typeOf(d.name) === type), "runs");
+    const byType = (type) => runsByType(daily, type);
     const localRuns = sum(daily.filter((d) => d.source === "local"), "runs");
     byId("t-runs").textContent = fmt(runs);
     byId("t-runs-hint").textContent = `${fmt(byType("regression"))} regression · ${fmt(byType("upgrade"))} upgrade · ${fmt(byType("node-sync"))} node sync · ${fmt(byType("db-sync"))} db-sync · ${fmt(localRuns)} local`;
     byId("t-cases").textContent = fmt(sum(daily, "tests"));
     byId("t-time").textContent = dur(sum(daily, "seconds"));
 
-    const invocations = sum(daily, "invocations");
-    byId("t-cli").textContent = fmt(invocations);
-    byId("t-cli-hint").textContent = `${fmt(sum(daily, "submits"))} transactions submitted`;
-
     // All-time figures for the same filters (test type, source, test run).
-    const allTime = data.test_runs.filter(filterMatch);
+    const allTime = [...runMetadata.values()].filter(filterMatch);
     const atSum = (k) => allTime.reduce((s, t) => s + t[k], 0);
     byId("t-runs-all").textContent = `${fmt(atSum("runs"))} all time`;
     byId("t-cases-all").textContent = `${fmt(atSum("tests"))} all time`;
     byId("t-time-all").textContent = `${dur(atSum("seconds"))} all time`;
-    byId("t-cli-all").textContent = `${fmt(atSum("invocations"))} all time · ${fmt(atSum("submits"))} submitted`;
+    const upgradeOnly = (list) => shownType === "upgrade"
+      || (list.length > 0 && list.every((e) => typeOf(keyOf(e)) === "upgrade"));
+    const cliUnavailable = upgradeOnly(daily);
+    const attempts = (n) => `${fmt(n)} CLI submission attempt${n === 1 ? "" : "s"}`;
+    byId("t-cli").textContent = cliUnavailable ? "–" : fmt(sum(daily, "invocations"));
+    byId("t-cli-hint").textContent = cliUnavailable ? "Not collected" : attempts(sum(daily, "submits"));
+    byId("t-cli-all").textContent = upgradeOnly(allTime) ? "Not collected all time"
+      : `${fmt(atSum("invocations"))} recorded all time · ${attempts(atSum("submits"))}`;
 
-    const allTimeTests = atSum("tests");
-    let running = allTimeTests - sum(daily, "tests");
+    let running = atSum("tests") - sum(daily, "tests");
     const rows = [];
     for (let i = days - 1; i >= 0; i -= 1) {
       const date = dateOf(ref - i * DAY_MS);
       const today = daily.filter((d) => d.date === date);
       const tests = sum(today, "tests");
       running += tests;
-      const suiteCandidates = today.filter((d) => d.source === "ci" && typeOf(d.name) === "regression" && !isRelease(d.name) && d.runs > 0);
+      const suiteCandidates = today.filter((d) => d.source === "ci" && typeOf(keyOf(d)) === "regression" && d.release !== true && d.runs > 0);
       rows.push({
         date,
-        regression: sum(today.filter((d) => typeOf(d.name) === "regression"), "runs"),
-        upgrade: sum(today.filter((d) => typeOf(d.name) === "upgrade"), "runs"),
-        "node-sync": sum(today.filter((d) => typeOf(d.name) === "node-sync"), "runs"),
-        "db-sync": sum(today.filter((d) => typeOf(d.name) === "db-sync"), "runs"),
+        regression: runsByType(today, "regression"),
+        upgrade: runsByType(today, "upgrade"),
+        "node-sync": runsByType(today, "node-sync"),
+        "db-sync": runsByType(today, "db-sync"),
         tests,
         cumul: running,
         suite: suiteCandidates.length ? Math.max(...suiteCandidates.map((d) => d.tests / d.runs)) : null,
@@ -372,29 +389,30 @@
     bars(byId("chart-runs"), rows, ["regression", "upgrade", "node-sync", "db-sync"], (k) => `${TYPE_LABELS[k].toLowerCase()} runs`);
     bars(byId("chart-tests"), rows, ["tests"], () => "tests");
     line(byId("chart-cumul"), rows, "cumul", { cls: "lineA", dot: "endptA", area: false });
-    line(byId("chart-suite"), rows, "suite", { cls: "lineS", dot: "endpt", area: true });
+    line(byId("chart-suite"), rows, "suite", { cls: "lineS", dot: "endpt", area: true, emptyMessage: "No matching CI regression runs" });
 
     const groups = new Map();
     for (const d of daily) {
-      const g = groups.get(keyOf(d)) || { e: d, runs: 0, tests: 0, seconds: 0 };
+      const g = groups.get(keyOf(d)) || { name: d.name, source: d.source, release: true, runs: 0, tests: 0, seconds: 0 };
       g.runs += d.runs;
       g.tests += d.tests;
       g.seconds += d.seconds;
+      g.release = g.release && d.release === true;
       groups.set(keyOf(d), g);
     }
-    const lastRun = (key) => (data.test_runs.find((t) => keyOf(t) === key) || {}).last || "";
     const byName = [...groups.entries()]
-      .sort((a, b) => ((a[1].e.source === "local") - (b[1].e.source === "local")) || (isRelease(a[1].e.name) - isRelease(b[1].e.name)) || b[1].runs - a[1].runs)
+      .sort((a, b) => ((a[1].source === "local") - (b[1].source === "local")) || (a[1].release - b[1].release) || b[1].runs - a[1].runs)
       .map(([key, g]) => {
         const tr = h("tr");
-        tr.append(h("td", "", g.e.name), typeCell(g.e, 1), h("td", "num", fmt(g.runs)), h("td", "num", fmt(g.tests)),
-          h("td", "num", dur(g.seconds)), h("td", "num", fmt(g.tests / g.runs)), h("td", "mono", stamp(lastRun(key))));
+        const last = runMetadata.get(key)?.last || "";
+        tr.append(h("td", "", g.name), typeCell(g, 1), h("td", "num", fmt(g.runs)), h("td", "num", fmt(g.tests)),
+          h("td", "num", dur(g.seconds)), h("td", "num", fmt(g.tests / g.runs)), h("td", "mono", last.slice(0, 10) <= end ? stamp(last) : "–"));
         return tr;
       });
     byId("by-name").replaceChildren(...(byName.length ? byName : noRows(7)));
 
     const latest = data.latest
-      .filter((r) => r.started.slice(0, 10) >= start && filterMatch(r))
+      .filter((r) => inWindow(r.started.slice(0, 10)) && filterMatch(r))
       .slice(0, LATEST_ROWS)
       .map((r) => {
         const tr = h("tr");
@@ -403,9 +421,24 @@
           h("td", "mono", versions), h("td", "num", fmt(r.tests)), h("td", "num", dur(r.seconds)));
         return tr;
       });
-    byId("latest").replaceChildren(...(latest.length ? latest : noRows(6)));
-    renderSync(start);
-    renderUpdated();
+    const emptyLatest = runs ? "No matching runs in the recent sample" : undefined;
+    byId("latest").replaceChildren(...(latest.length ? latest : noRows(6, emptyLatest)));
+    renderSync(inWindow, ref);
+  }
+
+  function totalsThroughSnapshot(doc) {
+    // Older feeds include future days in all-time totals. Subtract them once per snapshot.
+    const end = doc.generated_at.slice(0, 10);
+    const totals = new Map(doc.test_runs.map((r) => [keyOf(r), { ...r }]));
+    for (const d of doc.daily) {
+      if (d.date <= end) continue;
+      const total = totals.get(keyOf(d));
+      if (!total) continue;
+      for (const metric of ["runs", "tests", "seconds", "invocations", "submits"]) {
+        total[metric] -= d[metric];
+      }
+    }
+    return new Map([...totals].filter(([, r]) => r.runs > 0));
   }
 
   function renderUpdated(problem) {
@@ -427,11 +460,11 @@
       const changed = !data || doc.generated_at !== data.generated_at;
       data = doc;
       if (changed) {
+        runMetadata = totalsThroughSnapshot(doc);
         renderStatic();
         render();
-      } else {
-        renderUpdated();
       }
+      renderUpdated();
     } catch (err) {
       // Keep the last good data on screen and try again on the next poll.
       renderUpdated(`could not refresh (${err.message})`);

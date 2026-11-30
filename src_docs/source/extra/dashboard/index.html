@@ -67,7 +67,7 @@
       <div class="tile"><span class="label">Test runs</span><span class="value" id="t-runs">–</span><span class="hint" id="t-runs-hint"></span><span class="hint all" id="t-runs-all"></span></div>
       <div class="tile"><span class="label">Tests executed</span><span class="value" id="t-cases">–</span><span class="hint">skipped tests not counted</span><span class="hint all" id="t-cases-all"></span></div>
       <div class="tile"><span class="label">Test time</span><span class="value" id="t-time">–</span><span class="hint">wall clock, summed</span><span class="hint all" id="t-time-all"></span></div>
-      <div class="tile"><span class="label">CLI invocations</span><span class="value" id="t-cli">–</span><span class="hint" id="t-cli-hint"></span><span class="hint all" id="t-cli-all"></span></div>
+      <div class="tile"><span class="label">Recorded CLI invocations</span><span class="value" id="t-cli">–</span><span class="hint" id="t-cli-hint"></span><span class="hint all" id="t-cli-all"></span></div>
     </section>
 
     <section class="about-tests" aria-label="What we test">
@@ -88,13 +88,13 @@
     <section class="panel" id="sync" aria-label="Sync tests" hidden>
       <div class="impact-head">
         <h2>Sync tests</h2>
-        <span class="foot">Sync time by network, and how long a mainnet sync takes per node release</span>
+        <span class="foot">Time spent on sync attempts by network, and how long completed mainnet syncs take</span>
       </div>
       <section class="tiles sync-tiles" aria-label="Sync totals">
-        <div class="tile"><span class="label">Sync runs</span><span class="value" id="y-runs">–</span><span class="hint" id="y-runs-hint"></span><span class="hint all" id="y-runs-all"></span></div>
-        <div class="tile"><span class="label">Sync time</span><span class="value" id="y-time">–</span><span class="hint" id="y-time-hint"></span><span class="hint all" id="y-time-all"></span></div>
-        <div class="tile"><span class="label">Mainnet syncs</span><span class="value" id="y-mainnet">–</span><span class="hint" id="y-mainnet-hint"></span><span class="hint all" id="y-mainnet-all"></span></div>
-        <div class="tile"><span class="label">Latest mainnet sync</span><span class="value" id="y-latest">–</span><span class="hint" id="y-latest-hint"></span><span class="hint all" id="y-latest-all"></span></div>
+        <div class="tile"><span class="label">Sync attempts</span><span class="value" id="y-runs">–</span><span class="hint" id="y-runs-hint"></span><span class="hint all" id="y-runs-all"></span></div>
+        <div class="tile"><span class="label">Sync attempt time</span><span class="value" id="y-time">–</span><span class="hint" id="y-time-hint"></span><span class="hint all" id="y-time-all"></span></div>
+        <div class="tile"><span class="label">Mainnet attempts</span><span class="value" id="y-mainnet">–</span><span class="hint" id="y-mainnet-hint"></span><span class="hint all" id="y-mainnet-all"></span></div>
+        <div class="tile"><span class="label">Latest completed mainnet sync</span><span class="value" id="y-latest">–</span><span class="hint" id="y-latest-hint"></span><span class="hint all" id="y-latest-all"></span></div>
       </section>
       <div class="ctl sync-ctl">
         <span class="ctl-label">Network</span>
@@ -107,17 +107,17 @@
       </div>
       <div class="row2 sync-charts">
         <div>
-          <h2>Sync hours per day</h2>
+          <h2>Sync attempt hours per day</h2>
           <ul class="legend" aria-hidden="true">
             <li><span class="sw mainnet"></span>Mainnet</li>
             <li><span class="sw preview"></span>Preview</li>
             <li><span class="sw preprod"></span>Preprod</li>
           </ul>
-          <div id="chart-sync-hours" role="img" aria-label="Sync hours per day, by network"></div>
+          <div id="chart-sync-hours" role="img" aria-label="Hours spent on sync attempts per day, by network"></div>
         </div>
         <div>
           <h2>Mainnet sync time per run</h2>
-          <p class="foot">Hours to sync mainnet from genesis, one point per node sync run, newest last.</p>
+          <p class="foot">Hours to sync mainnet from genesis, one point per completed node sync, newest last.</p>
           <div id="chart-sync-trend" role="img" aria-label="Mainnet sync hours per run"></div>
         </div>
       </div>
@@ -186,9 +186,9 @@
         <div id="chart-cumul" role="img" aria-label="Running total of tests executed"></div>
       </section>
       <section class="panel">
-        <h2>Size of the regression suite</h2>
-        <p class="foot">Tests per regression run, the largest run of each day. Growth means new coverage.</p>
-        <div id="chart-suite" role="img" aria-label="Tests per regression run"></div>
+        <h2>Regression tests per run</h2>
+        <p class="foot">For each day, the highest average tests per run across CI regression run names. <span id="suite-release-note"></span></p>
+        <div id="chart-suite" role="img" aria-label="Highest daily average tests per CI regression run"></div>
       </section>
     </div>
 
@@ -204,7 +204,7 @@
               <th scope="col" class="num">Tests executed</th>
               <th scope="col" class="num">Test time</th>
               <th scope="col" class="num">Tests per run</th>
-              <th scope="col">Last run (UTC)</th>
+              <th scope="col">Last step started (UTC)</th>
             </tr>
           </thead>
           <tbody id="by-name"></tbody>
@@ -213,7 +213,8 @@
     </section>
 
     <section class="panel">
-      <h2>Latest runs</h2>
+      <h2>Recent run sample</h2>
+      <p class="foot">Filters apply to a limited sample of the newest runs. Older matching runs may be absent.</p>
       <div class="table-wrap">
         <table>
           <thead>
@@ -244,8 +245,8 @@
         <div><dt>Regression</dt><dd>The system-level test suite against a local Cardano testnet, run nightly and for node releases.</dd></div>
         <div><dt>Upgrade</dt><dd>One run in three steps across a node upgrade. It counts as one run; its tests are the sum of the three steps.</dd></div>
         <div><dt>Tests executed</dt><dd>Every test that ran, in every run and step. Skipped tests are not counted.</dd></div>
-        <div><dt>CLI invocations</dt><dd>How many times the tests ran a cardano-cli command, and how many transactions they submitted.</dd></div>
-        <div><dt>Sync tests</dt><dd>One run is one full sync of a network, by the node alone or with db-sync. Its test time is the sync time. It counts in the numbers above like any other run.</dd></div>
+        <div><dt>Recorded CLI invocations</dt><dd>Counts come from CLI coverage reports. Upgrade stats do not include these counts. Submission attempts include rejected commands.</dd></div>
+        <div><dt>Sync tests</dt><dd>One run is one attempt to sync a network, by the node alone or with db-sync. Counts and total time include attempts that stop early.</dd></div>
       </dl>
       <p class="foot">CI runs come from GitHub Actions. Local runs are uploaded by developers from their own machines. The page checks for new data every 60 seconds.</p>
     </section>
