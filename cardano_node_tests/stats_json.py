@@ -175,7 +175,7 @@ def _commands(coverage_file: pl.Path | None) -> dict[str, int | float | None]:
         coverage_file: Path to `cli_coverage.json`, or None to skip.
 
     Returns:
-        The invocation count, the transactions submitted and the coverage
+        The invocation count, the transaction submission attempts and the coverage
         percentage, all None when the file is missing or empty.
     """
     empty: dict[str, int | float | None] = {"count": None, "submits": None, "coverage_pct": None}
