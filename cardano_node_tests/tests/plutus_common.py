@@ -95,17 +95,16 @@ SIGNING_KEY_GOLDEN_EXTENDED = DATA_DIR / "golden_extended.skey"
 
 @dataclasses.dataclass(frozen=True, order=True)
 class ExecutionCost:
-    """A script's integer execution budget and expected execution fee, not unit prices.
-
-    Attributes:
-        per_time: Number of execution steps consumed by the script.
-        per_space: Number of memory units consumed by the script.
-        fixed_cost: Expected script execution fee in Lovelace.
-    """
+    """A script's integer execution budget and expected execution fee, not unit prices."""
 
     per_time: int
+    """Number of execution steps consumed by the script."""
+
     per_space: int
+    """Number of memory units consumed by the script."""
+
     fixed_cost: int
+    """Expected script execution fee in Lovelace."""
 
 
 # Scripts execution cost for Txs with single UTxO input and single Plutus script
@@ -955,17 +954,16 @@ def check_plutus_costs(
 
 @dataclasses.dataclass(frozen=True, order=True)
 class CostPerUnit:
-    """Protocol prices used to convert an execution budget into a Lovelace fee.
-
-    Attributes:
-        per_time: Lovelace price per execution step, which can be fractional.
-        per_space: Lovelace price per memory unit, which can be fractional.
-        fixed_cost: Protocol's fixed transaction fee (txFeeFixed), not a script fee.
-    """
+    """Protocol prices used to convert an execution budget into a Lovelace fee."""
 
     per_time: float
+    """Lovelace price per execution step, which can be fractional."""
+
     per_space: float
+    """Lovelace price per memory unit, which can be fractional."""
+
     fixed_cost: int
+    """Protocol's fixed transaction fee (txFeeFixed), not a script fee."""
 
 
 def get_cost_per_unit(protocol_params: dict) -> CostPerUnit:
