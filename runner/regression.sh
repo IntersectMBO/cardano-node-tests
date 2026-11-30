@@ -104,6 +104,10 @@ stop_instances "$WORKDIR"
 rm -rf "${WORKDIR:?}"
 mkdir -p "$WORKDIR"
 
+if [ -n "${TESTRUN_NAME:-}" ]; then
+  printf '%s\n' "$TESTRUN_NAME" > "$WORKDIR/testrun_name.txt"
+fi
+
 export PYTHONPYCACHEPREFIX="${WORKDIR}/__pycache__"
 
 export TMPDIR="$WORKDIR/tmp"
