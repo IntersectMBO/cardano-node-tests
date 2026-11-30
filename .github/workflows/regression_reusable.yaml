@@ -91,7 +91,7 @@ env:
   CI_CLUSTER_ERA: ${{ inputs.cluster_era }}
   CI_CONSENSUS_MODE: ${{ inputs.consensus_mode }}
   CI_BYRON_CLUSTER: ${{ inputs.byron_cluster }}
-  CI_TESTRUN_NAME: ${{ inputs.testrun_name }}
+  TESTRUN_NAME: ${{ inputs.testrun_name }}
   CI_SKIP_PASSED: ${{ inputs.skip_passed }}
   SESSION_TIMEOUT: ${{ inputs.session_timeout }}
   CI_ARGS: ${{ inputs.ci_args }}
@@ -133,7 +133,7 @@ jobs:
           TCACHE_URL: ${{ secrets.TCACHE_URL }}
         run: |
           if [ -n "$TCACHE_BASIC_AUTH" ] && [ -n "$TCACHE_URL" ]; then
-            testrun_name_strip="${CI_TESTRUN_NAME//[!a-zA-Z0-9_-]/}"
+            testrun_name_strip="${TESTRUN_NAME//[!a-zA-Z0-9_-]/}"
             # The tcache is best effort - on failure the testrun just doesn't skip
             # any previously passed tests. `-f` so that an HTTP error body is not
             # handed to pytest-select as a list of test names.
@@ -265,7 +265,7 @@ jobs:
           TCACHE_URL: ${{ secrets.TCACHE_URL }}
         run: |
           if [ -n "$TCACHE_BASIC_AUTH" ] && [ -n "$TCACHE_URL" ] && [ -e run_workdir/testrun-report.xml ]; then
-            testrun_name_strip="${CI_TESTRUN_NAME//[!a-zA-Z0-9_-]/}"
+            testrun_name_strip="${TESTRUN_NAME//[!a-zA-Z0-9_-]/}"
             curl -s -X PUT --fail-with-body -u "$TCACHE_BASIC_AUTH" "${TCACHE_URL%/}/results/${testrun_name_strip}/${{ github.run_number }}/import" -F "junitxml=@run_workdir/testrun-report.xml"
           fi
       - name: Report nightly history
