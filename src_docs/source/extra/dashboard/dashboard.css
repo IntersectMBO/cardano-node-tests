@@ -179,6 +179,7 @@ td.none { color: var(--muted); text-align: center; padding: 18px; }
 .releases { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
 .releases li { display: flex; justify-content: space-between; gap: 8px; font-size: 14px; }
 .releases .sub { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+.releases .release-name { display: block; overflow-wrap: anywhere; }
 .about dl { margin: 0; display: grid; gap: 6px; font-size: 13px; }
 .about dt { font-weight: 600; }
 .about dd { margin: 0; color: var(--muted); }
