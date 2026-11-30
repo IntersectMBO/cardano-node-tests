@@ -194,7 +194,7 @@ You can fine-tune test runs using these environment variables:
 | `TEST_THREADS`        | Number of pytest workers (default: `20`).                |
 | `MONITOR_INTERVAL`    | Resource snapshot interval in seconds (default: `60`).   |
 | `ENABLE_TCACHE_STATS` | Upload testrun stats to the tcache (default: `true`).    |
-| `CI_TESTRUN_NAME`     | Name the run and mark its stats upload as a release.     |
+| `TESTRUN_NAME`        | Name the run and mark its stats upload as a release.     |
 | `TIME_DRIFT_POOL`     | Pool (1-3) for libfaketime clock skew; unset = off.      |
 | `TIME_DRIFT_SPEC`     | libfaketime `FAKETIME` string, e.g. `+0 x1.008`.         |
 | `LIBFAKETIME_PATH`    | Override path to `libfaketimeMT.so.1`.                   |

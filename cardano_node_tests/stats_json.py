@@ -68,7 +68,7 @@ def _project() -> str:
 def _scrub(name: str) -> str:
     """Keep only ASCII letters, digits, `_` and `-` in a testrun name.
 
-    The same set the workflows keep with `${CI_TESTRUN_NAME//[!a-zA-Z0-9_-]/}`,
+    The same set the workflows keep with `${TESTRUN_NAME//[!a-zA-Z0-9_-]/}`,
     without depending on the locale.
 
     Args:
@@ -86,7 +86,7 @@ def _typed_testrun_name() -> str:
     Returns:
         The scrubbed name, or an empty string when none was typed.
     """
-    return _scrub(os.environ.get("CI_TESTRUN_NAME", ""))
+    return _scrub(os.environ.get("TESTRUN_NAME", ""))
 
 
 def _identity(step: str) -> dict[str, str]:

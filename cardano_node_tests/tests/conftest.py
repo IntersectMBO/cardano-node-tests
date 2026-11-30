@@ -102,9 +102,9 @@ def _set_metadata(config: tp.Any) -> None:
     metadata["cardano-node exe"] = shutil.which("cardano-node") or ""
     metadata["cardano-submit-api exe"] = shutil.which("cardano-submit-api") or ""
 
-    testrun_name = os.environ.get("CI_TESTRUN_NAME")
+    testrun_name = os.environ.get("TESTRUN_NAME")
     if testrun_name:
-        metadata["CI_TESTRUN_NAME"] = testrun_name
+        metadata["TESTRUN_NAME"] = testrun_name
         metadata["CI_SKIP_PASSED"] = str(helpers.is_truthy_env_var("CI_SKIP_PASSED"))
 
     network_magic = configuration.NETWORK_MAGIC_LOCAL
