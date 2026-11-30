@@ -142,7 +142,7 @@
     c.append(h("span", `tag t-${t}`, TYPE_LABELS[t] || t));
     if (steps > 1) c.append(h("span", "steps", `${steps} steps`));
     if (e.source === "local") c.append(h("span", "tag local", "Local"));
-    else if (e.release === true) c.append(h("span", "tag release", "Release"));
+    if (e.release === true) c.append(h("span", "tag release", "Release"));
     return c;
   }
 
@@ -313,6 +313,7 @@
       const li = h("li");
       const left = h("span");
       left.append(h("b", "", r.version ? `cardano-node ${r.version}` : r.name));
+      if (r.version) left.append(h("span", "sub release-name", r.name));
       li.append(left, h("span", "sub", `${fmt(r.runs)} run${r.runs === 1 ? "" : "s"} · ${fmt(r.tests)} tests · ${r.last.slice(0, 10)}`));
       return li;
     });
