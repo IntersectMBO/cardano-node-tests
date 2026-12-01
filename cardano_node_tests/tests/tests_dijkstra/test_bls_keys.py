@@ -1,6 +1,7 @@
-"""Tests for generating and registering the node BLS (Leios voting) keys."""
+"""Tests for generating, hashing, and registering node BLS (Leios voting) keys."""
 
 import dataclasses
+import hashlib
 import pathlib as pl
 import re
 import typing as tp
@@ -25,7 +26,7 @@ pytestmark = pytest.mark.skipif(
 
 
 class TestBlsKeys:
-    """Tests for generating node BLS key pairs."""
+    """Tests for generating and hashing node BLS key pairs."""
 
     @allure.link(helpers.get_vcs_link())
     @pytest.mark.testnets
@@ -180,6 +181,54 @@ class TestBlsKeys:
         assert len(cert_bls_pop) == bls.POP_LEN, (
             f"Unexpected proof of possession length: {len(cert_bls_pop)}"
         )
+
+    @allure.link(helpers.get_vcs_link())
+    @pytest.mark.testnets
+    @pytest.mark.smoke
+    def test_bls_key_hash(self, cluster: clusterlib.ClusterLib):
+        """Check the BLS verification key hash across input formats and key pairs.
+
+        Compare the CLI's hex output with Blake2b-256 of the raw verification key
+        bytes. Pass the same key as a text envelope, inline hex, and inline Bech32
+        and require the same digest. Hash a second key and require a different
+        digest. Reject a VRF verification key supplied as a BLS key.
+        """
+        node_help = cluster.cli(["node", "--help"]).stdout.decode("utf-8")
+        if not re.search(r"(?m)^\s+key-hash-BLS\s", node_help):
+            pytest.skip("The CLI does not support node key-hash-BLS")
+
+        temp_template = common.get_test_id(cluster)
+        hash_cmd = ["node", "key-hash-BLS"]
+
+        # Hash the raw verification keys, without their CBOR or text envelope wrappers.
+        key_hashes = []
+        for index in range(2):
+            key_pair = cluster.g_node.gen_bls_key_pair(node_name=f"{temp_template}_{index}")
+            vkey = bls.check_envelope_key(key_file=key_pair.vkey_file, spec=bls.VKEY_SPEC)
+            expected = hashlib.blake2b(vkey, digest_size=32).hexdigest()
+            result = cluster.cli([*hash_cmd, "--verification-key-file", str(key_pair.vkey_file)])
+            assert result.stdout.decode("ascii").strip() == expected, key_pair.vkey_file
+            key_hashes.append((vkey, expected))
+
+        (vkey, expected), (_, other_hash) = key_hashes
+        assert expected != other_hash, "Different BLS key pairs returned the same hash"
+
+        # Hash the same verification key again through the inline input paths.
+        vkey_hex = vkey.hex()
+        vkey_bech32 = helpers.encode_bech32(
+            prefix=bls.VKEY_SPEC.bech32_prefix.removesuffix("1"), data=vkey_hex
+        )
+        for key_format, value in (("hex", vkey_hex), ("Bech32", vkey_bech32)):
+            result = cluster.cli([*hash_cmd, "--verification-key", value])
+            assert result.stdout.decode("ascii").strip() == expected, key_format
+
+        # A valid VRF verification key must be rejected as the wrong key type.
+        vrf_keys = cluster.g_node.gen_vrf_key_pair(node_name=temp_template)
+        with pytest.raises(clusterlib.CLIError) as excinfo:
+            cluster.cli([*hash_cmd, "--verification-key-file", str(vrf_keys.vkey_file)])
+        exc_value = str(excinfo.value)
+        with common.allow_unstable_error_messages():
+            assert "TextEnvelope type error" in exc_value, exc_value
 
 
 class TestNegativeBlsKeys:
