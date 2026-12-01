@@ -4,42 +4,54 @@ on:
   workflow_call:
     inputs:
       env-path:
+        description: "Repository-relative path to a file with additional environment variables"
         required: true
         type: string
       base_rev:
+        description: "cardano-node revision to upgrade from if no base tarball URL is provided"
         required: false
         type: string
         default: ""
       base_tar_url:
+        description: "URL of a tarball containing the base cardano-node binaries; takes precedence over base_rev"
         required: false
         type: string
         default: ""
       upgrade_rev:
+        description: "cardano-node revision to upgrade to; defaults to master"
         required: false
         type: string
         default: ""
       upgrade_cli_rev:
+        description: "cardano-cli revision to use after the upgrade; defaults to the CLI bundled with the upgrade node"
         required: false
         type: string
         default: ""
       upgrade_prot_ver:
+        description: "Target protocol version; defaults to the base version, and 12 triggers a hard fork to Dijkstra"
         required: false
         type: string
         default: ""
       byron_cluster:
+        description: "Start the test cluster in the Byron era"
         required: false
         type: boolean
         default: false
     secrets:
       CI_FAIL_MAILS:
+        description: "Recipient addresses for failure emails from scheduled runs"
         required: false
       GMAIL_USERNAME:
+        description: "Gmail account used to send failure emails"
         required: false
       GMAIL_PASSWORD:
+        description: "SMTP password for the Gmail account used to send failure emails"
         required: false
       COPILOT_GITHUB_TOKEN:
+        description: "GitHub token used by Copilot CLI to analyze test failures"
         required: false
       TCACHE_BASIC_AUTH:
+        description: "HTTP Basic Auth credentials for Tcache in username:password format"
         required: false
       TCACHE_URL:
         description: "Tcache service base URL, without an endpoint suffix"
