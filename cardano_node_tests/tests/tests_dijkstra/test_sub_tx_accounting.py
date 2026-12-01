@@ -282,9 +282,11 @@ class TestSubTransactionAtomicity:
         """Discard a child payment, registration and donation on phase-one failure.
 
         Omit a required key witness in either child position or the parent.
+        Separately, put a fully authorized output one lovelace below its
+        minimum in the later child or parent while preserving batch balance.
         Check owned inputs (including separate collateral), absent outputs and
-        an unregistered stake credential after each rejection. Then confirm
-        the fully authorized batch and deregister to refund its actual deposit.
+        an unregistered stake credential after each rejection. Then confirm the
+        fully authorized batch with exact-minimum outputs and refund the deposit.
         """
         cluster = cluster_treasury
         temp_template = common.get_test_id(cluster)
@@ -293,6 +295,7 @@ class TestSubTransactionAtomicity:
         balances_lovelace = [clusterlib.calculate_utxos_balance(ins) for ins in inputs]
         deposit_lovelace = cluster.g_query.get_address_deposit()
         donation_lovelace = 100_000
+        fee_lovelace = 500_000
         assert not cluster.g_query.get_stake_addr_info(stake_address.address)
         cert = cluster.g_stake_address.gen_stake_addr_registration_cert(
             addr_name=f"{temp_template}_register",
@@ -316,61 +319,85 @@ class TestSubTransactionAtomicity:
             tx_files=clusterlib.TxFiles(certificate_files=[cert]),
             treasury_donation=donation_lovelace,
         )
-        valid_child = sub_tx_utils.build_child(
-            cluster=cluster,
-            name=f"{temp_template}_valid_child",
-            txins=inputs[1],
-            txouts=[clusterlib.TxOut(address=second.address, amount=balances_lovelace[1])],
-            signing_keys=[second.skey_file],
-        )
-        missing_child = sub_tx_utils.build_child(
-            cluster=cluster,
-            name=f"{temp_template}_missing_child",
-            txins=inputs[1],
-            txouts=[clusterlib.TxOut(address=second.address, amount=balances_lovelace[1])],
-            signing_keys=[],
-        )
+        # Move the missing lovelace to change so only the minimum-output rule is violated.
+        recipient_output = clusterlib.TxOut(address=recipient.address, amount=2_000_000)
+        minimum_lovelace = cluster.g_transaction.calculate_min_req_utxo(
+            txouts=[recipient_output]
+        ).value
+        children_by_fault = {}
+        for fault, amount_lovelace, keys in (
+            ("valid", minimum_lovelace, [second.skey_file]),
+            ("missing_witness", minimum_lovelace, []),
+            ("small_output", minimum_lovelace - 1, [second.skey_file]),
+        ):
+            children_by_fault[fault] = sub_tx_utils.build_child(
+                cluster=cluster,
+                name=f"{temp_template}_{fault}_child",
+                txins=inputs[1],
+                txouts=[
+                    dataclasses.replace(recipient_output, amount=amount_lovelace),
+                    clusterlib.TxOut(
+                        address=second.address, amount=balances_lovelace[1] - amount_lovelace
+                    ),
+                ],
+                signing_keys=keys,
+            )
 
-        for name in ("first_child", "last_child", "parent", "authorized"):
-            children = [state_child, valid_child]
-            if name in ("first_child", "last_child"):
-                children = [state_child, missing_child]
-                if name == "first_child":
-                    children.reverse()
+        valid_child = children_by_fault["valid"]
+        missing_child = children_by_fault["missing_witness"]
+        small_child = children_by_fault["small_output"]
+        for name, children in (
+            ("first_child_witness", [missing_child, state_child]),
+            ("last_child_witness", [state_child, missing_child]),
+            ("parent_witness", [state_child, valid_child]),
+            ("last_child_output", [state_child, small_child]),
+            ("parent_output", [state_child, valid_child]),
+            ("authorized", [state_child, valid_child]),
+        ):
+            amount_lovelace = minimum_lovelace - int(name == "parent_output")
+            parent_outputs = [
+                dataclasses.replace(recipient_output, amount=amount_lovelace),
+                clusterlib.TxOut(
+                    address=sponsor.address,
+                    amount=balances_lovelace[2] - fee_lovelace - amount_lovelace,
+                ),
+            ]
 
             # Separate collateral proves a phase-one failure cannot charge it either.
-            output = cluster.g_transaction.build_raw_tx(
-                src_address=sponsor.address,
-                tx_name=f"{temp_template}_{name}",
+            output, signed = sub_tx_utils.build_parent(
+                cluster=cluster,
+                name=f"{temp_template}_{name}",
+                sponsor=sponsor,
                 txins=inputs[2],
-                txouts=[
-                    clusterlib.TxOut(address=sponsor.address, amount=balances_lovelace[2] - 500_000)
-                ],
-                collateral_txins=inputs[3],
-                sub_transaction_files=[c.signed_file for c in children],
-                fee=500_000,
-            )
-            signed = cluster.g_transaction.sign_tx(
-                tx_body_file=output.out_file,
-                tx_name=f"{temp_template}_{name}",
-                signing_key_files=[collateral.skey_file]
-                if name == "parent"
+                txouts=parent_outputs,
+                children=children,
+                collateral_inputs=inputs[3],
+                fee_lovelace=fee_lovelace,
+                signing_keys=[collateral.skey_file]
+                if name == "parent_witness"
                 else [sponsor.skey_file, collateral.skey_file],
             )
             if name != "authorized":
+                expected_error = (
+                    "OutputTooSmallUTxO"
+                    if name.endswith("_output")
+                    else "MissingVKeyWitnessesUTXOW"
+                )
                 with subtests.test(failure=name):
                     with pytest.raises(clusterlib.CLIError) as excinfo:
                         cluster.g_transaction.submit_tx_bare(tx_file=signed)
                     exc_value = str(excinfo.value)
                     with common.allow_unstable_error_messages():
-                        assert "MissingVKeyWitnessesUTXOW" in exc_value, exc_value
+                        assert expected_error in exc_value, exc_value
 
                 assert (
                     cluster.g_query.get_utxo(address=[a.address for a in atomicity_addrs]) == before
                 )
                 assert not cluster.g_query.get_stake_addr_info(stake_address.address)
                 assert not cluster.g_query.get_utxo(tx_raw_output=output)
-                assert not cluster.g_query.get_utxo(txin=[f"{c.txid}#0" for c in children])
+                assert not cluster.g_query.get_utxo(
+                    txin=[f"{c.txid}#{ix}" for c in children for ix in range(c.output.txouts_count)]
+                )
                 continue
 
             # Successful control establishes that deposit and donation are correctly funded.
@@ -382,9 +409,9 @@ class TestSubTransactionAtomicity:
                     sub_tx_utils.check_child_outputs(cluster=cluster, child=child)
                 assert not cluster.g_query.get_utxo(utxo=[*inputs[0], *inputs[1], *inputs[2]])
                 assert cluster.g_query.get_utxo(utxo=inputs[3]) == inputs[3]
-                assert [u.amount for u in cluster.g_query.get_utxo(tx_raw_output=output)] == [
-                    balances_lovelace[2] - 500_000
-                ]
+                assert sorted(
+                    (u.address, u.amount) for u in cluster.g_query.get_utxo(tx_raw_output=output)
+                ) == sorted((t.address, t.amount) for t in parent_outputs)
                 node_consistency.check_tx_on_all_nodes(cluster_obj=cluster, tx_raw_output=output)
                 dbsync_utils.check_tx(cluster_obj=cluster, tx_raw_output=output)
             finally:
