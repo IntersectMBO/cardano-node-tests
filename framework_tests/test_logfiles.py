@@ -83,6 +83,249 @@ class TestLogCursor:
         assert not errors
         assert not list(tmp_path.glob(".*.offset"))
 
+    @pytest.mark.parametrize("intermediate_mtime", [100, 200])
+    def test_closing_cursor_across_rotation(self, tmp_path: pl.Path, intermediate_mtime: int):
+        """Read through a rotated closing cursor and leave later lines for the next scan."""
+        logfile = tmp_path / "node.stdout"
+        logfile.write_text("old\n", encoding="utf-8")
+        searches = logfiles.init_searches([logfile])
+        with logfile.open("a", encoding="utf-8") as out:
+            out.write("before rotation\n")
+        logfile.rename(tmp_path / "node.stdout.3")
+        logfile.write_text("between rotations\n", encoding="utf-8")
+        logfile.rename(tmp_path / "node.stdout.2")
+        logfile.write_text("before cutoff\n", encoding="utf-8")
+        ends = logfiles.init_searches([logfile])
+        with logfile.open("a", encoding="utf-8") as out:
+            out.write("after cutoff\n")
+        logfile.rename(tmp_path / "node.stdout.1")
+        logfile.write_text("after rotation\n", encoding="utf-8")
+        # Neither equal timestamps nor a backward clock step may hide a rotation.
+        for path in tmp_path.glob("node.stdout*"):
+            os.utime(path, (100, 100))
+        os.utime(tmp_path / "node.stdout.2", (intermediate_mtime, intermediate_mtime))
+
+        errors: dict[pl.Path, str] = {}
+        assert logfiles.search_lines_round(
+            searches=searches, ends=ends, regex="old|before|between|after", log_errors=errors
+        ) == {logfile: ["before rotation", "between rotations", "before cutoff"]}
+        assert searches[logfile] == ends[logfile]
+        assert logfiles.search_lines_round(
+            searches=searches, regex="old|before|after", log_errors=errors
+        ) == {logfile: ["after cutoff", "after rotation"]}
+        assert not errors
+
+    def test_numbered_live_log_cutoff(self, tmp_path: pl.Path):
+        """Read the backup before the live file even when the live name ends in a number."""
+        logfile = tmp_path / "node.2"
+        logfile.write_text("old\n", encoding="utf-8")
+        searches = logfiles.init_searches([logfile])
+        with logfile.open("a", encoding="utf-8") as out:
+            out.write("before rotation\n")
+        logfile.rename(tmp_path / "node.2.1")
+        logfile.write_text("after rotation\n", encoding="utf-8")
+        (tmp_path / "node.2.other.1").write_text("unrelated\n", encoding="utf-8")
+        ends = logfiles.init_searches([logfile])
+
+        errors: dict[pl.Path, str] = {}
+        assert logfiles.search_lines_round(
+            searches=searches, ends=ends, regex=".", log_errors=errors
+        ) == {logfile: ["before rotation", "after rotation"]}
+        assert not errors
+
+    def test_cutoff_without_opening_inode(self, tmp_path: pl.Path):
+        """Stop at the closing inode even if the newer file has an earlier mtime."""
+        logfile = tmp_path / "node.stdout"
+        logfile.write_text("before cutoff\n", encoding="utf-8")
+        end = logfiles.init_searches([logfile])[logfile]
+        rotated = logfile.rename(tmp_path / "node.stdout.1")
+        logfile.write_text("after cutoff\n", encoding="utf-8")
+        os.utime(rotated, (200, 200))
+        os.utime(logfile, (100, 100))
+
+        assert logfiles.find_msgs_in_logs(
+            logfile=logfile, regex="cutoff", seek_offset=0, timestamp=0, end=end
+        ) == ["before cutoff"]
+
+    @pytest.mark.parametrize("rotate_cutoff", [False, True])
+    def test_json_line_across_rotation_and_cutoff(self, tmp_path: pl.Path, rotate_cutoff: bool):
+        """Match split records only after the next file completes the line."""
+        logfile = tmp_path / "node.stdout"
+        logfile.write_text("old\n", encoding="utf-8")
+        searches = logfiles.init_searches([logfile])
+        with logfile.open("a", encoding="utf-8") as out:
+            out.write('{"kind":"VoteAcquired"')
+        rotated = logfile.rename(tmp_path / "node.stdout.1")
+        logfile.write_text(',"seat":', encoding="utf-8")
+        ends = logfiles.init_searches([logfile])
+        errors: dict[pl.Path, str] = {}
+        assert logfiles.search_lines_round(
+            searches=searches,
+            ends=ends,
+            regex="VoteAcquired",
+            log_errors=errors,
+            join_rotated_lines=True,
+        ) == {logfile: []}
+        assert searches[logfile].inode == rotated.stat().st_ino
+        assert searches[logfile].seek_offset == len(b"old\n")
+        if rotate_cutoff:
+            rotated.rename(tmp_path / "node.stdout.2")
+            cutoff_file = logfile.rename(rotated)
+            os.utime(cutoff_file, (100, 100))
+        with logfile.open("a", encoding="utf-8") as out:
+            out.write("0}\n")
+        assert logfiles.search_lines_round(
+            searches=searches, regex="VoteAcquired", log_errors=errors, join_rotated_lines=True
+        ) == {logfile: ['{"kind":"VoteAcquired","seat":0}']}
+        assert not errors
+
+    @pytest.mark.parametrize("before_rotation", ["", '"seat":0,'])
+    def test_joined_scan_opens_inside_split_record(self, tmp_path: pl.Path, before_rotation: str):
+        """Discard the whole opening record even when its newline is in the next file."""
+        logfile = tmp_path / "node.stdout"
+        logfile.write_text("old\n{", encoding="utf-8")
+        searches = logfiles.init_searches([logfile])
+        opening = logfiles.get_log_position(logfile)
+        with logfile.open("a", encoding="utf-8") as out:
+            out.write(before_rotation)
+        logfile.rename(tmp_path / "node.stdout.1")
+        logfile.write_text('"kind":"VoteAcquired"', encoding="utf-8")
+
+        errors: dict[pl.Path, str] = {}
+        assert logfiles.search_lines_round(
+            searches=searches, regex="VoteAcquired", log_errors=errors, join_rotated_lines=True
+        ) == {logfile: []}
+        assert (searches[logfile].seek_offset, searches[logfile].inode) == opening[:2]
+
+        next_vote = '{"kind":"VoteAcquired","seat":1}'
+        with logfile.open("a", encoding="utf-8") as out:
+            out.write(f"}}\n{next_vote}\n")
+        assert logfiles.search_lines_round(
+            searches=searches, regex="VoteAcquired", log_errors=errors, join_rotated_lines=True
+        ) == {logfile: [next_vote]}
+        assert not errors
+
+    def test_unbounded_joined_scan_keeps_partial_line(self, tmp_path: pl.Path):
+        """Resume an unfinished record at the start of its line on the next poll."""
+        logfile = tmp_path / "node.stdout"
+        logfile.write_text("old\n", encoding="utf-8")
+        searches = logfiles.init_searches([logfile])
+        with logfile.open("a", encoding="utf-8") as out:
+            out.write('{"kind":"VoteAcquired"')
+
+        errors: dict[pl.Path, str] = {}
+        assert logfiles.search_lines_round(
+            searches=searches, regex="VoteAcquired", log_errors=errors, join_rotated_lines=True
+        ) == {logfile: []}
+        assert searches[logfile].seek_offset == len(b"old\n")
+
+        with logfile.open("a", encoding="utf-8") as out:
+            out.write("}\n")
+        assert logfiles.search_lines_round(
+            searches=searches, regex="VoteAcquired", log_errors=errors, join_rotated_lines=True
+        ) == {logfile: ['{"kind":"VoteAcquired"}']}
+        assert not errors
+
+    @pytest.mark.parametrize("backup_tail", ["{", "previous record\n"])
+    def test_joined_scan_cursor_after_rotation(self, tmp_path: pl.Path, backup_tail: str):
+        """At byte zero, discard a continuation but retain a record that starts there."""
+        logfile = tmp_path / "node.stdout"
+        logfile.write_text(backup_tail, encoding="utf-8")
+        logfile.rename(tmp_path / "node.stdout.1")
+        logfile.touch()
+        searches = logfiles.init_searches([logfile])
+        errors: dict[pl.Path, str] = {}
+
+        assert logfiles.search_lines_round(
+            searches=searches, regex="VoteAcquired", log_errors=errors, join_rotated_lines=True
+        ) == {logfile: []}
+        assert searches[logfile].seek_offset == 0
+
+        vote = '{"kind":"VoteAcquired","seat":1}'
+        continuation = '"kind":"VoteAcquired","seat":0}\n' if backup_tail == "{" else ""
+        logfile.write_text(f"{continuation}{vote}\n", encoding="utf-8")
+        assert logfiles.search_lines_round(
+            searches=searches, regex="VoteAcquired", log_errors=errors, join_rotated_lines=True
+        ) == {logfile: [vote]}
+        assert not errors
+
+    @pytest.mark.parametrize("move_after_snapshot", [False, True])
+    def test_joined_scan_retries_during_rollover(
+        self, tmp_path: pl.Path, monkeypatch: pytest.MonkeyPatch, move_after_snapshot: bool
+    ):
+        """Retry when the preceding rotation moves but the live inode has not moved yet."""
+        logfile = tmp_path / "node.stdout"
+        backup = tmp_path / "node.stdout.1"
+        older_backup = tmp_path / "node.stdout.2"
+        backup.write_text("{", encoding="utf-8")
+        logfile.touch()
+        searches = logfiles.init_searches([logfile])
+        logfile.write_text('"kind":"VoteAcquired","seat":0}\n', encoding="utf-8")
+        vote = '{"kind":"VoteAcquired","seat":1}'
+
+        def finish_rollover(_delay: float) -> None:
+            logfile.rename(backup)
+            logfile.write_text(f"{vote}\n", encoding="utf-8")
+
+        monkeypatch.setattr(logfiles.time, "sleep", finish_rollover)
+        if move_after_snapshot:
+            take_snapshot = logfiles._log_rotation_snapshot
+
+            def snapshot_then_move(
+                path: pl.Path, *, numbered_order: bool
+            ) -> list[logfiles.RotableLog]:
+                snapshot = take_snapshot(path, numbered_order=numbered_order)
+                if not older_backup.exists():
+                    backup.rename(older_backup)
+                return snapshot
+
+            monkeypatch.setattr(logfiles, "_log_rotation_snapshot", snapshot_then_move)
+        else:
+            backup.rename(older_backup)
+
+        errors: dict[pl.Path, str] = {}
+        assert logfiles.search_lines_round(
+            searches=searches, regex="VoteAcquired", log_errors=errors, join_rotated_lines=True
+        ) == {logfile: [vote]}
+        assert not errors
+
+    def test_closing_cursor_in_partial_line(self, tmp_path: pl.Path):
+        """Resume from the start of a line that was incomplete at cutoff."""
+        logfile = tmp_path / "node.stdout"
+        logfile.write_text("old\n", encoding="utf-8")
+        searches = logfiles.init_searches([logfile])
+        with logfile.open("a", encoding="utf-8") as out:
+            out.write("first\npartial")
+        ends = logfiles.init_searches([logfile])
+        with logfile.open("a", encoding="utf-8") as out:
+            out.write(" line\n")
+
+        errors: dict[pl.Path, str] = {}
+        assert logfiles.search_lines_round(
+            searches=searches, ends=ends, regex="first|partial", log_errors=errors
+        ) == {logfile: ["first"]}
+        assert searches[logfile].seek_offset == len(b"old\nfirst\n")
+        assert logfiles.search_lines_round(
+            searches=searches, regex="first|partial", log_errors=errors
+        ) == {logfile: ["partial line"]}
+        assert not errors
+
+    def test_cursor_capture_during_rotation(
+        self, tmp_path: pl.Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """Retry cursor capture after a rotation has briefly removed the live path."""
+        logfile = tmp_path / "node.stdout"
+        logfile.write_text("old\n", encoding="utf-8")
+        logfile.rename(tmp_path / "node.stdout.1")
+
+        def reopen_log(_delay: float) -> None:
+            logfile.write_text("new\n", encoding="utf-8")
+
+        monkeypatch.setattr(logfiles.time, "sleep", reopen_log)
+        cursor = logfiles.init_searches([logfile])[logfile]
+        assert cursor.inode == logfile.stat().st_ino
+        assert cursor.seek_offset == len(b"new\n")
+
     def test_rotation(self, tmp_path: pl.Path):
         """Follow the old inode after rotation and include the new live file."""
         logfile = tmp_path / "node.stdout"

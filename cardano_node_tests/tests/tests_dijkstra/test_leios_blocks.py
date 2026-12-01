@@ -23,12 +23,15 @@ certificate into the ledger.
 import dataclasses
 import datetime
 import fractions
+import functools
+import itertools
 import json
 import logging
 import pathlib as pl
 import re
 import time
 import typing as tp
+from collections import Counter
 
 import allure
 import pytest
@@ -78,6 +81,10 @@ MAX_SETTLE_BLOCKS = 20
 # The Leios committee size the `small_committee_start_cluster` fixture sets: one seat
 # short of the number of pools, so that the committee has to leave exactly one pool out.
 SMALL_COMMITTEE_SIZE = configuration.NUM_POOLS - 1
+# The numeric oracle enumerates subsets only on this deliberately small committee.
+MAX_OBSERVED_COMMITTEE_SIZE = 8
+# The prototype retains the last 128 distinct RBs in first-seen vote order.
+VOTE_STATE_RB_LIMIT = 128
 
 # The quorum the same fixture sets. A seat is weighted by the pool's share of the
 # *active* stake, not by its share of the committee, so a committee that doesn't hold
@@ -96,9 +103,9 @@ SMALL_COMMITTEE_QUORUM = 0.5
 # so stopping that one would also stop the load the EBs are made of.
 QUORUM_STOPPED_POOL = cluster_management.Resources.POOL3
 
-# Seconds to wait after the stop for the votes on the EBs announced before it to be
-# settled. A vote is cast 3 sec after the EB arrives and is accepted for 4 more sec,
-# so 10 sec cover the vote window with a margin.
+# Allow the local vote job and its certificate trace to drain at cursor edges and
+# after a quorum outage starts. Local votes are cast after 3 sec with a 4-sec window.
+# Peer votes can arrive later: this delay does not establish a complete history.
 QUORUM_VOTE_SETTLE_SEC = 10
 
 # Number of payment Txs to submit while the quorum is lost
@@ -184,6 +191,17 @@ def small_committee_start_cluster() -> pl.Path:
 
         with open(genesis_spec_file, "w", encoding="utf-8") as fp_out:
             json.dump(genesis_spec, fp_out)
+
+        # JSON announcements prove when an RB was created, before any receiver could vote.
+        # The existing voting/certification outcome namespaces retain human-format logs.
+        if SMALL_COMMITTEE_SIZE <= MAX_OBSERVED_COMMITTEE_SIZE:
+            config_file = destdir / "template-config.json"
+            config = json.loads(config_file.read_text())
+            for namespace in ("VoteAcquired", "BlockAnnounced"):
+                config["TraceOptions"][f"Consensus.LeiosKernel.{namespace}"] = {
+                    "backends": ["Stdout MachineFormat"]
+                }
+            helpers.write_json(out_file=config_file, content=config)
 
         return startup_files.start_script.parent
 
@@ -603,7 +621,9 @@ class _CommitteeState:
 
     epoch: int
     members: frozenset[str]
+    seats: tuple[str, ...]
     snapshot: dict
+    threshold: fractions.Fraction
 
 
 def _read_committee_state(
@@ -620,8 +640,15 @@ def _read_committee_state(
     assert len(members) == len(committee), committee
     assert members <= set(pool_ids.values()), committee
     assert all(s["voting"] for s in committee), committee
-    assert len(members) == cluster_obj.g_query.get_protocol_params()["leiosCommitteeSize"]
-    return _CommitteeState(epoch=epoch, members=members, snapshot=snapshot)
+    pparams = cluster_obj.g_query.get_protocol_params()
+    assert len(members) == pparams["leiosCommitteeSize"]
+    return _CommitteeState(
+        epoch=epoch,
+        members=members,
+        seats=tuple(s["poolId"] for s in committee),
+        snapshot=snapshot,
+        threshold=fractions.Fraction(str(pparams["leiosQuorumStakeThreshold"])),
+    )
 
 
 def _rank_snapshot(*, snapshot: dict, stake_field: str, size: int) -> frozenset[str]:
@@ -629,6 +656,1102 @@ def _rank_snapshot(*, snapshot: dict, stake_field: str, size: int) -> frozenset[
     stakes = {pool: int(rec[stake_field]) for pool, rec in snapshot["pools"].items()}
     ranked = sorted(stakes, key=lambda pool: (-stakes[pool], pool))
     return frozenset(ranked[:size])
+
+
+_VOTE_HANDLER_CONTINUATION = r"Consensus\.LeiosKernel\.(?:VoteScheduled|EbValidated|NotVoted)\]"
+
+
+def _read_acquired_vote_traces(
+    *,
+    lines: list[str],
+    settled_start: datetime.datetime,
+    settled_end: datetime.datetime,
+    window_end: datetime.datetime,
+) -> dict[str, list[dict]]:
+    """Pair each certificate with its preceding acquired vote on the same trace thread.
+
+    Both local and peer handlers emit the acquired vote and then its certificate
+    synchronously. Other threads may interleave, but another vote on the same
+    thread cannot intervene. A later acquisition or local voting trace proves
+    the handler continued; otherwise it may have been cancelled after the vote.
+    Later acquisitions still delimit pairing, but only acquisitions through
+    the cutoff are returned.
+    Unmatched certificates at cursor edges are inconclusive.
+    """
+    acquired: dict[str, list[dict]] = {}
+    last_per_thread: dict[str, dict] = {}
+    for index, line in enumerate(lines):
+        if line.startswith("{"):
+            record = json.loads(line)
+            assert record["data"]["kind"] == "LeiosVoteAcquired", record
+            record["certified"] = False
+            record["handler_continued"] = False
+            record["log_index"] = index
+            previous = last_per_thread.get(record["thread"])
+            if previous is not None:
+                previous["handler_continued"] = True
+            record["previous_vote_index"] = previous["log_index"] if previous is not None else -1
+            last_per_thread[record["thread"]] = record
+            if datetime.datetime.fromisoformat(record["at"]) <= window_end:
+                acquired.setdefault(record["data"]["vote"]["rbHash"], []).append(record)
+            continue
+
+        match = re.search(r"\([^,]+,([^)]+)\)", line)
+        assert match, line
+        previous = last_per_thread.get(match[1])
+        if re.search(_VOTE_HANDLER_CONTINUATION, line):
+            if previous is not None:
+                previous["handler_continued"] = True
+            continue
+
+        match = re.search(r"Leios cert assembled for RB ([0-9a-f]{64})", line)
+        assert match, line
+        if previous is None or previous["data"]["vote"]["rbHash"] != match[1]:
+            assert not settled_start <= _get_line_time(line) <= settled_end, (
+                f"Certificate without a matching same-thread acquired vote: {line}"
+            )
+            continue
+        if datetime.datetime.fromisoformat(previous["at"]) > window_end:
+            continue
+        assert not previous["certified"], f"Duplicate certificate for acquired vote: {line}"
+        previous["certified"] = True
+    return acquired
+
+
+def _is_singleton_tally(data: dict, tolerance: fractions.Fraction) -> bool:
+    """Return whether the trace could represent the first vote in a cache entry."""
+    tally = fractions.Fraction(str(data["tally"]))
+    weight = fractions.Fraction(str(data["weight"]))
+    return abs(tally - weight) <= tolerance
+
+
+def _could_reinsert_vote_state(
+    *,
+    rb_hash: str,
+    before: dict,
+    cutoff_index: int,
+    cutoff: datetime.datetime,
+    insertions: dict[int, tuple[str, dict]],
+    announced: dict[str, datetime.datetime],
+    unavailable: frozenset[int],
+    bound_for: tp.Callable[[int, int], dict],
+) -> bool:
+    """Check whether an earlier tally and a later singleton could span distinct entries."""
+    lower_bound = before["previous_vote_index"]
+    if lower_bound >= cutoff_index:
+        return False
+    announced_at = announced.get(rb_hash)
+    candidates = {
+        index: other_hash
+        for index, (other_hash, event) in insertions.items()
+        if index not in unavailable
+        and other_hash != rb_hash
+        and event["previous_vote_index"] < cutoff_index
+        and announced.get(other_hash, cutoff) <= cutoff
+        and (announced_at is None or announced_at <= datetime.datetime.fromisoformat(event["at"]))
+    }
+    required = 1 if announced_at is None else VOTE_STATE_RB_LIMIT
+    if len(set(candidates.values())) < required:
+        return False
+    if announced_at is not None:
+        candidates = {
+            index: other_hash
+            for index, other_hash in candidates.items()
+            if announced_at <= datetime.datetime.fromisoformat(bound_for(index, index)["at"])
+        }
+    return len(set(candidates.values())) >= required and any(
+        index > lower_bound and bound_for(index, lower_bound)["log_index"] > lower_bound
+        for index in candidates
+    )
+
+
+def _vote_insertion_bounds(
+    *,
+    insertions: dict[int, tuple[str, dict]],
+    fixed_bounds: dict[int, dict],
+    acquired: dict[str, list[dict]],
+    after: dict,
+    announced: dict[str, datetime.datetime],
+    tolerance: fractions.Fraction,
+) -> dict[int, dict]:
+    """Bound singleton commits without revising fixed cache-entry assignments."""
+    earlier_tallies: dict[int, list[dict]] = {}
+    for index, (rb_hash, opener) in insertions.items():
+        latest = fixed_bounds.get(index, opener)
+        opener_seat = opener["data"]["vote"]["voterId"]
+        earlier_tallies[index] = [
+            vote
+            for vote in acquired.get(rb_hash, [])
+            if opener["previous_vote_index"] < vote["log_index"] < latest["log_index"]
+            and vote["data"]["vote"]["voterId"] != opener_seat
+            and not _is_singleton_tally(vote["data"], tolerance)
+        ]
+
+    @functools.cache
+    def _first_trace(
+        index: int,
+        needed_after: int,
+        *,
+        cutoff_index: int,
+        cutoff: datetime.datetime,
+        unavailable: frozenset[int],
+    ) -> dict:
+        rb_hash, opener = insertions[index]
+        latest = fixed_bounds.get(index, opener)
+        cutoff_index = min(cutoff_index, latest["log_index"])
+        cutoff = min(cutoff, datetime.datetime.fromisoformat(latest["at"]))
+        # Supporting insertions must precede this opener. Do not use this
+        # opener or an ancestor to explain a supporting insertion's replay.
+        unavailable = unavailable | {index}
+        bound_for = functools.partial(
+            _first_trace, cutoff_index=cutoff_index, cutoff=cutoff, unavailable=unavailable
+        )
+        for vote in earlier_tallies[index]:
+            # A supporting query only needs to know whether the upper bound
+            # can fall after its lower bound, so stop as soon as it can.
+            if vote["log_index"] > needed_after or not _could_reinsert_vote_state(
+                rb_hash=rb_hash,
+                before=vote,
+                cutoff_index=cutoff_index,
+                cutoff=cutoff,
+                insertions=insertions,
+                announced=announced,
+                unavailable=unavailable,
+                bound_for=bound_for,
+            ):
+                return vote
+        return latest
+
+    cutoff = datetime.datetime.fromisoformat(after["at"])
+    return {
+        index: _first_trace(
+            index, index, cutoff_index=after["log_index"], cutoff=cutoff, unavailable=frozenset()
+        )
+        for index in insertions
+    }
+
+
+def _can_evict_vote_state(
+    *,
+    rb_hash: str,
+    before: dict,
+    after: dict,
+    acquired: dict[str, list[dict]],
+    announced: dict[str, datetime.datetime],
+    required: int,
+    tolerance: fractions.Fraction,
+    old_votes: tp.Iterable[dict] = (),
+    churn: list[tuple[int, dict[int, str]]] | None = None,
+) -> bool:
+    """Require enough FIFO insertions since entry start and one after its last vote."""
+    old_entry = (before, *old_votes)
+    last_commit_bound = max(vote["previous_vote_index"] for vote in old_entry)
+    if last_commit_bound >= after["log_index"]:
+        return False
+
+    if (
+        required == 1
+        and before["previous_vote_index"] >= 0
+        and _is_singleton_tally(before["data"], tolerance)
+    ):
+        # This vote inserted a fresh entry within the captured history even if
+        # its RB announcement was not captured.
+        required = VOTE_STATE_RB_LIMIT
+
+    # A missing opening trace can lower the eviction bound, but the replay
+    # must still have a compatible insertion among the receiver's admitted votes.
+    target_announced = announced.get(rb_hash)
+    cutoff = datetime.datetime.fromisoformat(after["at"])
+    insertions = {
+        event["log_index"]: (other_hash, event)
+        for other_hash, events in acquired.items()
+        if other_hash != rb_hash
+        for event in events
+        if _is_singleton_tally(event["data"], tolerance)
+    }
+    first_old_trace = min(old_entry, key=lambda vote: vote["log_index"])
+    # These insertions must have committed while this assignment still
+    # requires the old entry to be resident. Allocating them to a later
+    # eviction cannot postpone the FIFO eviction they already forced.
+    insertions_during_residency = {
+        other_hash
+        for index, (other_hash, event) in insertions.items()
+        if event["previous_vote_index"] >= first_old_trace["log_index"]
+        and index <= last_commit_bound
+    }
+    if len(insertions_during_residency) >= VOTE_STATE_RB_LIMIT:
+        return False
+
+    # The old entry's opener can support another RB's replay, but it must
+    # precede every acquisition already assigned to that entry.
+    old_openers = {
+        vote["log_index"]: (rb_hash, vote)
+        for vote in old_entry
+        if _is_singleton_tally(vote["data"], tolerance)
+        and vote["previous_vote_index"] < first_old_trace["log_index"]
+    }
+    residency_bounds = _vote_insertion_bounds(
+        insertions=insertions | old_openers,
+        fixed_bounds=dict.fromkeys(old_openers, first_old_trace),
+        acquired=acquired,
+        after=after,
+        announced=announced,
+        tolerance=tolerance,
+    )
+    candidates: dict[int, str] = {}
+    has_final_insertion = False
+    for index, (other_hash, opener) in insertions.items():
+        if (
+            announced.get(other_hash, cutoff) > cutoff
+            or opener["previous_vote_index"] >= after["log_index"]
+        ):
+            continue
+        first_trace = residency_bounds[index]
+        if before["previous_vote_index"] < first_trace["log_index"] and (
+            target_announced is None
+            or target_announced <= datetime.datetime.fromisoformat(first_trace["at"])
+        ):
+            candidates[index] = other_hash
+            has_final_insertion |= first_trace["log_index"] > last_commit_bound
+    # Earlier insertions can fill the FIFO, but the actual eviction must
+    # follow every vote still assigned to the old entry.
+    if not has_final_insertion or len(set(candidates.values())) < required:
+        return False
+    if churn is not None:
+        churn.append((required, candidates))
+    return True
+
+
+type _EvictionSlot = int | tuple[int, str]
+
+
+def _fill_eviction_slots(
+    *, capacity: dict[_EvictionSlot, dict[_EvictionSlot, int]], count: int
+) -> bool:
+    """Find enough augmenting paths to fill the requested eviction slots."""
+    source, sink = -1, -2
+    for _ in range(count):
+        parent: dict[_EvictionSlot, _EvictionSlot] = {source: source}
+        queue: list[_EvictionSlot] = [source]
+        for node in queue:
+            if node == sink:
+                break
+            for neighbor, remaining in capacity[node].items():
+                if remaining and neighbor not in parent:
+                    parent[neighbor] = node
+                    queue.append(neighbor)
+        if sink not in parent:
+            return False
+        node = sink
+        while node != source:
+            previous = parent[node]
+            capacity[previous][node] -= 1
+            capacity[node][previous] += 1
+            node = previous
+    return True
+
+
+def _has_fresh_eviction_churn(churn: list[tuple[int, dict[int, str]]]) -> bool:
+    """Find disjoint insertion traces, with distinct RBs within each eviction."""
+    count = sum(n for n, _ in churn)
+    if len(set().union(*(candidates for _, candidates in churn))) < count:
+        return False
+
+    # Give each eviction a quota and each of its hashes one slot. An insertion
+    # trace can fill only one slot across all evictions. Augmenting paths let
+    # an ambiguous trace switch slots rather than committing to a greedy pick.
+    source, sink = -1, -2
+    capacity: dict[_EvictionSlot, dict[_EvictionSlot, int]] = {}
+
+    def _connect(start: _EvictionSlot, end: _EvictionSlot, limit: int) -> None:
+        capacity.setdefault(start, {})[end] = limit
+        capacity.setdefault(end, {})[start] = 0
+
+    for stage, (required, candidates) in enumerate(churn):
+        quota = (stage, "")
+        _connect(source, quota, required)
+        for index, rb_hash in candidates.items():
+            slot = (stage, rb_hash)
+            _connect(quota, slot, 1)
+            _connect(slot, index, 1)
+            _connect(index, sink, 1)
+
+    return _fill_eviction_slots(capacity=capacity, count=count)
+
+
+def _eviction_churn_error(
+    *,
+    rb_hash: str,
+    evictions: list[tuple[dict, int, dict[int, dict]]],
+    acquired: dict[str, list[dict]],
+    announced: dict[str, datetime.datetime],
+    tolerance: fractions.Fraction,
+) -> str | None:
+    """Recheck successive eviction boundaries and require separate insertion evidence."""
+    if len(evictions) < 2:
+        return None
+    churn: list[tuple[int, dict[int, str]]] = []
+    opener = min(evictions[0][2].values(), key=lambda vote: vote["log_index"])
+    for boundary, bound, votes in evictions:
+        if not _can_evict_vote_state(
+            rb_hash=rb_hash,
+            before=opener,
+            after=boundary,
+            acquired=acquired,
+            announced=announced,
+            required=bound,
+            tolerance=tolerance,
+            old_votes=votes.values(),
+            churn=churn,
+        ):
+            return f"Impossible eviction before {rb_hash}: {boundary}"
+        opener = boundary
+    if not _has_fresh_eviction_churn(churn):
+        return f"Insufficient fresh insertions for replays of {rb_hash}"
+    return None
+
+
+def _could_replay_votes(
+    *,
+    rb_hash: str,
+    records: list[dict],
+    acquired: dict[str, list[dict]],
+    announced: dict[str, datetime.datetime],
+    settled_start: datetime.datetime,
+    settled_end: datetime.datetime,
+    subsets: list[tuple[frozenset[int], fractions.Fraction]],
+    tolerance: fractions.Fraction,
+) -> bool:
+    """Check for FIFO replays and validate the resulting entry histories."""
+    # A conflict in either the seat assignments or the tallies can require
+    # trying a reordered interpretation.
+    for infer_reordered_resets in (False, True):
+        possible_replay, entries, error = _scan_vote_replays(
+            rb_hash=rb_hash,
+            records=records,
+            acquired=acquired,
+            announced=announced,
+            settled_end=settled_end,
+            subsets=subsets,
+            tolerance=tolerance,
+            infer_reordered_resets=infer_reordered_resets,
+        )
+        if not possible_replay:
+            break
+        if error is None:
+            for index, votes in enumerate(entries):
+                if not _entry_tallies_fit(
+                    votes=votes,
+                    subsets=subsets,
+                    tolerance=tolerance,
+                    settled_start=None if index or rb_hash in announced else settled_start,
+                    settled_end=settled_end,
+                ):
+                    error = f"Impossible replay tally history for {rb_hash}: {votes}"
+                    break
+        if error is None:
+            return True
+    if error is not None and _could_replay_with_reordered_traces(
+        rb_hash=rb_hash,
+        records=records,
+        acquired=acquired,
+        announced=announced,
+        settled_start=settled_start,
+        settled_end=settled_end,
+        subsets=subsets,
+        tolerance=tolerance,
+    ):
+        return True
+    assert error is None, error
+    return False
+
+
+def _scan_vote_replays(
+    *,
+    rb_hash: str,
+    records: list[dict],
+    acquired: dict[str, list[dict]],
+    announced: dict[str, datetime.datetime],
+    settled_end: datetime.datetime,
+    subsets: list[tuple[frozenset[int], fractions.Fraction]],
+    tolerance: fractions.Fraction,
+    infer_reordered_resets: bool,
+) -> tuple[bool, list[dict[int, dict]], str | None]:
+    """Check whether a repeat or singleton tally could follow FIFO eviction.
+
+    A same-thread acquisition after the vote under review cannot have evicted
+    its RB. Other threads may emit traces out of commit order, so include them
+    in the bound. A known fresh entry needs a full cache of newer hashes; an
+    unanchored RB may already have been the oldest entry at the cursor. Each
+    entry can contribute at most one singleton tally and one acquisition per seat.
+    Return the reconstructed entries in eviction order, or the first conflict.
+    """
+    entry_start = records[0]
+    seats_seen: dict[int, dict] = {}
+    required = VOTE_STATE_RB_LIMIT if rb_hash in announced else 1
+    # Each boundary retains the next entry's first vote and the evicted entry's
+    # eviction bound and observed votes, even after another reset.
+    evictions: list[tuple[dict, int, dict[int, dict]]] = []
+    possible_replay = False
+    for index, record in enumerate(records):
+        data = record["data"]
+        seat = data["vote"]["voterId"]
+        previous = seats_seen.get(seat)
+        singleton = _is_singleton_tally(data, tolerance)
+        # One entry can emit only one singleton, regardless of which seat it
+        # counted. A second singleton needs the same evidence as a seat repeat.
+        if singleton and previous is None:
+            previous = next(
+                (
+                    event
+                    for event in seats_seen.values()
+                    if _is_singleton_tally(event["data"], tolerance)
+                ),
+                None,
+            )
+        can_evict = (
+            index > 0
+            and (previous is not None or singleton)
+            and _can_evict_vote_state(
+                rb_hash=rb_hash,
+                before=entry_start,
+                after=record,
+                acquired=acquired,
+                announced=announced,
+                required=required,
+                tolerance=tolerance,
+                old_votes=seats_seen.values(),
+            )
+        )
+        # The previously logged acquisition may be from the new entry without
+        # being its first vote. Try both newly inferred and known boundaries;
+        # a delayed trace can belong to an entry older than the last eviction.
+        reverse_eviction = None
+        if not can_evict and previous is not None and previous["thread"] != record["thread"]:
+            first_index = entry_start["log_index"] + (1 if evictions else 0)
+            new_boundaries: tp.Iterator[tuple[dict, int, dict[int, dict]]] = (
+                (candidate, required, {})
+                for candidate in reversed(records[:index])
+                if first_index <= candidate["log_index"] <= previous["log_index"]
+            )
+            reverse_eviction = next(
+                (
+                    (boundary, bound, old_votes)
+                    for boundary, bound, old_votes in itertools.chain(
+                        new_boundaries, reversed(evictions)
+                    )
+                    if boundary["thread"] != record["thread"]
+                    and seat not in old_votes
+                    and not (
+                        singleton
+                        and any(
+                            _is_singleton_tally(event["data"], tolerance)
+                            for event in old_votes.values()
+                        )
+                    )
+                    and _is_singleton_tally(boundary["data"], tolerance)
+                    and _can_evict_vote_state(
+                        rb_hash=rb_hash,
+                        before=record,
+                        after=boundary,
+                        acquired=acquired,
+                        announced=announced,
+                        required=bound,
+                        tolerance=tolerance,
+                        old_votes=old_votes.values(),
+                    )
+                ),
+                None,
+            )
+        if previous is not None and not can_evict and reverse_eviction is None:
+            # The earlier of two traces for this seat may belong to the
+            # evicted entry. The eviction is already accounted for, so only
+            # the insertion that evicted it must follow the delayed vote.
+            old_votes = evictions[-1][2] if evictions else {}
+            old_opener = next(
+                (
+                    vote
+                    for vote in old_votes.values()
+                    if _is_singleton_tally(vote["data"], tolerance)
+                ),
+                None,
+            )
+            retained_votes = [
+                vote
+                for vote in seats_seen.values()
+                if vote is not entry_start and vote is not previous
+            ]
+            later_votes = records[index + 1 :]
+            if (
+                not singleton
+                and evictions
+                and seat not in old_votes
+                and previous["log_index"] > entry_start["log_index"]
+                and _is_singleton_tally(entry_start["data"], tolerance)
+                and _can_evict_vote_state(
+                    rb_hash=rb_hash,
+                    before=previous,
+                    after=entry_start,
+                    acquired=acquired,
+                    announced=announced,
+                    required=1,
+                    tolerance=tolerance,
+                    old_votes=old_votes.values(),
+                )
+                and _reassigned_tallies_fit(
+                    opener=entry_start,
+                    retained_votes=[*retained_votes, record],
+                    other_votes=later_votes,
+                    settled_end=settled_end,
+                    subsets=subsets,
+                    tolerance=tolerance,
+                )
+                and (
+                    _reassigned_tallies_fit(
+                        opener=old_opener,
+                        retained_votes=[previous],
+                        other_votes=list(old_votes.values()),
+                        settled_end=settled_end,
+                        subsets=subsets,
+                        tolerance=tolerance,
+                    )
+                    if old_opener is not None
+                    else _entry_tallies_fit(
+                        votes={**old_votes, seat: previous}, subsets=subsets, tolerance=tolerance
+                    )
+                )
+            ):
+                old_votes[seat] = previous
+                seats_seen[seat] = record
+                continue
+
+            # The saved opener may itself be a delayed singleton from the old
+            # entry. Move the boundary only if that entry can accept the vote
+            # and the same eviction can explain the later singleton.
+            old_seat = entry_start["data"]["vote"]["voterId"]
+            if (
+                not singleton
+                or not evictions
+                or previous is not entry_start
+                or not _is_singleton_tally(entry_start["data"], tolerance)
+                or old_seat in old_votes
+                or old_opener is not None
+                or any(
+                    event["thread"] == entry_start["thread"]
+                    and event["log_index"] < entry_start["log_index"]
+                    for event in old_votes.values()
+                )
+                or any(event["thread"] == record["thread"] for event in retained_votes)
+                or not _can_evict_vote_state(
+                    rb_hash=rb_hash,
+                    before=entry_start,
+                    after=record,
+                    acquired=acquired,
+                    announced=announced,
+                    required=evictions[-1][1],
+                    tolerance=tolerance,
+                    old_votes=old_votes.values(),
+                )
+                or not _reassigned_tallies_fit(
+                    opener=record,
+                    retained_votes=retained_votes,
+                    other_votes=later_votes,
+                    settled_end=settled_end,
+                    subsets=subsets,
+                    tolerance=tolerance,
+                )
+            ):
+                return (
+                    possible_replay,
+                    [],
+                    (f"Repeated seat acquisition or extra singleton tally for {rb_hash}: {record}"),
+                )
+
+            old_votes[old_seat] = entry_start
+            del seats_seen[old_seat]
+            evictions[-1] = (record, evictions[-1][1], old_votes)
+            entry_start = record
+            seats_seen[seat] = record
+            continue
+        if reverse_eviction is not None:
+            boundary, _, old_votes = reverse_eviction
+            if not evictions or boundary["log_index"] > entry_start["log_index"]:
+                evictions.append(reverse_eviction)
+                entry_start = boundary
+                required = VOTE_STATE_RB_LIMIT
+            old_votes[seat] = record
+            possible_replay = True
+            continue
+        # A singleton from a new entry can be logged before a delayed trace
+        # from the old one. In the first pass, treat this as possible replay
+        # evidence without spending the eviction bound on it.
+        reordered_reset = (
+            not can_evict
+            and singleton
+            and any(
+                earlier["thread"] != record["thread"]
+                and _can_evict_vote_state(
+                    rb_hash=rb_hash,
+                    before=earlier,
+                    after=record,
+                    acquired=acquired,
+                    announced=announced,
+                    required=required,
+                    tolerance=tolerance,
+                    old_votes=seats_seen.values(),
+                )
+                for earlier in records[index + 1 :]
+            )
+        )
+        if can_evict or (infer_reordered_resets and reordered_reset):
+            # A reinserted entry needs a fresh full cache of newer hashes.
+            evictions.append((record, required, seats_seen.copy()))
+            entry_start = record
+            required = VOTE_STATE_RB_LIMIT
+            seats_seen.clear()
+        possible_replay |= can_evict or reordered_reset
+        seats_seen[seat] = record
+    entries = [old_votes for _, _, old_votes in evictions]
+    entries.append(seats_seen)
+    error = _eviction_churn_error(
+        rb_hash=rb_hash,
+        evictions=evictions,
+        acquired=acquired,
+        announced=announced,
+        tolerance=tolerance,
+    )
+    return possible_replay, entries, error
+
+
+def _could_replay_with_reordered_traces(
+    *,
+    rb_hash: str,
+    records: list[dict],
+    acquired: dict[str, list[dict]],
+    announced: dict[str, datetime.datetime],
+    settled_start: datetime.datetime,
+    settled_end: datetime.datetime,
+    subsets: list[tuple[frozenset[int], fractions.Fraction]],
+    tolerance: fractions.Fraction,
+) -> bool:
+    """Try a two-entry history with late traces from either entry."""
+    by_seat: dict[int, list[dict]] = {}
+    for vote in records:
+        by_seat.setdefault(vote["data"]["vote"]["voterId"], []).append(vote)
+    if len(by_seat) > MAX_OBSERVED_COMMITTEE_SIZE or any(
+        len(votes) > 2 for votes in by_seat.values()
+    ):
+        return False
+
+    # Each seat can appear at most once per entry. The committee-size limit
+    # bounds the search to at most two assignments per seat.
+    choices = [
+        ((votes[0], None), (None, votes[0]))
+        if len(votes) == 1
+        else ((votes[0], votes[1]), (votes[1], votes[0]))
+        for votes in by_seat.values()
+    ]
+    first_bound = VOTE_STATE_RB_LIMIT if rb_hash in announced else 1
+    for assignment in itertools.product(*choices):
+        old = {
+            seat: pair[0]
+            for seat, pair in zip(by_seat, assignment, strict=True)
+            if pair[0] is not None
+        }
+        new = {
+            seat: pair[1]
+            for seat, pair in zip(by_seat, assignment, strict=True)
+            if pair[1] is not None
+        }
+        opener_seat = next(
+            (seat for seat, vote in new.items() if _is_singleton_tally(vote["data"], tolerance)),
+            None,
+        )
+        if not old or opener_seat is None:
+            continue
+        opener = new[opener_seat]
+        first_new_trace = min(new.values(), key=lambda vote: vote["log_index"])
+        # The scanner already tried the ordinary order. This fallback needs
+        # either a late opener or an old vote logged after the new entry opened.
+        if first_new_trace is opener and all(
+            vote["log_index"] < opener["log_index"] for vote in old.values()
+        ):
+            continue
+        if not (
+            _entry_tallies_fit(
+                votes=old,
+                subsets=subsets,
+                tolerance=tolerance,
+                settled_start=None if rb_hash in announced else settled_start,
+                settled_end=settled_end,
+            )
+            and _entry_tallies_fit(
+                votes=new, subsets=subsets, tolerance=tolerance, opener_seat=opener_seat
+            )
+        ):
+            continue
+        # Establish churn from the old entry's start and a possible final
+        # insertion after its last acquisition bound, before any new trace.
+        first_old = next(
+            (vote for vote in old.values() if _is_singleton_tally(vote["data"], tolerance)),
+            min(old.values(), key=lambda vote: vote["log_index"]),
+        )
+        if _can_evict_vote_state(
+            rb_hash=rb_hash,
+            before=first_old,
+            after=first_new_trace,
+            acquired=acquired,
+            announced=announced,
+            required=first_bound,
+            tolerance=tolerance,
+            old_votes=old.values(),
+        ):
+            return True
+    return False
+
+
+def _entry_tallies_fit(
+    *,
+    votes: dict[int, dict],
+    subsets: list[tuple[frozenset[int], fractions.Fraction]],
+    tolerance: fractions.Fraction,
+    opener_seat: int | None = None,
+    settled_start: datetime.datetime | None = None,
+    settled_end: datetime.datetime | None = None,
+    threshold: fractions.Fraction | None = None,
+    certificates: dict[int, bool] | None = None,
+) -> bool:
+    """Check for a single ordered tally history and any supplied certificate decisions."""
+    tallies = {seat: fractions.Fraction(str(vote["data"]["tally"])) for seat, vote in votes.items()}
+    settled_seats = {
+        seat
+        for seat, vote in votes.items()
+        if settled_end is not None
+        and (vote_time := datetime.datetime.fromisoformat(vote["at"])) <= settled_end
+        and (settled_start is None or settled_start <= vote_time)
+    }
+    # Subsets are ordered by size. Each possible prefix extends a smaller one
+    # by the seat that voted last. Missing votes can precede the first settled
+    # tally only for an unknown start, and cannot fall between settled tallies.
+    prefixes = {frozenset[int]()}
+    for seats, weight in subsets:
+        if opener_seat is not None and (opener_seat not in seats or not seats <= votes.keys()):
+            continue
+        for seat in seats:
+            earlier = seats - {seat}
+            if earlier not in prefixes:
+                continue
+            if (
+                seat not in votes
+                and not settled_seats <= earlier
+                and (settled_start is None or not settled_seats.isdisjoint(earlier))
+            ):
+                continue
+            if seat in votes and (
+                abs(weight - tallies[seat]) > tolerance
+                or (
+                    threshold is not None
+                    and certificates is not None
+                    and seat in certificates
+                    and certificates[seat] != (weight >= threshold)
+                )
+                or any(
+                    tallies[prior] > tallies[seat]
+                    or votes[prior]["previous_vote_index"] >= votes[seat]["log_index"]
+                    for prior in earlier
+                    if prior in votes
+                )
+            ):
+                continue
+            if votes.keys() <= seats:
+                return True
+            prefixes.add(seats)
+            break
+    return False
+
+
+def _reassigned_tallies_fit(
+    *,
+    opener: dict,
+    retained_votes: list[dict],
+    other_votes: list[dict],
+    settled_end: datetime.datetime,
+    subsets: list[tuple[frozenset[int], fractions.Fraction]],
+    tolerance: fractions.Fraction,
+) -> bool:
+    """Check affected tallies against the seats that could have counted in their entry."""
+    opener_seat = opener["data"]["vote"]["voterId"]
+    for event in retained_votes:
+        if datetime.datetime.fromisoformat(event["at"]) > settled_end:
+            # The cursor may not have captured all contributing votes.
+            continue
+        if opener["previous_vote_index"] >= event["log_index"]:
+            return False
+        # A vote cannot commit until its handler has emitted the previous
+        # trace, even when the tally being checked came from another thread.
+        candidates = {
+            vote["data"]["vote"]["voterId"]
+            for vote in itertools.chain(retained_votes, other_votes)
+            if vote["previous_vote_index"] < event["log_index"]
+        }
+        candidates.add(opener_seat)
+        required = {opener_seat, event["data"]["vote"]["voterId"]}
+        tally = fractions.Fraction(str(event["data"]["tally"]))
+        if not any(
+            required <= seats <= candidates and abs(tally - weight) <= tolerance
+            for seats, weight in subsets
+        ):
+            return False
+    return True
+
+
+def _check_acquired_votes(
+    *,
+    lines: list[str],
+    state: _CommitteeState,
+    announced: dict[str, datetime.datetime],
+    announced_epochs: dict[str, int],
+    window_start: datetime.datetime,
+    window_end: datetime.datetime,
+    expect_acquisitions: bool = False,
+    peer_certified_rbs: frozenset[str] = frozenset(),
+) -> dict:
+    """Check one receiver's seat weights, tally prefixes, and matching certificates.
+
+    JSON weights are serialized as Pico, so allow one unit in the twelfth decimal
+    place, not a relative tolerance. Reconstruct the commit order using each
+    acquisition's seat and tally, even when several traces share a Pico value.
+    The prototype deduplicates by RB hash and seat, independent of signature.
+    For entries known to be fresh, reject repeated acquisitions when the
+    receiver saw too few distinct RBs to evict that vote state.
+    Reconstructed replay entries have their tallies checked separately.
+    Replay histories do not count toward uninterrupted coverage.
+
+    Check cumulative weights only for RBs whose announcement establishes
+    that they were forged in the snapshot's epoch. Announcements before the
+    retained vote history identify the epoch but do not prove a fresh entry.
+    Reconstruction and replay detection use pre-roll votes and stop at the cutoff. Only
+    in-window votes count toward coverage or satisfy the acquisition
+    requirement for an identified peer-certified RB.
+    Check observed certificates against each acquisition's exact weight.
+    Require a certificate trace at quorum only when the handler is known to
+    have continued.
+    Missing full-seat coverage is inconclusive, not an invalid tally; validate
+    every observed current-epoch event before skipping for lack of a usable sample.
+    """
+    total = sum(int(p["stakeSet"]) for p in state.snapshot["pools"].values())
+    weights = tuple(
+        fractions.Fraction(int(state.snapshot["pools"][p]["stakeSet"]), total) for p in state.seats
+    )
+    assert all(w > 0 for w in weights), weights
+    tolerance = fractions.Fraction(1, 10**12)
+    seat_set = frozenset(range(len(weights)))
+    subsets = [
+        (frozenset(seats), sum((weights[s] for s in seats), fractions.Fraction()))
+        for size in range(1, len(weights) + 1)
+        for seats in itertools.combinations(range(len(weights)), size)
+    ]
+    margin = datetime.timedelta(seconds=QUORUM_VOTE_SETTLE_SEC)
+    settled_start, settled_end = window_start + margin, window_end - margin
+    retained_announcements = {
+        rb_hash: time for rb_hash, time in announced.items() if time >= window_start - margin
+    }
+    acquired = _read_acquired_vote_traces(
+        lines=lines, settled_start=settled_start, settled_end=settled_end, window_end=window_end
+    )
+    in_window = {
+        rb_hash: [
+            record
+            for record in records
+            if datetime.datetime.fromisoformat(record["at"]) >= window_start
+        ]
+        for rb_hash, records in acquired.items()
+    }
+    observed = {rb_hash: records for rb_hash, records in in_window.items() if records}
+
+    assert observed or not expect_acquisitions, (
+        "No machine-format acquired votes despite an own vote"
+    )
+    assert not peer_certified_rbs or not peer_certified_rbs.isdisjoint(observed), (
+        f"No acquired votes for peer-certified RBs: expected one of {sorted(peer_certified_rbs)}, "
+        f"observed {sorted(observed)}"
+    )
+    complete_certified = []
+    below_threshold = 0
+    settled: list[str] = []
+    unknown_start: list[str] = []
+    other_epoch: list[str] = []
+    possible_replays = []
+    for rb_hash, window_records in observed.items():
+        assert re.fullmatch(r"[0-9a-f]{64}", rb_hash), rb_hash
+        if announced_epochs.get(rb_hash) != state.epoch:
+            (other_epoch if rb_hash in announced_epochs else unknown_start).append(rb_hash)
+            continue
+        anchored_in_window = announced[rb_hash] >= window_start
+        usable_start = window_start if anchored_in_window else settled_start
+        times = [datetime.datetime.fromisoformat(r["at"]) for r in window_records]
+        is_settled = min(times) >= usable_start and max(times) <= settled_end
+        observed_seats = {r["data"]["vote"]["voterId"] for r in window_records}
+        observed_indices = {r["log_index"] for r in window_records}
+        records = acquired[rb_hash]
+        possible_replay = _could_replay_votes(
+            rb_hash=rb_hash,
+            records=records,
+            acquired=acquired,
+            announced=retained_announcements,
+            settled_start=settled_start,
+            settled_end=settled_end,
+            subsets=subsets,
+            tolerance=tolerance,
+        )
+        votes: dict[int, dict] = {}
+        certificates: dict[int, bool] = {}
+        weights_by_tally: dict[fractions.Fraction, list[fractions.Fraction]] = {}
+        for record in records:
+            data = record["data"]
+            seat = data["vote"]["voterId"]
+            assert type(seat) is int and seat in seat_set, record
+            assert abs(fractions.Fraction(str(data["weight"])) - weights[seat]) <= tolerance, (
+                record,
+                state.seats,
+                weights,
+            )
+            assert abs(fractions.Fraction(str(data["threshold"])) - state.threshold) <= tolerance, (
+                record
+            )
+            tally = fractions.Fraction(str(data["tally"]))
+            event_time = datetime.datetime.fromisoformat(record["at"])
+            check_certificate = record["certified"] or (
+                record["handler_continued"] and usable_start <= event_time <= settled_end
+            )
+            assert not possible_replay or any(
+                seat in seats
+                and abs(tally - weight) <= tolerance
+                and (not check_certificate or record["certified"] == (weight >= state.threshold))
+                for seats, weight in subsets
+            ), f"Invalid acquired event in a possible replay: {record}"
+            votes[seat] = record
+            weights_by_tally.setdefault(tally, []).append(weights[seat])
+            if check_certificate:
+                certificates[seat] = record["certified"]
+
+        if possible_replay:
+            possible_replays.append(rb_hash)
+            continue
+
+        # Even in the most favorable order, the increase between the first
+        # and last acquisitions at the same logged tally must fit in one Pico.
+        assert all(
+            sum(tied_weights) - max(tied_weights) <= tolerance
+            for tied_weights in weights_by_tally.values()
+        ), f"Unchanged tally across positive-weight acquisitions for {rb_hash}: {records}"
+        assert len(votes) == len(records) and _entry_tallies_fit(
+            votes=votes,
+            subsets=subsets,
+            tolerance=tolerance,
+            settled_start=None if rb_hash in retained_announcements else usable_start,
+            settled_end=settled_end,
+            threshold=state.threshold,
+            certificates=certificates,
+        ), f"Impossible tally or certificate history for {rb_hash}: {records}"
+        below_threshold += sum(
+            not certified and votes[seat]["log_index"] in observed_indices
+            for seat, certified in certificates.items()
+        )
+
+        if not is_settled:
+            continue
+        settled.append(rb_hash)
+        if (
+            anchored_in_window
+            and observed_seats == seat_set
+            and any(r["certified"] for r in window_records)
+        ):
+            complete_certified.append(rb_hash)
+
+    if not complete_certified:
+        pytest.skip(
+            "No usable announcement-anchored certified RB with votes from every seat "
+            f"({len(observed)} groups checked, {len(settled)} settled with known starts, "
+            f"{len(unknown_start)} with unknown epochs, {len(other_epoch)} from other epochs, "
+            f"{len(possible_replays)} possible cache replays)"
+        )
+    return {
+        "complete_certified": complete_certified,
+        "settled": settled,
+        "unknown_start": unknown_start,
+        "other_epoch": other_epoch,
+        "possible_replays": possible_replays,
+        "below_threshold_records": below_threshold,
+        "acquired_groups": len(observed),
+    }
+
+
+def _acquired_line_time(line: str) -> datetime.datetime:
+    """Return the timestamp of a JSON acquisition or a text certification trace."""
+    if line.startswith("{"):
+        return datetime.datetime.fromisoformat(json.loads(line)["at"])
+    return _get_line_time(line)
+
+
+def _init_vote_history_searches(
+    logs: tp.Iterable[pl.Path], history_start: datetime.datetime
+) -> dict[pl.Path, logfiles.LogCursor]:
+    """Start at the retained files covering the pre-roll, including across rotation."""
+    return {
+        path: logfiles.LogCursor(seek_offset=0, inode=None, timestamp=history_start.timestamp())
+        for path in logs
+    }
+
+
+def _peer_certified_rbs_by_receiver(
+    *,
+    lines: dict[pl.Path, list[str]],
+    announcements: dict[str, dict],
+    announced_epochs: dict[str, int],
+    epoch: int,
+) -> dict[pl.Path, frozenset[str]]:
+    """Match receiver refusals to peer-certified RBs with unambiguous EB points."""
+    cert_pattern = re.compile(rf"{leios.MSG_CERTIFIED} ([0-9a-f]{{64}})\b")
+    certified_by_log = {
+        path: {match[1] for line in log_lines if (match := cert_pattern.search(line))}
+        for path, log_lines in lines.items()
+    }
+    certified = set().union(*certified_by_log.values())
+    current_certified = {rb_hash for rb_hash in certified if announced_epochs.get(rb_hash) == epoch}
+    assert current_certified, (
+        f"No usable announcement for a certified RB in observation epoch {epoch}: "
+        f"certified={sorted(certified)}, announcement_epochs={announced_epochs}"
+    )
+
+    points = {
+        rb_hash: (record["data"]["ebSlot"], record["data"]["ebHash"])
+        for rb_hash, record in announcements.items()
+    }
+    # A refusal names the EB point but not the RB. Include uncertified
+    # announcements in the count so forks sharing the point stay ambiguous.
+    point_counts = Counter(points.values())
+    unambiguous_certified = {
+        rb_hash for rb_hash in current_certified if point_counts[points[rb_hash]] == 1
+    }
+    declined_pattern = re.compile(
+        r"Leios not voted for \(([0-9]+), ([0-9a-f]{64})\): NotOnCommittee\b"
+    )
+    expected: dict[pl.Path, frozenset[str]] = {}
+    for path, log_lines in lines.items():
+        declined = {
+            (int(match[1]), match[2])
+            for line in log_lines
+            if (match := declined_pattern.search(line))
+        }
+        expected[path] = frozenset(
+            rb_hash
+            for other_path, hashes in certified_by_log.items()
+            if other_path != path
+            for rb_hash in hashes & unambiguous_certified
+            if points[rb_hash] in declined
+        )
+    return expected
 
 
 def _observe_committee_votes(
@@ -640,14 +1763,15 @@ def _observe_committee_votes(
     subtests: pytest_subtests.SubTests,
     during_observation: tp.Callable[[], None] | None = None,
 ) -> None:
-    """Check voting, exclusion, certification, and numeric own-vote weights in one epoch.
+    """Check voting, exclusion, certification, and own/acquired weights in one epoch.
 
     The caller leaves a margin after the epoch boundary to drain old vote jobs and
     enough time before the next boundary for the complete observation window. The
     negative voting checks search the full window, not just until the first refusal.
-    Text VoteAcquired traces on the prototype do not expose numeric tally/threshold
-    fields, so the numeric assertion uses the producer's own Voted weight instead.
-    An optional callback runs after both cursors start, allowing transactions that
+    For committees within the acquired-vote limit, the cluster emits VoteAcquired
+    and BlockAnnounced in JSON. All checks reuse the full window; the
+    acquired-vote check also reads a short pre-roll for eviction evidence.
+    An optional callback runs after the cursors start, allowing transactions that
     do not affect this epoch's committee to overlap the full observation window.
     """
     assert cluster_obj.g_query.get_epoch() == state.epoch
@@ -657,17 +1781,44 @@ def _observe_committee_votes(
     assert state.members == expected, (state.members, expected, state.snapshot)
     state_dir = cluster_nodes.get_cluster_env().state_dir
     pool_logs = {name: state_dir / f"{name.replace('node-', '')}.stdout" for name in pool_ids}
-    weight_searches = logfiles.init_searches(pool_logs.values())
-    outcome_searches = logfiles.init_searches(pool_logs.values())
+    check_acquired = len(state.seats) <= MAX_OBSERVED_COMMITTEE_SIZE
+    acquired_logs = pool_logs.values() if check_acquired else ()
+    vote_searches = logfiles.init_searches(pool_logs.values())
+    window_start = datetime.datetime.now(datetime.UTC)
     deadline = time.monotonic() + leios.MAX_SEARCH_SEC
+    history_start = window_start - datetime.timedelta(seconds=QUORUM_VOTE_SETTLE_SEC)
+    acquired_searches = _init_vote_history_searches(acquired_logs, history_start)
+    # A full epoch of lookback includes its first forge even when the tip lags
+    # or the observation begins late. Forge slots establish the actual epoch.
+    announcement_start = window_start - datetime.timedelta(seconds=cluster_obj.epoch_length_sec)
+    announcement_searches = _init_vote_history_searches(acquired_logs, announcement_start)
     if during_observation is not None:
         during_observation()
         assert time.monotonic() < deadline, "Transaction submission exceeded the voting window"
-    found, search_problems = leios.collect_vote_outcome_msgs(
-        pool_logs=list(pool_logs.values()), deadline=deadline, searches=outcome_searches
-    )
+    time.sleep(max(0.0, deadline - time.monotonic()))
+    vote_ends = logfiles.init_searches(pool_logs.values())
+    window_end = datetime.datetime.now(datetime.UTC)
     assert cluster_obj.g_query.get_epoch() == state.epoch, "Voting search crossed an epoch boundary"
-    assert not search_problems, search_problems
+
+    # Own-vote flags and weights use the same lines, bounded by file position
+    # instead of node timestamps, which may be skewed relative to the test clock.
+    vote_errors: dict[pl.Path, str] = {}
+    lines = logfiles.search_lines_round(
+        searches=vote_searches,
+        ends=vote_ends,
+        regex="|".join(f"(?:{pattern})" for pattern in leios.VOTE_OUTCOME_MSGS),
+        log_errors=vote_errors,
+        join_rotated_lines=True,
+    )
+    assert not vote_errors, vote_errors
+    found = {
+        path: {
+            pattern
+            for pattern in leios.VOTE_OUTCOME_MSGS
+            if any(re.search(pattern, line) for line in log_lines)
+        }
+        for path, log_lines in lines.items()
+    }
     errors, skips = leios.get_voting_problems(
         found_per_pool={name: found[path] for name, path in pool_logs.items()},
         out_pool_names=frozenset(n for n, p in pool_ids.items() if p not in state.members),
@@ -677,16 +1828,47 @@ def _observe_committee_votes(
     if skips:
         pytest.skip("; ".join(skips))
 
-    # Read the same window independently to retain every numeric vote, not just a flag.
-    log_errors: dict[pl.Path, str] = {}
-    lines = logfiles.search_lines_round(
-        searches=weight_searches, regex=leios.MSG_VOTED, log_errors=log_errors
+    log_errors: dict[str, dict[pl.Path, str]] = {
+        "acquired_votes": {},
+        "announcements": {},
+    }
+    acquired_lines = logfiles.search_lines_round(
+        searches=acquired_searches,
+        regex=rf"LeiosVoteAcquired|{leios.MSG_CERTIFIED}|{_VOTE_HANDLER_CONTINUATION}",
+        log_errors=log_errors["acquired_votes"],
+        join_rotated_lines=True,
     )
-    assert not log_errors, log_errors
+    announcement_lines = logfiles.search_lines_round(
+        searches=announcement_searches,
+        regex="LeiosBlockAnnounced",
+        log_errors=log_errors["announcements"],
+        join_rotated_lines=True,
+    )
+    assert not any(log_errors.values()), log_errors
+    acquired_lines = {
+        path: [line for line in log_lines if _acquired_line_time(line) >= history_start]
+        for path, log_lines in acquired_lines.items()
+    }
+    announcements: dict[str, dict] = {}
+    for log_lines in announcement_lines.values():
+        for line in log_lines:
+            record = json.loads(line)
+            assert record["data"]["kind"] == "LeiosBlockAnnounced", record
+            if announcement_start <= datetime.datetime.fromisoformat(record["at"]) <= window_end:
+                rb_hash = record["data"]["rbHash"]
+                assert re.fullmatch(r"[0-9a-f]{64}", rb_hash), record
+                slot = record["data"].get("ebSlot")
+                assert type(slot) is int and slot >= 0, f"Invalid announcement slot: {record}"
+                announcements[rb_hash] = record
     total = sum(int(p["stakeSet"]) for p in state.snapshot["pools"].values())
     assert total > 0, state.snapshot
     weights = {
-        name: [float(m) for line in lines[path] for m in re.findall(r"weight=([0-9.eE+-]+)", line)]
+        name: [
+            float(m)
+            for line in lines[path]
+            if re.search(leios.MSG_VOTED, line)
+            for m in re.findall(r"weight=([0-9.eE+-]+)", line)
+        ]
         for name, path in pool_logs.items()
     }
     helpers.write_json(
@@ -694,9 +1876,18 @@ def _observe_committee_votes(
         content={
             "epoch": state.epoch,
             "members": sorted(state.members),
+            "seats": state.seats,
+            "threshold": str(state.threshold),
+            "window_start": window_start.isoformat(),
+            "window_end": window_end.isoformat(),
+            "trace_history_start": history_start.isoformat(),
+            "announcements": announcements,
             "pool_ids": pool_ids,
             "snapshot": state.snapshot,
             "observed_weights": weights,
+            "acquired_vote_lines": {
+                name: acquired_lines[path] for name, path in pool_logs.items() if check_acquired
+            },
         },
     )
     for name, pool_id in pool_ids.items():
@@ -710,6 +1901,45 @@ def _observe_committee_votes(
             assert all(
                 w == pytest.approx(float(expected_weight), rel=1e-12) for w in weights[name]
             ), f"{name} weights {weights[name]}, expected {expected_weight}"
+
+    announcement_times = {
+        rb_hash: datetime.datetime.fromisoformat(record["at"])
+        for rb_hash, record in announcements.items()
+    }
+    # The forge path stamps the EB and its announcing RB with the same slot.
+    announced_epochs = {
+        rb_hash: (record["data"]["ebSlot"] + cluster_obj.slots_offset) // cluster_obj.epoch_length
+        for rb_hash, record in announcements.items()
+    }
+    peer_certified_by_receiver = (
+        _peer_certified_rbs_by_receiver(
+            lines=lines,
+            announcements=announcements,
+            announced_epochs=announced_epochs,
+            epoch=state.epoch,
+        )
+        if check_acquired
+        else {}
+    )
+    for name, path in pool_logs.items():
+        with subtests.test(check="acquired_votes", phase=name_template, receiver=name):
+            if not check_acquired:
+                pytest.skip(
+                    f"The acquired-vote oracle supports at most {MAX_OBSERVED_COMMITTEE_SIZE} seats"
+                )
+            summary = _check_acquired_votes(
+                lines=acquired_lines[path],
+                state=state,
+                announced=announcement_times,
+                announced_epochs=announced_epochs,
+                window_start=window_start,
+                window_end=window_end,
+                expect_acquisitions=leios.MSG_VOTED in found[path],
+                peer_certified_rbs=peer_certified_by_receiver[path],
+            )
+            helpers.write_json(
+                out_file=pl.Path(f"{name_template}_{name}_acquired.json"), content=summary
+            )
 
 
 def _prepare_committee_change(
@@ -772,8 +2002,9 @@ class TestLeiosCommitteeRank:
           without fresh votes from the retired pool, and votes/certificates from
           its replacement committee
 
-        Each observation also checks numeric own-vote weights against the set stake
-        snapshot. All scenarios share one whole-cluster-locked disposable instance,
+        Each observation also checks own/acquired vote weights against the set stake
+        snapshot, acquired tallies by unique seat, and the quorum against matching
+        receiver-local certificates. All scenarios share one locked disposable instance,
         which is respun afterwards. Retirement's effect runs last, but scheduling
         it earlier overlaps the epoch waits. A failed or skipped phase stops
         dependent phases rather than producing cascading failures.

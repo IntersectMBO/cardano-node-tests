@@ -147,7 +147,7 @@ NEW_TIP_RE = (
 
 _NOT_VOTED_MSGS_SET = frozenset(NOT_VOTED_MSGS)
 _NOT_VOTED_KEY_MSGS_SET = frozenset(NOT_VOTED_KEY_MSGS)
-_VOTE_OUTCOME_MSGS_SET = frozenset(
+VOTE_OUTCOME_MSGS = frozenset(
     (
         MSG_VOTED,
         MSG_ANNOUNCEMENT_ACCEPTED,
@@ -525,7 +525,7 @@ def collect_vote_outcome_msgs(
 
         logfiles.search_round(
             searches=searches,
-            missing_msgs=lambda search: _VOTE_OUTCOME_MSGS_SET - search.found,
+            missing_msgs=lambda search: VOTE_OUTCOME_MSGS - search.found,
             log_errors=log_errors,
         )
 

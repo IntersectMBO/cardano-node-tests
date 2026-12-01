@@ -174,6 +174,16 @@ class RotableLog:
     inode: int
 
 
+@dataclasses.dataclass
+class LogCursor:
+    """In-memory tail search position and matches, independent of error-checker offsets."""
+
+    seek_offset: int
+    inode: int | None
+    timestamp: float
+    found: set[str] = dataclasses.field(default_factory=set)
+
+
 def _retry_search[T](search_func: tp.Callable[[], T]) -> T:
     """Re-try `search_func` if `FileNotFoundError` is raised.
 
@@ -194,18 +204,42 @@ def _retry_search[T](search_func: tp.Callable[[], T]) -> T:
     raise RuntimeError  # Unreachable, here for linters instead of return
 
 
-def _rotation_index(logfile: pl.Path) -> int:
-    """Return the rotation index of the log file (0 for the live log file).
+def _rotation_index(logfile: pl.Path, *, live_log: pl.Path) -> int:
+    """Return the numbered backup index relative to the full live log name.
 
     A higher index means an older version of the log file (e.g. "node.stdout.2" was
     rotated before "node.stdout.1").
     """
-    suffix = logfile.suffix[1:]
-    return int(suffix) if suffix.isdigit() else 0
+    basename, _, suffix = logfile.name.rpartition(".")
+    return int(suffix) if basename == live_log.name and suffix.isdecimal() else 0
+
+
+def _log_rotation_snapshot(logfile: pl.Path, *, numbered_order: bool) -> list[RotableLog]:
+    """Capture log inodes in the requested rotation order."""
+    # Escape glob metacharacters in the live filename.
+    paths = logfile.parent.glob(f"{glob.escape(logfile.name)}*")
+    return sorted(
+        (
+            RotableLog(logfile=f, seek=0, timestamp=(st := f.stat()).st_mtime, inode=st.st_ino)
+            for f in paths
+            if not numbered_order or f == logfile or _rotation_index(f, live_log=logfile) > 0
+        ),
+        key=lambda r: (
+            0.0 if numbered_order else r.timestamp,
+            -_rotation_index(r.logfile, live_log=logfile),
+        ),
+    )
 
 
 def _get_rotated_logs(
-    logfile: pl.Path, *, seek: int = 0, timestamp: float = 0.0, inode: int | None = None
+    logfile: pl.Path,
+    *,
+    seek: int = 0,
+    timestamp: float = 0.0,
+    inode: int | None = None,
+    end: LogCursor | None = None,
+    numbered_order: bool = False,
+    snapshot: list[RotableLog] | None = None,
 ) -> list[RotableLog]:
     """Return list of versions of the log file (list of `RotableLog`).
 
@@ -215,53 +249,71 @@ def _get_rotated_logs(
     keeps its inode.
 
     When `inode` of the log file the `seek` offset was recorded for is known, the seek offset
-    is applied to the file with the matching inode. If no listed file matches the inode, the
-    seek offset is discarded, as it belongs to a file that no longer exists.
+    is applied to the file with the matching inode. With an `end` cursor, the result stops at
+    that file in numbered rotation order, independent of modification time.
+    A known start inode also limits the result to files from that point on.
+    Missing endpoints in a numbered search raise FileNotFoundError. In other searches
+    the seek offset is discarded when its file is no longer retained.
 
-    When the `inode` is not known, the seek offset is applied to the file with modification
-    time furthest in the past.
+    Without a start inode, the seek offset is applied to the first included file.
+    Use `numbered_order` to also follow rotation order on an unbounded read.
+    Such a read includes every rotation from the start inode onward.
+    A supplied snapshot must already be in the requested order.
 
-    The live log file and the file the seek offset was recorded for are always included,
-    even when their modification time is not newer than `timestamp`. Their already searched
+    The live log file and the files identified by the start and end inodes are always
+    included, even when their modification time is not newer than `timestamp`. Already searched
     content is excluded by the seek offset, so this cannot report anything twice, and it
     protects against filesystems with coarse timestamps, where a line appended shortly
     after the search start can get a modification time that is not newer than the recorded
     search start time.
     """
-    # Get logfile including rotated versions. Escape the file name, so that glob
-    # metacharacters in it (e.g. "[") are matched literally.
-    logfiles = list(logfile.parent.glob(f"{glob.escape(logfile.name)}*"))
-
-    # Get list of logfiles modified after `timestamp`, sorted by their last modification time
-    # from oldest to newest. The live log file and the file matching `inode` are always
-    # included (see the docstring).
-    _logfile_records = [
-        RotableLog(logfile=f, seek=0, timestamp=(st := f.stat()).st_mtime, inode=st.st_ino)
-        for f in logfiles
-    ]
-    _logfile_records = [
-        r
-        for r in _logfile_records
-        if r.timestamp > timestamp or r.logfile == logfile or r.inode == inode
-    ]
-    # Sort by modification time. On filesystems with coarse timestamps the times can be
-    # equal, so use the rotation index (descending - a higher index is an older file) as
-    # a tiebreaker to keep the order deterministic.
-    logfile_records = sorted(
-        _logfile_records, key=lambda r: (r.timestamp, -_rotation_index(r.logfile))
+    end_inode = end.inode if end is not None else None
+    numbered_order |= end is not None
+    from_start_inode = inode is not None and numbered_order
+    records = (
+        _log_rotation_snapshot(logfile, numbered_order=numbered_order)
+        if snapshot is None
+        else snapshot
     )
+    logfile_records = [
+        r
+        for r in records
+        if numbered_order or r.timestamp > timestamp or r.logfile == logfile or r.inode == inode
+    ]
 
-    if not logfile_records:
-        return []
+    if end is not None:
+        end_index = next(
+            (i for i, rec in enumerate(logfile_records) if rec.inode == end_inode), None
+        )
+        if end_index is None:
+            msg = f"Log file containing the cutoff for '{logfile}' is no longer retained"
+            raise FileNotFoundError(msg)
+        logfile_records = logfile_records[: end_index + 1]
 
     if inode is not None:
         for i, rec in enumerate(logfile_records):
             if rec.inode == inode:
                 logfile_records[i] = dataclasses.replace(rec, seek=seek)
-                break
+                return logfile_records[i:] if from_start_inode else logfile_records
+        if from_start_inode:
+            msg = f"Log file containing the start for '{logfile}' is no longer retained"
+            raise FileNotFoundError(msg)
     else:
-        # The `seek` value belongs to the log file with modification time furthest in the past
-        logfile_records[0] = dataclasses.replace(logfile_records[0], seek=seek)
+        if numbered_order:
+            # Use mtime to find the start of a historical slice, then follow
+            # all intervening files regardless of their mtimes.
+            start_index = next(
+                (
+                    i
+                    for i, rec in enumerate(logfile_records)
+                    if rec.timestamp > timestamp or rec.logfile == logfile or rec.inode == end_inode
+                ),
+                len(logfile_records),
+            )
+            logfile_records = logfile_records[start_index:]
+        # The seek offset belongs to the first included file.
+        if logfile_records:
+            logfile_records[0] = dataclasses.replace(logfile_records[0], seek=seek)
 
     return logfile_records
 
@@ -462,13 +514,16 @@ def _get_ignore_regex(
     return "|".join(valid_regexes) or "nothing_to_ignore"
 
 
-def _resume_at_line_boundary(fb: tp.BinaryIO, pos: int, size: int) -> None:
+def _resume_at_line_boundary(
+    fb: tp.BinaryIO, pos: int, size: int, *, join_rotated_lines: bool = False
+) -> bool:
+    """Seek to the scan start and report whether to discard the first joined line."""
     if pos <= 0:
         fb.seek(0, io.SEEK_SET)
-        return
-    if pos >= size:
+        return False
+    if pos >= size and not join_rotated_lines:
         fb.seek(size, io.SEEK_SET)
-        return
+        return False
 
     fb.seek(pos - 1, io.SEEK_SET)
     prev = fb.read(1)
@@ -478,13 +533,46 @@ def _resume_at_line_boundary(fb: tp.BinaryIO, pos: int, size: int) -> None:
         nxt = fb.read(1)
         if prev == b"\r" and nxt == b"\n":
             # We were at CR|LF — already consumed the '\n', good.
-            return
+            return False
         # Otherwise we moved forward; rewind one byte to pos
         fb.seek(pos, io.SEEK_SET)
-        return
+        return False
 
-    # In the middle of a line: skip to next newline
+    # Joined reads discard the line after finding its end, possibly in a backup's successor.
+    if join_rotated_lines:
+        return True
     fb.readline()
+    return False
+
+
+def _joined_log_snapshot(logfile: pl.Path) -> list[RotableLog]:
+    """Reject gaps indicating that a joined stream may be mid-rollover."""
+    snapshot = _log_rotation_snapshot(logfile, numbered_order=True)
+    if not snapshot or any(
+        _rotation_index(log.logfile, live_log=logfile) != index
+        for index, log in enumerate(reversed(snapshot))
+    ):
+        msg = f"Incomplete log rotation sequence for '{logfile}'"
+        raise FileNotFoundError(msg)
+    return snapshot
+
+
+def _starts_with_line_suffix(*, snapshot: list[RotableLog], start_log: RotableLog) -> bool:
+    """Check the last nonempty predecessor in the reader's rotation snapshot."""
+    preceding = itertools.takewhile(lambda log: log.inode != start_log.inode, snapshot)
+    for previous in reversed(list(preceding)):
+        with previous.logfile.open("rb") as fb:
+            if os.fstat(fb.fileno()).st_ino != previous.inode:
+                msg = f"Log file '{previous.logfile}' was rotated during search."
+                raise FileNotFoundError(msg)
+            last_byte = b""
+            if fb.seek(0, io.SEEK_END):
+                fb.seek(-1, io.SEEK_END)
+                last_byte = fb.read(1)
+            _validate_inode(previous)
+            if last_byte:
+                return last_byte not in (b"\n", b"\r")
+    return False
 
 
 def _split_complete_lines(buf: bytes) -> tuple[list[bytes], bytes]:
@@ -783,6 +871,8 @@ def find_msgs_in_logs(
     inode: int | None = None,
     only_first: bool = False,
     encoding: str = "utf-8",
+    end: LogCursor | None = None,
+    join_rotated_lines: bool = False,
 ) -> list[str]:
     """Find messages in log using a *byte* seek offset (binary mode).
 
@@ -797,12 +887,14 @@ def find_msgs_in_logs(
         inode: Inode of the log file the `seek_offset` was recorded for (optional).
         only_first: If True, return immediately after the first match.
         encoding: Text encoding used to decode matched lines (default: "utf-8").
+        end: Optional exclusive byte cutoff in a live or rotated log.
+        join_rotated_lines: Treat adjacent rotations as chunks of the same stream.
 
     Returns:
         Matching log lines (decoded to str, without trailing newlines). An unterminated
         final line of the live log file is not searched, so a truncated line is never
-        returned for it. An unterminated final line of a rotated log file is searched,
-        as it is the file's final content.
+        returned for it. An unterminated final line of a rotated log file is searched
+        unless the cutoff is in that file or rotations are joined.
 
     Raises:
         FileNotFoundError: When the log file keeps getting rotated during the search.
@@ -810,68 +902,121 @@ def find_msgs_in_logs(
             caller needs the matching lines, and an empty result would be misread
             as "no matches".
     """
+    lines, _ = _find_msgs_in_logs(
+        regex=regex,
+        logfile=logfile,
+        seek_offset=seek_offset,
+        timestamp=timestamp,
+        inode=inode,
+        only_first=only_first,
+        encoding=encoding,
+        end=end,
+        join_rotated_lines=join_rotated_lines,
+    )
+    return lines
+
+
+def _find_msgs_in_logs(
+    *,
+    regex: str,
+    logfile: pl.Path,
+    seek_offset: int,
+    timestamp: float,
+    inode: int | None,
+    end: LogCursor | None,
+    only_first: bool = False,
+    encoding: str = "utf-8",
+    join_rotated_lines: bool = False,
+) -> tuple[list[str], tuple[int, int | None]]:
+    """Read matching lines and return the position after the last complete line."""
     # Compile as BYTES regex for speed; note: \w/\b are ASCII-only in bytes mode.
     regex_b = _compile_bytes_from_str(pat=regex)
 
-    def _search() -> list[str]:
+    def _search() -> tuple[list[str], tuple[int, int | None]]:
         lines_found: list[str] = []
+        position = (seek_offset, inode)
+        leftover = b""
 
-        for logfile_rec in _get_rotated_logs(
+        snapshot = _joined_log_snapshot(logfile) if join_rotated_lines else None
+        rotated_logs = _get_rotated_logs(
             logfile=logfile,
             seek=seek_offset,
             timestamp=timestamp,
             inode=inode,
-        ):
+            end=end,
+            numbered_order=join_rotated_lines,
+            snapshot=snapshot,
+        )
+        # A cursor at byte zero may have been captured between two writes
+        # of the same line, after the first write rotated into a backup.
+        discard_initial = bool(
+            snapshot
+            and rotated_logs
+            and rotated_logs[0].seek == 0
+            and _starts_with_line_suffix(snapshot=snapshot, start_log=rotated_logs[0])
+        )
+        for logfile_rec in rotated_logs:
             path = logfile_rec.logfile
             size = path.stat().st_size
+            cutoff = end.seek_offset if end is not None and logfile_rec.inode == end.inode else None
             start = _validated_start(seek=logfile_rec.seek, size=size)
 
             with path.open("rb", buffering=BUFFER_SIZE) as fb:
                 _validate_inode(logfile_rec)
-                _resume_at_line_boundary(fb=fb, pos=start, size=size)
+                discard_initial |= _resume_at_line_boundary(
+                    fb=fb, pos=start, size=size, join_rotated_lines=join_rotated_lines
+                )
+                file_start = fb.tell()
 
-                leftover = b""
                 while True:
-                    chunk = fb.read(BUFFER_SIZE)
+                    read_size = (
+                        BUFFER_SIZE
+                        if cutoff is None
+                        else min(BUFFER_SIZE, max(0, cutoff - fb.tell()))
+                    )
+                    chunk = fb.read(read_size)
                     if not chunk:
                         break
 
                     buf = leftover + chunk
                     lines_b, leftover = _split_complete_lines(buf=buf)
-
-                    for line_b in lines_b:
+                    complete_lines = lines_b[1:] if discard_initial else lines_b
+                    discard_initial = discard_initial and not lines_b
+                    for line_b in complete_lines:
                         if regex_b.search(line_b):
                             line = line_b.decode(encoding, errors="surrogateescape")
                             lines_found.append(line)
                             if only_first:
-                                return lines_found
+                                return lines_found, position
 
                 # An unterminated final line of a rotated log file is its final content,
                 # so search it as well (a trailing CR is a line terminator here). An
                 # unterminated final line of the live log file is skipped - it is
                 # searched once complete, and a truncated line must not be returned to
                 # callers that parse the line content.
-                if leftover and path != logfile and regex_b.search(leftover.rstrip(b"\r")):
+                if (
+                    leftover
+                    and not join_rotated_lines
+                    and cutoff is None
+                    and path != logfile
+                    and regex_b.search(leftover.rstrip(b"\r"))
+                ):
                     lines_found.append(
                         leftover.rstrip(b"\r").decode(encoding, errors="surrogateescape")
                     )
                     if only_first:
-                        return lines_found
-        return lines_found
+                        return lines_found, position
+                # An incomplete line may have started in a preceding inode.
+                read_end = min(cutoff, fb.tell()) if cutoff is not None else fb.tell()
+                position = (
+                    (read_end - len(leftover), logfile_rec.inode)
+                    if not discard_initial and len(leftover) <= fb.tell() - file_start
+                    else position
+                )
+                leftover = leftover if join_rotated_lines else b""
+        return lines_found, position
 
-    lines_found = _retry_search(_search)
-
-    return lines_found
-
-
-@dataclasses.dataclass
-class LogCursor:
-    """In-memory tail search position and matches, independent of error-checker offsets."""
-
-    seek_offset: int
-    inode: int
-    timestamp: float
-    found: set[str] = dataclasses.field(default_factory=set)
+    return _retry_search(_search)
 
 
 def get_log_position(logfile: pl.Path) -> tuple[int, int, float]:
@@ -925,10 +1070,10 @@ def find_msgs(
 
 
 def init_searches(logfiles_list: tp.Iterable[pl.Path]) -> dict[pl.Path, LogCursor]:
-    """Return a tail cursor for each log file, starting at its current end."""
+    """Capture current log ends, retrying if a live path is briefly missing."""
     searches: dict[pl.Path, LogCursor] = {}
     for logfile in logfiles_list:
-        seek_offset, inode, timestamp = get_log_position(logfile)
+        seek_offset, inode, timestamp = _retry_search(functools.partial(get_log_position, logfile))
         searches[logfile] = LogCursor(seek_offset=seek_offset, inode=inode, timestamp=timestamp)
     return searches
 
@@ -939,21 +1084,24 @@ def _search_one[T](
     search: LogCursor,
     search_func: tp.Callable[..., T],
     log_errors: dict[pl.Path, str],
+    advance: bool = True,
 ) -> T | None:
-    """Search one tail, advancing its cursor only on success.
+    """Search one tail, optionally advancing its cursor on success.
 
     Args:
         logfile: Path to the live log file.
         search: Cursor updated in place.
         search_func: Search accepting logfile, seek_offset, inode and timestamp keywords.
         log_errors: Last error per file; removed when a later search recovers.
+        advance: Advance to the captured live end. A bounded caller can update
+            the cursor using the offset returned by its reader instead.
 
     Returns:
         The search result, or None if rotation prevents the search.
     """
     try:
         # Record before searching so concurrent appends are not skipped next round.
-        next_position = get_log_position(logfile)
+        next_position = get_log_position(logfile) if advance else None
         result = search_func(
             logfile=logfile,
             seek_offset=search.seek_offset,
@@ -968,7 +1116,8 @@ def _search_one[T](
         return None
 
     log_errors.pop(logfile, None)
-    search.seek_offset, search.inode, search.timestamp = next_position
+    if next_position is not None:
+        search.seek_offset, search.inode, search.timestamp = next_position
     return result
 
 
@@ -1004,6 +1153,8 @@ def search_lines_round(
     searches: dict[pl.Path, LogCursor],
     regex: str,
     log_errors: dict[pl.Path, str],
+    ends: dict[pl.Path, LogCursor] | None = None,
+    join_rotated_lines: bool = False,
 ) -> dict[pl.Path, list[str]]:
     """Return matching new lines per log, advancing cursors but not their found sets.
 
@@ -1011,19 +1162,43 @@ def search_lines_round(
         searches: Per-file cursors, updated in place.
         regex: Regex to search for.
         log_errors: Last error per file, updated as by search_round.
+        ends: Optional closing cursor for each log, recorded before reading.
+            Any line split by this cursor is left for the next scan.
+        join_rotated_lines: Match complete lines across files from the same stream
+            and leave any unfinished line for the next scan.
 
     Returns:
         Matching lines per file, or an empty list for a failed search.
     """
     new_lines: dict[pl.Path, list[str]] = {}
     for logfile, search in searches.items():
-        lines = _search_one(
+        if ends is None and not join_rotated_lines:
+            new_lines[logfile] = (
+                _search_one(
+                    logfile=logfile,
+                    search=search,
+                    search_func=functools.partial(find_msgs_in_logs, regex=regex),
+                    log_errors=log_errors,
+                )
+                or []
+            )
+            continue
+        end = ends[logfile] if ends is not None else None
+        scan_timestamp = end.timestamp if end is not None else time.time()
+        result = _search_one(
             logfile=logfile,
             search=search,
-            search_func=functools.partial(find_msgs_in_logs, regex=regex),
+            search_func=functools.partial(
+                _find_msgs_in_logs, regex=regex, end=end, join_rotated_lines=join_rotated_lines
+            ),
             log_errors=log_errors,
+            advance=False,
         )
-        new_lines[logfile] = lines or []
+        if result is None:
+            new_lines[logfile] = []
+            continue
+        new_lines[logfile], (search.seek_offset, search.inode) = result
+        search.timestamp = scan_timestamp
     return new_lines
 
 
