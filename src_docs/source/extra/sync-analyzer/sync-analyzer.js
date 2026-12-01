@@ -90,7 +90,9 @@
 
   function renderPicks() {
     const runs = runsOf(network);
-    byId("versions").replaceChildren(...picks.map((id, i) => {
+    const versions = byId("versions");
+    const focusedIndex = [...versions.querySelectorAll("select")].indexOf(document.activeElement);
+    versions.replaceChildren(...picks.map((id, i) => {
       const row = h("div", "vrow");
       row.style.setProperty("--sw", colorOf(id));
       const label = h("label");
@@ -109,6 +111,7 @@
       row.append(label, remove);
       return row;
     }));
+    versions.querySelectorAll("select")[focusedIndex]?.focus({ preventScroll: true });
     const add = byId("add");
     add.disabled = picks.length >= maxPick() || picks.length >= runs.length;
     add.textContent = picks.length >= maxPick() ? `${maxPick()} of ${maxPick()} versions` : "+ Add version";
@@ -271,9 +274,11 @@
     return captioned("Run facts", table, foot);
   }
 
+  const graphVersion = (runs) => runs.map((r) => r.uploaded).join(",");
+
   function renderGraphs(runs) {
     const ids = runs.map((r) => r.id).sort((a, b) => a - b).join("-");
-    const version = Math.max(...runs.map((r) => Date.parse(r.uploaded) || 0));
+    const version = encodeURIComponent(graphVersion(runs));
     const grid = h("div", "graphs");
     const images = GRAPHS.map(([name, caption], i) => {
       const figure = h("figure", i === 0 ? "lead" : "");
@@ -367,8 +372,25 @@
     if (location.hash !== hash) history.replaceState(null, "", hash);
     byId("graphs-title").textContent = `Graphs: ${runs.map((r) => r.label).join(" vs ")} (${network})`;
     renderGraphs(runs);
-    byId("numbers").replaceChildren(eraTable(runs), factsTable(runs));
+    renderNumbers(runs);
     note(runs.length === 1 ? "Rendered for one run." : `Rendered for ${runs.length} runs on one graph. The legend in each graph names the version; the colours match the swatches above.`);
+  }
+
+  function renderNumbers(runs) {
+    byId("numbers").replaceChildren(eraTable(runs), factsTable(runs));
+  }
+
+  function refreshResults(previous) {
+    if (shown === null) return;
+    const runs = shown.map(runById);
+    if (runs.some((r) => !r || r.environment !== network)) {
+      clearResults();
+      return;
+    }
+    // Refresh the displayed comparison independently of edits to the pickers.
+    const oldRuns = shown.map((id) => previous.runs.find((r) => r.id === id));
+    if (graphVersion(runs) !== graphVersion(oldRuns)) renderGraphs(runs);
+    if (runs.some((r, i) => JSON.stringify(r.facts) !== JSON.stringify(oldRuns[i].facts))) renderNumbers(runs);
   }
 
   function renderUpdated(problem) {
@@ -406,7 +428,11 @@
         renderNetworks();
         picks = picks.filter((id) => runById(id) && runById(id).environment === network);
         if (!picks.length) resetPicks();
-        else { renderPicks(); renderRuns(); }
+        else {
+          refreshResults(before);
+          renderPicks();
+          renderRuns();
+        }
       }
       renderUpdated();
     } catch (err) {

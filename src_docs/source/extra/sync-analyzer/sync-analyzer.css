@@ -82,6 +82,7 @@ body { margin: 0; background: var(--bg); color: var(--fg); font: 15px/1.45 var(-
 .seg button:last-child { border-right: 0; }
 .seg button[aria-pressed="true"] { background: var(--accent); color: var(--bg); }
 button:focus-visible, select:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.seg button[aria-pressed="true"]:focus-visible { outline-color: currentColor; }
 .versions { display: grid; gap: 10px; }
 .vrow { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 6px; align-items: end; min-width: 0; }
 .vrow label { display: grid; gap: 4px; min-width: 0; color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: 0.07em; }
@@ -127,7 +128,7 @@ figure img.failed { display: none; }
 figure .problem { color: var(--amber); font-size: 13px; border: 1px dashed var(--amber); border-radius: 6px; padding: 16px; text-align: center; }
 figcaption { font-size: 13px; color: var(--muted); }
 /* Numbers */
-.numbers { display: grid; gap: 16px; }
+.numbers { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; }
 .tablewrap { overflow-x: auto; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; }
 /* Up to four runs side by side must fit the column: tight cells, and the facts wrap. */
 table { width: 100%; border-collapse: collapse; font-size: 13px; font-variant-numeric: tabular-nums; }
