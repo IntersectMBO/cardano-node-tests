@@ -116,6 +116,16 @@ h2 { margin: 0 0 10px; font-size: 15px; font-weight: 600; }
 .run dd { margin: 0; font-family: var(--font-num); font-size: 12.5px; overflow-wrap: anywhere; }
 .run .btn { justify-self: start; margin-top: 4px; font-size: 13px; padding: 6px 12px; }
 .empty { border: 1px dashed var(--line); border-radius: 8px; padding: 24px; color: var(--muted); text-align: center; }
+.ready { border: 1px solid var(--line); border-radius: 10px; padding: 28px 24px; display: grid; gap: 16px; justify-items: center; background: linear-gradient(180deg, var(--soft), transparent 70%); }
+.ready-title { margin: 0; font-size: 18px; font-weight: 600; text-align: center; }
+.ready-bars { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 10px 12px; align-items: center; width: min(100%, 560px); }
+.ready-name, .ready-time { font-family: var(--font-num); font-size: 13px; }
+.ready-time { color: var(--muted); }
+.ready-bar { height: 14px; border-radius: 7px; background: var(--sw, var(--line)); width: var(--len, 0%); min-width: 4px; animation: ready-grow .7s ease-out; transform-origin: left; }
+@keyframes ready-grow { from { transform: scaleX(0); } to { transform: scaleX(1); } }
+@media (prefers-reduced-motion: reduce) { .ready-bar { animation: none; } }
+.ready-sub { margin: 0; color: var(--muted); font-size: 13px; text-align: center; max-width: 560px; }
+.btn.ready-go { font-size: 15px; font-weight: 600; border-radius: 9px; padding: 11px 22px; }
 /* Graphs: the progress curve leads at full width, the four others sit two by two under it. */
 .graphs { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
 @media (max-width: 900px) { .graphs { grid-template-columns: minmax(0, 1fr); } }

@@ -44,6 +44,11 @@
     return n;
   };
   const byId = (id) => document.getElementById(id);
+  // Made here and not in the page file, so a cached copy of that file cannot lack it.
+  const clear = h("button", "secondary", "Clear all");
+  clear.type = "button";
+  clear.disabled = true;
+  byId("gen").after(clear);
   const fmt = (n) => Math.round(n).toLocaleString("en-US");
   const hms = (s) => {
     const t = Math.round(s);
@@ -85,9 +90,20 @@
     }));
   }
 
+  // The newest run of each of the newest versions, oldest first like the cards and graphs.
+  function newestPicks() {
+    const versions = new Set();
+    const ids = [];
+    for (const r of runsOf(network).reverse()) {
+      if (versions.has(r.version)) continue;
+      versions.add(r.version);
+      ids.push(r.id);
+    }
+    return ids.slice(0, maxPick()).reverse();
+  }
+
   function resetPicks() {
-    const runs = runsOf(network);
-    picks = runs.length ? [runs[runs.length - 1].id] : [];
+    picks = newestPicks();
     renderNetworks();
     renderPicks();
     renderRuns();
@@ -122,6 +138,7 @@
     add.disabled = picks.length >= maxPick() || picks.length >= runs.length;
     add.textContent = picks.length >= maxPick() ? `${maxPick()} of ${maxPick()} versions` : "+ Add version";
     byId("gen").disabled = !picks.length;
+    renderStart();
   }
 
   function addPick() {
@@ -159,12 +176,54 @@
     byId("runs").replaceChildren(...(runs.length ? runs.map(runCard) : [h("div", "empty", `No stored runs on ${network} yet.`)]));
   }
 
+  // The picks are the default whatever their order, which only sets the letters.
+  const atDefault = () => String(picks.slice().sort()) === String(newestPicks().sort());
+
+  // Keeps the graphs panel on the current picks until a graph is drawn, and
+  // Clear all enabled while there is a drawn graph or a changed pick to undo.
+  function renderStart() {
+    clear.disabled = shown === null && atDefault();
+    clear.title = clear.disabled ? "Nothing to clear" : "Remove the graphs and go back to the newest versions";
+    if (shown !== null) return;
+    const focused = document.activeElement.classList.contains("ready-go");
+    byId("graphs").replaceChildren(picks.length ? readyPanel() : h("div", "empty", "The graphs show here after the first sync run is uploaded."));
+    if (focused) byId("graphs").querySelector(".ready-go")?.focus({ preventScroll: true });
+  }
+
+  // What the picks hold before any graph is drawn: each run's sync time as a bar,
+  // from the run list alone, and the button that loads the graphs.
+  function readyPanel() {
+    const panel = h("div", "ready");
+    if (new Set(picks).size !== picks.length) {
+      panel.append(h("p", "ready-title", "The same run is selected twice"), h("p", "ready-sub", "Change one or remove it."));
+      return panel;
+    }
+    const runs = ordered();
+    const longest = Math.max(...runs.map((r) => (r.facts && r.facts.seconds) || 0));
+    const title = runs.length === 1 ? `cardano-node ${runs[0].label} is ready` : `${atDefault() ? `The ${runs.length} newest versions` : `${runs.length} versions`} are ready to compare`;
+    panel.append(h("p", "ready-title", title));
+    const bars = h("div", "ready-bars");
+    for (const r of runs) {
+      const seconds = r.facts && r.facts.seconds;
+      const bar = h("span", "ready-bar");
+      bar.style.setProperty("--sw", colorOf(r.id));
+      bar.style.setProperty("--len", longest && seconds ? `${(100 * seconds / longest).toFixed(1)}%` : "0%");
+      bars.append(h("span", "ready-name", columnLabel(r, runs)), bar, h("span", "ready-time", seconds ? hms(seconds) : "–"));
+    }
+    const go = h("button", "btn ready-go", "Load graphs");
+    go.type = "button";
+    // The button goes with its panel; hand the focus to the one that stays.
+    go.addEventListener("click", () => { show(); byId("gen").focus({ preventScroll: true }); });
+    panel.append(bars, h("p", "ready-sub", `Full sync time on ${network}, hours:minutes:seconds. One run per version, so small gaps prove nothing. The graphs add sync progress, eras, epochs, RAM and CPU.`), go);
+    return panel;
+  }
+
   function clearResults() {
     clearCharts();
     shown = null;
     if (location.hash) history.replaceState(null, "", location.pathname + location.search);
     byId("graphs-title").textContent = "Graphs";
-    byId("graphs").replaceChildren(h("div", "empty", `Pick one to ${maxPick()} versions, then Generate graphs.`));
+    renderStart();
     byId("numbers").replaceChildren(h("div", "empty", "The tables fill in with the graphs."));
     note("");
   }
@@ -564,6 +623,7 @@
     if (!runs.length) return;
     shown = runs.map((r) => r.id);
     renderRuns();
+    renderStart();
     const hash = `#${shown.slice().sort((a, b) => a - b).join("-")}`;
     if (location.hash !== hash) history.replaceState(null, "", hash);
     byId("graphs-title").textContent = `Graphs: ${runs.map((r) => r.label).join(" vs ")} (${network})`;
@@ -614,6 +674,7 @@
       if (!valid(doc)) throw new Error("unexpected data");
       const first = !data;
       const changed = first || doc.generated_at !== data.generated_at;
+      const untouched = !first && shown === null && atDefault();
       data = doc;
       if (first) {
         // Read the address before the reset clears it.
@@ -623,7 +684,8 @@
       } else if (changed) {
         renderNetworks();
         picks = picks.filter((id) => runById(id) && runById(id).environment === network);
-        if (!picks.length) resetPicks();
+        // An untouched page follows the feed to the versions that are newest now.
+        if (!picks.length || (untouched && !atDefault())) resetPicks();
         else {
           refreshResults(before);
           renderPicks();
@@ -686,6 +748,7 @@
 
   byId("add").addEventListener("click", addPick);
   byId("gen").addEventListener("click", show);
+  clear.addEventListener("click", () => { resetPicks(); (document.querySelector(".ready-go") || byId("gen")).focus({ preventScroll: true }); });
 
   window.addEventListener("hashchange", () => { if (data) showFromHash(); });
 
