@@ -4,80 +4,98 @@ on:
   workflow_call:
     inputs:
       env-path:
+        description: "Repository-relative path to a file with additional environment variables"
         required: false
         type: string
         default: ""
       node_rev:
+        description: "cardano-node revision to test; defaults to master"
         required: false
         type: string
         default: ""
       cli_rev:
+        description: "cardano-cli revision to test; defaults to the CLI bundled with the node"
         required: false
         type: string
         default: ""
       dbsync_rev:
+        description: "cardano-db-sync revision to test; leave empty to disable db-sync"
         required: false
         type: string
         default: ""
       cluster_era:
+        description: "Cluster era and protocol version, such as 'conway 11' or 'dijkstra 12'"
         required: false
         type: string
         default: ""
       markexpr:
+        description: "Pytest marker expression or preset used to select tests, without the -m flag"
         required: false
         type: string
         default: ""
       utxo_backend:
+        description: "UTxO storage backend for the test cluster, such as mem or disk"
         required: false
         type: string
         default: ""
       consensus_mode:
+        description: "Consensus mode for the test cluster: Praos or Genesis"
         required: false
         type: string
         default: ""
       allow_unstable_error_msgs:
+        description: "Allow known error-message assertions to vary across node and CLI versions"
         required: false
         type: boolean
         default: false
       byron_cluster:
+        description: "Start the test cluster in the Byron era"
         required: false
         type: boolean
         default: false
       testrun_name:
+        description: "Tcache run name used to import results and look up previously passed tests"
         required: false
         type: string
         default: ""
       skip_passed:
+        description: "Skip tests recorded as passed in Tcache for the given testrun_name"
         required: false
         type: boolean
         default: false
       session_timeout:
+        description: "Time limit for the pytest session, such as 45m or 4h"
         required: false
         type: string
         default: ""
       ci_args:
+        description: "Additional command-line arguments passed to pytest"
         required: false
         type: string
         default: ""
       history_name:
-        # Deliberately not `testrun_name`: that one also switches on the
-        # `/results` import below, which nightly runs must stay out of.
+        description: "Tcache history name for failed nightly reports, independent of the /results import"
         required: false
         type: string
         default: ""
     secrets:
       TCACHE_BASIC_AUTH:
+        description: "HTTP Basic Auth credentials for Tcache in username:password format"
         required: false
       TCACHE_URL:
         description: "Tcache service base URL, without an endpoint suffix"
         required: false
       CI_FAIL_MAILS:
+        description: "Recipient addresses for failure emails from scheduled runs"
         required: false
       GMAIL_USERNAME:
+        description: "Gmail account used to send failure emails"
         required: false
       GMAIL_PASSWORD:
+        description: "SMTP password for the Gmail account used to send failure emails"
         required: false
       COPILOT_GITHUB_TOKEN:
+        description: "GitHub token used by Copilot CLI to analyze test failures"
         required: false
 
 env:
