@@ -6,6 +6,8 @@
   const API = new URL("sync-analyzer/", new URL(SOURCE, location.href)).href;
   const REPORTS_PAGE = "../test_results/sync_tests.html";
   const REFRESH_MS = 300000;
+  const MAX_SERIES_RETRIES = 2;
+  const MAX_RETRY_WAIT_MS = 5000;
   const THEME_KEY = "cardano-test-runs-theme";
   const LETTERS = ["A", "B", "C", "D"];
   const COLORS = ["var(--run-a)", "var(--run-b)", "var(--run-c)", "var(--run-d)"];
@@ -27,6 +29,7 @@
   let shown = null;
   let chartRequest = null;
   let charts = [];
+  let plotlyLoad = null;
   // The server names how many runs a pick may hold.
   const maxPick = () => Math.min(LETTERS.length, (data && data.max_pick) || LETTERS.length);
 
@@ -287,8 +290,57 @@
     charts = [];
   }
 
+  function loadPlotly() {
+    if (!plotlyLoad) {
+      plotlyLoad = new Promise((resolve, reject) => {
+        const script = document.createElement("script");
+        script.src = "https://cdn.jsdelivr.net/npm/plotly.js-basic-dist-min@4.3.1/plotly-basic.min.js";
+        script.integrity = "sha384-a9dSNTqokvbB2fBqbZ5jXASQCrbOqiPUamBRgRefEpjobx77awiWQGAP/IPwqrXh";
+        script.crossOrigin = "anonymous";
+        const failed = () => {
+          script.remove();
+          plotlyLoad = null;
+          reject(new Error("The chart library could not be loaded."));
+        };
+        script.addEventListener("load", () => window.Plotly ? resolve() : failed(), { once: true });
+        script.addEventListener("error", failed, { once: true });
+        document.head.append(script);
+      });
+    }
+    return plotlyLoad;
+  }
+
+  function retryWait(header) {
+    if (!header) return 1000;
+    if (/^\d+$/.test(header)) return Number(header) * 1000;
+    const date = Date.parse(header);
+    return Number.isNaN(date) ? 1000 : Math.max(0, date - Date.now());
+  }
+
+  function waitBeforeRetry(ms, signal) {
+    signal.throwIfAborted();
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        signal.removeEventListener("abort", cancel);
+        resolve();
+      }, ms);
+      function cancel() {
+        clearTimeout(timer);
+        reject(signal.reason);
+      }
+      signal.addEventListener("abort", cancel, { once: true });
+    });
+  }
+
   async function loadSeries(run, signal) {
-    const response = await fetch(`${API}runs/${encodeURIComponent(run.id)}/series.json`, { signal });
+    const url = `${API}runs/${encodeURIComponent(run.id)}/series.json`;
+    let response = await fetch(url, { signal });
+    for (let retry = 0; response.status === 503 && retry < MAX_SERIES_RETRIES; retry += 1) {
+      const delay = retryWait(response.headers.get("Retry-After"));
+      if (delay > MAX_RETRY_WAIT_MS) break;
+      await waitBeforeRetry(delay, signal);
+      response = await fetch(url, { signal });
+    }
     if (!response.ok) {
       const error = await response.json().catch(() => null);
       throw new Error(error?.message || `HTTP ${response.status}`);
@@ -387,6 +439,7 @@
   async function drawChart(grid, graph, datasets, signal) {
     const lead = graph.key === "progress";
     const era = graph.key === "era_seconds";
+    const touch = matchMedia("(any-pointer: coarse)").matches;
     const figure = h("figure", lead ? "lead" : "");
     const caption = h("figcaption", "", graph.caption);
     const plot = h("div", "sync-chart");
@@ -411,8 +464,13 @@
         yaxis: { title: { text: graph.y }, automargin: true, gridcolor: theme.grid, rangemode: "tozero" },
         legend: { orientation: "h", y: 1.02, yanchor: "bottom" },
         barmode: "stack",
+        dragmode: touch ? false : "zoom",
         ...(lead ? progressGuides(datasets) : {}),
-      }, { responsive: true, displaylogo: false });
+      }, {
+        responsive: true,
+        displaylogo: false,
+        modeBarButtonsToRemove: touch ? ["zoom2d", "pan2d", "select2d", "lasso2d"] : [],
+      });
     } catch (error) {
       window.Plotly.purge(plot);
       plot.replaceWith(h("div", "problem", `Could not draw this chart: ${error.message}`));
@@ -424,22 +482,39 @@
     }
     const runPositions = era ? [] : datasets.filter(({ series }) => series[graph.key].length).map(({ position }) => position);
     charts.push({ plot, runPositions });
+    if (touch) {
+      const zoom = h("button", "btn secondary chart-zoom", "Drag to zoom");
+      zoom.type = "button";
+      zoom.setAttribute("aria-label", `Drag to zoom: ${graph.caption}`);
+      zoom.setAttribute("aria-pressed", "false");
+      zoom.addEventListener("click", () => {
+        const enabled = zoom.getAttribute("aria-pressed") !== "true";
+        window.Plotly.relayout(plot, { dragmode: enabled ? "zoom" : false });
+        zoom.setAttribute("aria-pressed", String(enabled));
+      });
+      figure.append(zoom);
+    }
   }
 
   async function renderGraphs(runs) {
     clearCharts();
     chartRequest = new AbortController();
     const { signal } = chartRequest;
-    const status = h("p", "graph-status", "Loading chart data...");
+    const status = h("p", "graph-status", "Loading chart library...");
     status.setAttribute("role", "status");
     const grid = h("div", "graphs");
     byId("graphs").replaceChildren(status, grid);
-    if (!window.Plotly) {
+    try {
+      await loadPlotly();
+    } catch (error) {
+      if (signal.aborted) return;
       status.classList.add("problem");
-      status.textContent = "The chart library could not be loaded.";
+      status.textContent = error.message;
       return;
     }
+    if (signal.aborted) return;
 
+    status.textContent = "Loading chart data...";
     const responses = await Promise.allSettled(runs.map((run) => loadSeries(run, signal)));
     if (signal.aborted) return;
     const datasets = [];
