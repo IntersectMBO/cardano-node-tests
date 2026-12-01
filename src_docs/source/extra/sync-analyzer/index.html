@@ -4,8 +4,8 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Cardano Sync Results</title>
-  <!-- The run list published by the testing-results-cache service. Its graphs and zips are served next to it, under sync-analyzer/. -->
-  <meta name="sync-analyzer-data" content="https://dashboard-3-74-115-22.nip.io/sync_analyzer.json">
+  <!-- The results service publishes the run list, chart data, and ZIP downloads. -->
+  <meta name="sync-analyzer-data" content="https://analyzer-3-74-115-22.nip.io/sync_analyzer.json">
   <link rel="stylesheet" href="sync-analyzer.css">
 </head>
 <body>
@@ -54,7 +54,7 @@
     <section class="panel" aria-label="Graphs">
       <div class="panel-head">
         <h2 id="graphs-title">Graphs</h2>
-        <span class="foot">The server draws them with the sync tests' own graph script. The line graphs use one colour per run, oldest first.</span>
+        <span class="foot">Hover to read values, drag to zoom, or click a legend entry to hide it. The line graphs use one colour per run, oldest first.</span>
       </div>
       <div id="graphs"><div class="empty">Pick versions, then Generate graphs.</div></div>
     </section>
@@ -95,6 +95,9 @@
     </section>
   </aside>
 </div>
-<script src="sync-analyzer.js"></script>
+<script defer src="https://cdn.jsdelivr.net/npm/plotly.js-basic-dist-min@4.3.1/plotly-basic.min.js"
+        integrity="sha384-a9dSNTqokvbB2fBqbZ5jXASQCrbOqiPUamBRgRefEpjobx77awiWQGAP/IPwqrXh"
+        crossorigin="anonymous"></script>
+<script defer src="sync-analyzer.js"></script>
 </body>
 </html>
