@@ -51,7 +51,8 @@ def payment_addrs(
         num=5,
         fund_idx=[0, 1, 2, 4],
         amount=5_000_000,
-        min_amount=4_000_000,
+        # Leave room for both timelock outputs, the funding fee, and minimum change.
+        min_amount=5_000_000,
         caching_key=helpers.get_current_line_str(),
     )
 
@@ -78,7 +79,127 @@ def native_script(
 
 
 class TestSubTransactionScriptSupply:
-    """Share script bytes without sharing native key authorization."""
+    """Share script bytes while keeping native authorization and validity local."""
+
+    @allure.link(helpers.get_vcs_link())
+    @pytest.mark.testnets
+    @pytest.mark.smoke
+    @pytest.mark.dbsync
+    def test_shared_native_timelock_uses_child_interval(
+        self,
+        cluster: clusterlib.ClusterLib,
+        payment_addrs: list[clusterlib.AddressRecord],
+    ):
+        """Evaluate a shared native timelock against the spending child's interval.
+
+        Supply the script only through a pre-existing parent reference input.
+        Reject a child whose lower bound is one slot before the script's start,
+        even if the parent's lower bound satisfies the script. Swap the bounds
+        and confirm the batch. Both bounds are in the past at submission, so
+        ordinary transaction expiry or future validity cannot explain rejection.
+        """
+        temp_template = common.get_test_id(cluster)
+        owner, sponsor, _, recipient, _ = payment_addrs
+        lock_slot = max(2, cluster.g_query.get_slot_no())
+        key_hash = cluster.g_address.get_payment_vkey_hash(payment_vkey_file=owner.vkey_file)
+        script_file = pl.Path(f"{temp_template}_timelock.script")
+        script_file.write_text(
+            json.dumps(
+                {
+                    "type": "all",
+                    "scripts": [
+                        {"type": "sig", "keyHash": key_hash},
+                        {"type": "after", "slot": lock_slot},
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        script_address = cluster.g_address.gen_payment_addr(
+            addr_name=f"{temp_template}_script", payment_script_file=script_file
+        )
+        payment_lovelace = 1_500_000
+        fee_lovelace = 500_000
+
+        # Confirm both the locked input and the separate reference-script source.
+        reference_output = clusterlib.TxOut(
+            address=recipient.address,
+            amount=payment_lovelace,
+            reference_script_file=script_file,
+        )
+        reference_lovelace = cluster.g_transaction.calculate_min_req_utxo(
+            txouts=[reference_output]
+        ).value
+        funding = cluster.g_transaction.send_tx(
+            src_address=owner.address,
+            tx_name=f"{temp_template}_fund",
+            txins=cluster.g_query.get_utxo(address=owner.address),
+            txouts=[
+                clusterlib.TxOut(address=script_address, amount=payment_lovelace),
+                dataclasses.replace(reference_output, amount=reference_lovelace),
+            ],
+            tx_files=clusterlib.TxFiles(signing_key_files=[owner.skey_file]),
+        )
+        funded = cluster.g_query.get_utxo(tx_raw_output=funding)
+        script_inputs = clusterlib.filter_utxos(funded, address=script_address)
+        reference_inputs = [u for u in funded if u.reference_script]
+        assert len(script_inputs) == len(reference_inputs) == 1
+        assert cluster.g_query.get_slot_no() >= lock_slot
+        sponsor_inputs = cluster.g_query.get_utxo(address=sponsor.address)
+        sponsor_lovelace = clusterlib.calculate_utxos_balance(sponsor_inputs)
+        inputs = [*script_inputs, *reference_inputs, *sponsor_inputs]
+        before = cluster.g_query.get_utxo(utxo=inputs)
+
+        # Build with no child script witness or reference; only the parent names the source.
+        for scenario, child_start, parent_start in (
+            ("parent_satisfies", lock_slot - 1, lock_slot),
+            ("child_satisfies", lock_slot, lock_slot - 1),
+        ):
+            name = f"{temp_template}_{scenario}"
+            child = sub_tx_utils.build_child(
+                cluster=cluster,
+                name=f"{name}_child",
+                txins=script_inputs,
+                txouts=[clusterlib.TxOut(address=recipient.address, amount=payment_lovelace)],
+                signing_keys=[owner.skey_file],
+                invalid_before=child_start,
+            )
+            parent_outputs = [
+                clusterlib.TxOut(address=sponsor.address, amount=sponsor_lovelace - fee_lovelace)
+            ]
+            output, signed = sub_tx_utils.build_parent(
+                cluster=cluster,
+                name=f"{name}_parent",
+                sponsor=sponsor,
+                txins=sponsor_inputs,
+                txouts=parent_outputs,
+                children=[child],
+                fee_lovelace=fee_lovelace,
+                reference_inputs=reference_inputs,
+                invalid_before=parent_start,
+            )
+            if scenario == "parent_satisfies":
+                with pytest.raises(clusterlib.CLIError) as excinfo:
+                    cluster.g_transaction.submit_tx_bare(tx_file=signed)
+                exc_value = str(excinfo.value)
+                with common.allow_unstable_error_messages():
+                    assert "ScriptWitnessNotValidatingUTXOW" in exc_value, exc_value
+
+                assert cluster.g_query.get_utxo(utxo=inputs) == before
+                assert not cluster.g_query.get_utxo(tx_raw_output=output)
+                assert not cluster.g_query.get_utxo(txin=f"{child.txid}#0")
+                continue
+
+            # The child's bound alone is sufficient, and the parent reference is not spent.
+            cluster.g_transaction.submit_tx(tx_file=signed, txins=sponsor_inputs)
+            sub_tx_utils.check_child_outputs(cluster=cluster, child=child)
+            assert [
+                (u.address, u.amount) for u in cluster.g_query.get_utxo(tx_raw_output=output)
+            ] == [(sponsor.address, sponsor_lovelace - fee_lovelace)]
+            assert not cluster.g_query.get_utxo(utxo=[*script_inputs, *sponsor_inputs])
+            assert cluster.g_query.get_utxo(utxo=reference_inputs) == reference_inputs
+            node_consistency.check_tx_on_all_nodes(cluster_obj=cluster, tx_raw_output=output)
+            dbsync_utils.check_tx(cluster_obj=cluster, tx_raw_output=output)
 
     @allure.link(helpers.get_vcs_link())
     @pytest.mark.testnets
