@@ -1,4 +1,4 @@
-/* Layout: three columns on wide screens, the same shell as the dashboard. Left rail = network switch and version pickers (sticky), centre = selected runs, graphs and the numbers tables, right rail = published reports and notes. Stacks on narrow screens. The run colours are matplotlib's first four series colours, the order the graph script draws the runs in. */
+/* Three columns on wide screens, the same shell as the dashboard. Run colours match across line charts, pickers and tables. */
 :root {
   --bg: #f3f5f8;
   --panel: #ffffff;
@@ -120,12 +120,13 @@ h2 { margin: 0 0 10px; font-size: 15px; font-weight: 600; }
 .graphs { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
 @media (max-width: 900px) { .graphs { grid-template-columns: minmax(0, 1fr); } }
 figure { margin: 0; display: grid; gap: 6px; min-width: 0; }
-figure.lead { grid-column: 1 / -1; justify-items: center; }
-figure.lead img { max-width: 760px; }
-figure img { width: 100%; height: auto; max-width: 100%; aspect-ratio: 4 / 3; border: 1px solid var(--line); border-radius: 6px; background: #fff; }
-figure img.loading { opacity: 0.4; }
-figure img.failed { display: none; }
-figure .problem { color: var(--amber); font-size: 13px; border: 1px dashed var(--amber); border-radius: 6px; padding: 16px; text-align: center; }
+figure.lead { grid-column: 1 / -1; }
+.sync-chart { min-width: 0; min-height: 330px; overflow: hidden; border: 1px solid var(--line); border-radius: 6px; }
+figure.lead .sync-chart { min-height: 400px; }
+.chart-zoom { justify-self: start; }
+.chart-zoom[aria-pressed="true"] { background: var(--accent); color: var(--bg); }
+.graph-status { margin: 0 0 12px; }
+.problem { color: var(--amber); font-size: 13px; border: 1px dashed var(--amber); border-radius: 6px; padding: 16px; text-align: center; }
 figcaption { font-size: 13px; color: var(--muted); }
 /* Numbers */
 .numbers { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; }

@@ -2,28 +2,34 @@
 
 (function () {
   const SOURCE = document.querySelector('meta[name="sync-analyzer-data"]').content;
-  // The graphs and zips are served next to the run list, under sync-analyzer/.
+  // The chart data and zips are served next to the run list, under sync-analyzer/.
   const API = new URL("sync-analyzer/", new URL(SOURCE, location.href)).href;
   const REPORTS_PAGE = "../test_results/sync_tests.html";
   const REFRESH_MS = 300000;
+  const MAX_SERIES_RETRIES = 2;
+  const MAX_RETRY_WAIT_MS = 5000;
   const THEME_KEY = "cardano-test-runs-theme";
   const LETTERS = ["A", "B", "C", "D"];
   const COLORS = ["var(--run-a)", "var(--run-b)", "var(--run-c)", "var(--run-d)"];
   const ERAS = ["byron", "shelley", "allegra", "mary", "alonzo", "babbage", "conway"];
   const NETWORK_ORDER = ["mainnet", "preprod", "preview"];
   const GRAPHS = [
-    ["nodesync_progress", "Sync progress: chain tip over time since start, with the era boundaries"],
-    ["nodesync_time_per_era", "Sync time per era"],
-    ["nodesync_duration_per_epoch", "Sync duration per epoch"],
-    ["nodesync_ram_consumption", "RAM (heap)"],
-    ["nodesync_cpu_consumption_smoothed", "CPU load, mean per slot band"],
+    { key: "progress", caption: "Sync progress with era boundaries", x: "Hours since start", y: "Chain tip (slots)", hover: "%{x:.2f} h, slot %{y:,.0f}" },
+    { key: "era_seconds", caption: "Sync time per era", x: "Run", y: "Sync duration (s)" },
+    { key: "epoch_seconds", caption: "Sync duration per epoch", x: "Epoch", y: "Sync duration (s)", hover: "Epoch %{x:.0f}: %{y:,.1f} s" },
+    { key: "heap_by_slot", caption: "RAM (heap)", x: "Slot number", y: "Heap (GiB)", hover: "Slot %{x:,.0f}: %{y:.2f} GiB" },
+    { key: "cpu_by_slot", caption: "CPU load, mean per million-slot band", x: "Start slot of band", y: "CPU (%)", hover: "From slot %{x:,.0f}: %{y:.1f}%" },
   ];
+  const ERA_COLORS = ["#8dd3c7", "#bebada", "#fb8072", "#80b1d3", "#fdb462", "#b3de69", "#fccde5"];
   const GB = 1e9;
 
   let data = null;
   let network = "mainnet";
   let picks = [];
   let shown = null;
+  let chartRequest = null;
+  let charts = [];
+  let plotlyLoad = null;
   // The server names how many runs a pick may hold.
   const maxPick = () => Math.min(LETTERS.length, (data && data.max_pick) || LETTERS.length);
 
@@ -154,6 +160,7 @@
   }
 
   function clearResults() {
+    clearCharts();
     shown = null;
     if (location.hash) history.replaceState(null, "", location.pathname + location.search);
     byId("graphs-title").textContent = "Graphs";
@@ -276,66 +283,255 @@
 
   const graphVersion = (runs) => runs.map((r) => r.uploaded).join(",");
 
-  function renderGraphs(runs) {
-    const ids = runs.map((r) => r.id).sort((a, b) => a - b).join("-");
-    const version = encodeURIComponent(graphVersion(runs));
-    const grid = h("div", "graphs");
-    const images = GRAPHS.map(([name, caption], i) => {
-      const figure = h("figure", i === 0 ? "lead" : "");
-      const img = h("img", "loading");
-      img.alt = `${caption}, ${runs.map((r) => r.label).join(" vs ")}`;
-      figure.append(img, h("figcaption", "", caption));
-      grid.append(figure);
-      return { img, figure, url: `${API}graphs/${ids}/${name}.png?v=${version}` };
+  function clearCharts() {
+    chartRequest?.abort();
+    chartRequest = null;
+    for (const { plot } of charts) window.Plotly.purge(plot);
+    charts = [];
+  }
+
+  function loadPlotly() {
+    if (!plotlyLoad) {
+      plotlyLoad = new Promise((resolve, reject) => {
+        const script = document.createElement("script");
+        script.src = "https://cdn.jsdelivr.net/npm/plotly.js-basic-dist-min@4.3.1/plotly-basic.min.js";
+        script.integrity = "sha384-a9dSNTqokvbB2fBqbZ5jXASQCrbOqiPUamBRgRefEpjobx77awiWQGAP/IPwqrXh";
+        script.crossOrigin = "anonymous";
+        const failed = () => {
+          script.remove();
+          plotlyLoad = null;
+          reject(new Error("The chart library could not be loaded."));
+        };
+        script.addEventListener("load", () => window.Plotly ? resolve() : failed(), { once: true });
+        script.addEventListener("error", failed, { once: true });
+        document.head.append(script);
+      });
+    }
+    return plotlyLoad;
+  }
+
+  function retryWait(header) {
+    if (!header) return 1000;
+    if (/^\d+$/.test(header)) return Number(header) * 1000;
+    const date = Date.parse(header);
+    return Number.isNaN(date) ? 1000 : Math.max(0, date - Date.now());
+  }
+
+  function waitBeforeRetry(ms, signal) {
+    signal.throwIfAborted();
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        signal.removeEventListener("abort", cancel);
+        resolve();
+      }, ms);
+      function cancel() {
+        clearTimeout(timer);
+        reject(signal.reason);
+      }
+      signal.addEventListener("abort", cancel, { once: true });
     });
-    byId("graphs").replaceChildren(grid);
-    // The first graph makes the server draw the pick; the others are then
-    // served from its cache. Asking for all five at once would queue them.
-    // Each graph is fetched once: a busy server (503) is tried again, a graph
-    // the server does not have (404) is shown as missing, any other failure
-    // means the pick as a whole could not be drawn.
-    const RETRY_MS = 6000;
-    const RETRIES = 60;
-    let pickProblem = null;
-    const fail = (i, text) => {
-      const { img, figure } = images[i];
-      img.className = "failed";
-      figure.prepend(h("div", "problem", text));
+  }
+
+  async function loadSeries(run, signal) {
+    const url = `${API}runs/${encodeURIComponent(run.id)}/series.json`;
+    let response = await fetch(url, { signal });
+    for (let retry = 0; response.status === 503 && retry < MAX_SERIES_RETRIES; retry += 1) {
+      const delay = retryWait(response.headers.get("Retry-After"));
+      if (delay > MAX_RETRY_WAIT_MS) break;
+      await waitBeforeRetry(delay, signal);
+      response = await fetch(url, { signal });
+    }
+    if (!response.ok) {
+      const error = await response.json().catch(() => null);
+      throw new Error(error?.message || `HTTP ${response.status}`);
+    }
+    const series = await response.json();
+    if (series?.schema !== 1 || series.run_id !== run.id
+        || !GRAPHS.every(({ key }) => key === "era_seconds" ? series[key] : Array.isArray(series[key]))
+        || !series.era_start_slots) {
+      throw new Error("Unexpected chart data");
+    }
+    if (series.uploaded !== run.uploaded) {
+      throw new Error("A newer upload is available; the charts will refresh with the run list");
+    }
+    return series;
+  }
+
+  function chartTheme() {
+    const css = getComputedStyle(document.documentElement);
+    const color = (name) => css.getPropertyValue(name).trim();
+    return {
+      colors: ["--run-a", "--run-b", "--run-c", "--run-d"].map(color),
+      background: color("--panel"),
+      foreground: color("--fg"),
+      grid: color("--line"),
     };
-    const start = async (i, tries) => {
-      if (i >= images.length || shown === null || !grid.isConnected) return;
-      const { img, url } = images[i];
-      if (pickProblem) { fail(i, pickProblem); start(i + 1, RETRIES); return; }
-      let status = 0;
-      let message = "";
-      let retryAfter = 0;
-      try {
-        const response = await fetch(url);
-        status = response.status;
-        retryAfter = Number(response.headers.get("Retry-After")) || 0;
-        if (response.ok) {
-          const blob = URL.createObjectURL(await response.blob());
-          img.onload = () => { URL.revokeObjectURL(blob); img.classList.remove("loading"); start(i + 1, RETRIES); };
-          img.onerror = () => { URL.revokeObjectURL(blob); fail(i, "The server's answer was not an image."); start(i + 1, RETRIES); };
-          img.src = blob;
-          return;
-        }
-        try { message = (await response.json()).message || ""; } catch (e) { /* not JSON */ }
-      } catch (e) { /* no answer at all */ }
-      // Busy answers carry Retry-After; the server keeps saying so until its render ends.
-      if (status === 503 && retryAfter && tries > 0) {
-        setTimeout(() => start(i, tries - 1), Math.max(RETRY_MS, retryAfter * 1000));
-        return;
-      }
-      if (status === 404) {
-        fail(i, message ? `${message}.` : "The server does not have this graph.");
-      } else {
-        pickProblem = message ? `These graphs could not be drawn: ${message}.` : "These graphs could not be drawn: the server did not answer.";
-        fail(i, pickProblem);
-      }
-      start(i + 1, RETRIES);
+  }
+
+  function updateChartTheme() {
+    const theme = chartTheme();
+    for (const { plot, runPositions } of charts) {
+      const colors = runPositions.map((pos) => theme.colors[pos]);
+      const traces = colors.length ? { "line.color": colors, "marker.color": colors } : {};
+      window.Plotly.update(plot, traces, {
+        paper_bgcolor: theme.background,
+        plot_bgcolor: theme.background,
+        "font.color": theme.foreground,
+        "xaxis.gridcolor": theme.grid,
+        "yaxis.gridcolor": theme.grid,
+      });
+    }
+  }
+
+  function lineTraces(graph, datasets, colors) {
+    return datasets.flatMap(({ series, label, position }) => {
+      const points = series[graph.key];
+      if (!points.length) return [];
+      const color = colors[position];
+      return [{
+        type: "scatter",
+        mode: points.length === 1 ? "markers" : "lines",
+        name: label,
+        x: points.map(([x]) => graph.key === "progress" ? x / 3600 : x),
+        y: points.map(([, y]) => y),
+        line: { color },
+        marker: { color },
+        hovertemplate: graph.hover,
+      }];
+    });
+  }
+
+  function eraBars(datasets) {
+    return ERAS.flatMap((era, i) => {
+      const values = datasets.map(({ series }) => series.era_seconds[era] ?? null);
+      if (values.every((value) => value === null)) return [];
+      return [{
+        type: "bar",
+        name: era,
+        x: datasets.map(({ label }) => label),
+        y: values,
+        marker: { color: ERA_COLORS[i] },
+        hovertemplate: "%{x}: %{y:,.0f} s",
+      }];
+    });
+  }
+
+  function progressGuides(datasets) {
+    let best = [];
+    let highest = 0;
+    for (const { series } of datasets) {
+      const boundaries = Object.entries(series.era_start_slots);
+      if (boundaries.length > best.length) best = boundaries;
+      highest = Math.max(highest, series.progress.at(-1)?.[1] ?? 0);
+    }
+    const reached = best.filter(([, slot]) => slot <= highest);
+    return {
+      shapes: reached.map(([, slot]) => ({
+        type: "line", xref: "paper", x0: 0, x1: 1, y0: slot, y1: slot, layer: "below",
+        line: { color: "#888", width: 1, dash: "dot" },
+      })),
+      annotations: reached.map(([era, slot]) => ({
+        xref: "paper", x: 1, y: slot, text: era, showarrow: false, xanchor: "right", yanchor: "bottom",
+      })),
     };
-    start(0, RETRIES);
+  }
+
+  async function drawChart(grid, graph, datasets, signal) {
+    const lead = graph.key === "progress";
+    const era = graph.key === "era_seconds";
+    const touch = matchMedia("(any-pointer: coarse)").matches;
+    const figure = h("figure", lead ? "lead" : "");
+    const caption = h("figcaption", "", graph.caption);
+    const plot = h("div", "sync-chart");
+    plot.setAttribute("aria-label", graph.caption);
+    figure.append(plot, caption);
+    grid.append(figure);
+
+    const theme = chartTheme();
+    const traces = era ? eraBars(datasets) : lineTraces(graph, datasets, theme.colors);
+    if (!traces.length) {
+      plot.replaceWith(h("div", "empty", "No samples for this chart in the selected runs."));
+      return;
+    }
+    try {
+      await window.Plotly.newPlot(plot, traces, {
+        height: lead ? 400 : 330,
+        margin: { t: 35, r: 12, b: 45, l: 58 },
+        paper_bgcolor: theme.background,
+        plot_bgcolor: theme.background,
+        font: { color: theme.foreground },
+        xaxis: { title: { text: graph.x }, automargin: true, gridcolor: theme.grid, type: era ? "category" : "linear" },
+        yaxis: { title: { text: graph.y }, automargin: true, gridcolor: theme.grid, rangemode: "tozero" },
+        legend: { orientation: "h", y: 1.02, yanchor: "bottom" },
+        barmode: "stack",
+        dragmode: touch ? false : "zoom",
+        ...(lead ? progressGuides(datasets) : {}),
+      }, {
+        responsive: true,
+        displaylogo: false,
+        modeBarButtonsToRemove: touch ? ["zoom2d", "pan2d", "select2d", "lasso2d"] : [],
+      });
+    } catch (error) {
+      window.Plotly.purge(plot);
+      plot.replaceWith(h("div", "problem", `Could not draw this chart: ${error.message}`));
+      return;
+    }
+    if (signal.aborted) {
+      window.Plotly.purge(plot);
+      return;
+    }
+    const runPositions = era ? [] : datasets.filter(({ series }) => series[graph.key].length).map(({ position }) => position);
+    charts.push({ plot, runPositions });
+    if (touch) {
+      const zoom = h("button", "btn secondary chart-zoom", "Drag to zoom");
+      zoom.type = "button";
+      zoom.setAttribute("aria-label", `Drag to zoom: ${graph.caption}`);
+      zoom.setAttribute("aria-pressed", "false");
+      zoom.addEventListener("click", () => {
+        const enabled = zoom.getAttribute("aria-pressed") !== "true";
+        window.Plotly.relayout(plot, { dragmode: enabled ? "zoom" : false });
+        zoom.setAttribute("aria-pressed", String(enabled));
+      });
+      figure.append(zoom);
+    }
+  }
+
+  async function renderGraphs(runs) {
+    clearCharts();
+    chartRequest = new AbortController();
+    const { signal } = chartRequest;
+    const status = h("p", "graph-status", "Loading chart library...");
+    status.setAttribute("role", "status");
+    const grid = h("div", "graphs");
+    byId("graphs").replaceChildren(status, grid);
+    try {
+      await loadPlotly();
+    } catch (error) {
+      if (signal.aborted) return;
+      status.classList.add("problem");
+      status.textContent = error.message;
+      return;
+    }
+    if (signal.aborted) return;
+
+    status.textContent = "Loading chart data...";
+    const responses = await Promise.allSettled(runs.map((run) => loadSeries(run, signal)));
+    if (signal.aborted) return;
+    const datasets = [];
+    const problems = [];
+    responses.forEach((result, position) => {
+      const label = columnLabel(runs[position], runs);
+      if (result.status === "fulfilled") datasets.push({ series: result.value, label, position });
+      else problems.push(`${label}: ${result.reason.message}.`);
+    });
+    status.hidden = !problems.length;
+    status.classList.toggle("problem", Boolean(problems.length));
+    status.textContent = problems.join(" ");
+    if (!datasets.length) return;
+    for (const graph of GRAPHS) {
+      if (signal.aborted) return;
+      await drawChart(grid, graph, datasets, signal);
+    }
   }
 
   function showFromHash(ids) {
@@ -373,7 +569,7 @@
     byId("graphs-title").textContent = `Graphs: ${runs.map((r) => r.label).join(" vs ")} (${network})`;
     renderGraphs(runs);
     renderNumbers(runs);
-    note(runs.length === 1 ? "Rendered for one run." : `Rendered for ${runs.length} runs on one graph. The legend in each graph names the version; the colours match the swatches above.`);
+    note(runs.length === 1 ? "Showing one run." : `Comparing ${runs.length} runs. The line colours match the swatches above.`);
   }
 
   function renderNumbers(runs) {
@@ -475,7 +671,9 @@
     if (choice === "light" || choice === "dark") document.documentElement.setAttribute("data-theme", choice);
     else document.documentElement.removeAttribute("data-theme");
     for (const b of themeButtons) b.setAttribute("aria-pressed", String(b.dataset.themeChoice === choice));
+    updateChartTheme();
   }
+  matchMedia("(prefers-color-scheme: dark)").addEventListener("change", updateChartTheme);
   let saved = "system";
   try { saved = localStorage.getItem(THEME_KEY) || "system"; } catch (e) { /* storage blocked */ }
   applyTheme(saved);
