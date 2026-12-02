@@ -264,6 +264,133 @@ class TestSubTransactionConservation:
             node_consistency.check_tx_on_all_nodes(cluster_obj=cluster, tx_raw_output=output)
             dbsync_utils.check_tx(cluster_obj=cluster, tx_raw_output=output)
 
+    @allure.link(helpers.get_vcs_link())
+    @pytest.mark.testnets
+    @pytest.mark.smoke
+    @pytest.mark.dbsync
+    def test_batch_mint_and_burn(
+        self,
+        cluster: clusterlib.ClusterLib,
+        payment_addrs: list[clusterlib.AddressRecord],
+        subtests: pytest_subtests.SubTests,
+    ):
+        """Net opposite mint and burn quantities across independently authorized children.
+
+        Fund the burner with three pre-existing tokens. One child mints two
+        and pays out one; the other burns two but pays out two. Neither child
+        balances on its own. Reject burning one or three with the same outputs,
+        checking that all inputs remain unspent and no outputs appear. Confirm
+        the zero-net-mint batch and check the exact distribution.
+        """
+        temp_template = common.get_test_id(cluster)
+        minter, burner, sponsor = payment_addrs
+        payment_lovelace = 2_000_000
+        fee_lovelace = 500_000
+
+        # Either participant can authorize the policy with their own spending key.
+        policy = cluster.g_transaction.build_multisig_script(
+            script_name=temp_template,
+            script_type_arg=clusterlib.MultiSigTypeArgs.ANY,
+            payment_vkey_files=[minter.vkey_file, burner.vkey_file],
+        )
+        policy_id = cluster.g_transaction.get_policyid(script_file=policy)
+        asset = f"{policy_id}.{clusterlib.get_rand_str(8).encode().hex()}"
+        initial_tokens = clusterlib.TxOut(address=burner.address, amount=3, coin=asset)
+        setup = cluster.g_transaction.send_tx(
+            src_address=sponsor.address,
+            tx_name=f"{temp_template}_setup",
+            txouts=[
+                clusterlib.TxOut(address=minter.address, amount=payment_lovelace),
+                clusterlib.TxOut(address=burner.address, amount=payment_lovelace),
+                initial_tokens,
+            ],
+            mint=[clusterlib.Mint(txouts=[initial_tokens], script_file=policy)],
+            tx_files=clusterlib.TxFiles(signing_key_files=[sponsor.skey_file, burner.skey_file]),
+        )
+        setup_utxos = cluster.g_query.get_utxo(tx_raw_output=setup)
+        minter_inputs = clusterlib.filter_utxos(setup_utxos, address=minter.address)
+        burner_inputs = clusterlib.filter_utxos(setup_utxos, address=burner.address)
+        sponsor_inputs = clusterlib.filter_utxos(setup_utxos, address=sponsor.address)
+        assert clusterlib.calculate_utxos_balance(burner_inputs, coin=asset) == 3
+        assert all(u.coin == clusterlib.DEFAULT_COIN for u in minter_inputs)
+        sponsor_change_lovelace = clusterlib.calculate_utxos_balance(sponsor_inputs) - fee_lovelace
+        addresses = [a.address for a in payment_addrs]
+        before = cluster.g_query.get_utxo(address=addresses)
+
+        # The mint child leaves one token for the burn child to account for in its output.
+        minter_token = clusterlib.TxOut(address=minter.address, amount=1, coin=asset)
+        mint_child = sub_tx_utils.build_child(
+            cluster=cluster,
+            name=f"{temp_template}_mint",
+            txins=minter_inputs,
+            txouts=[
+                clusterlib.TxOut(address=minter.address, amount=payment_lovelace),
+                minter_token,
+            ],
+            signing_keys=[minter.skey_file],
+            mint=[
+                clusterlib.Mint(
+                    txouts=[dataclasses.replace(minter_token, amount=2)], script_file=policy
+                )
+            ],
+        )
+        burner_tokens = clusterlib.TxOut(address=burner.address, amount=2, coin=asset)
+        for burn_count in (1, 3, 2):
+            # Re-sign each burn amount with the same inputs and outputs.
+            name = f"{temp_template}_burn_{burn_count}"
+            burn_child = sub_tx_utils.build_child(
+                cluster=cluster,
+                name=f"{name}_child",
+                txins=burner_inputs,
+                txouts=[
+                    clusterlib.TxOut(address=burner.address, amount=payment_lovelace),
+                    burner_tokens,
+                ],
+                signing_keys=[burner.skey_file],
+                mint=[
+                    clusterlib.Mint(
+                        txouts=[dataclasses.replace(burner_tokens, amount=-burn_count)],
+                        script_file=policy,
+                    )
+                ],
+            )
+            children = [mint_child, burn_child]
+            output, signed = sub_tx_utils.build_parent(
+                cluster=cluster,
+                name=f"{name}_parent",
+                sponsor=sponsor,
+                txins=sponsor_inputs,
+                txouts=[clusterlib.TxOut(address=sponsor.address, amount=sponsor_change_lovelace)],
+                children=children,
+                fee_lovelace=fee_lovelace,
+            )
+            if burn_count != 2:
+                with subtests.test(burn_count=burn_count):
+                    with pytest.raises(clusterlib.CLIError) as excinfo:
+                        cluster.g_transaction.submit_tx_bare(tx_file=signed)
+                    exc_value = str(excinfo.value)
+                    with common.allow_unstable_error_messages():
+                        assert "ValueNotConservedUTxO" in exc_value, exc_value
+
+                    assert cluster.g_query.get_utxo(address=addresses) == before
+                    assert not cluster.g_query.get_utxo(tx_raw_output=output)
+                    assert not cluster.g_query.get_utxo(txin=[f"{c.txid}#0" for c in children])
+                continue
+
+            # Opposite quantities net to zero and redistribute the three original tokens.
+            cluster.g_transaction.submit_tx(tx_file=signed, txins=sponsor_inputs)
+            assert not cluster.g_query.get_utxo(
+                utxo=[*minter_inputs, *burner_inputs, *sponsor_inputs]
+            )
+            for child in children:
+                sub_tx_utils.check_child_outputs(cluster=cluster, child=child)
+            assert [
+                (u.address, u.amount, u.coin)
+                for u in cluster.g_query.get_utxo(tx_raw_output=output)
+            ] == [(sponsor.address, sponsor_change_lovelace, clusterlib.DEFAULT_COIN)]
+            node_consistency.check_tx_on_all_nodes(cluster_obj=cluster, tx_raw_output=output)
+            dbsync_utils.check_tx(cluster_obj=cluster, tx_raw_output=output)
+
 
 class TestSubTransactionAtomicity:
     """Reject a complete batch without committing earlier component effects."""
