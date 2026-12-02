@@ -70,6 +70,8 @@ assert cluster.g_query.get_utxo(utxo=inputs) == inputs_before
 - By default, message mismatches still fail. With `ALLOW_UNSTABLE_ERROR_MESSAGES=1`, the context manager logs and suppresses `AssertionError` within its block. Other exceptions are not suppressed.
 - Keep the operation, `pytest.raises`, and state or behavior assertions outside the context manager. Never weaken the requirement that the operation must fail with the expected exception type.
 - Include the full error message as the assertion's diagnostic value. Use substring checks for literal messages or `re.search` when a regular expression is needed.
+- When supported versions use different wording for the same error, check the newest wording first and keep the older wording as fallbacks in the same assertion.
+- Comment each new wording with the first version that emits it. If the reported version is unchanged across builds, include the introducing commit or dependency version.
 - Guard related message checks, such as Plutus failure or budget diagnostics, too. In subtests, keep exception capture and guarded message assertions within the same `subtests.test(...)` block.
 - Do not use this helper for stable framework-owned error messages in unit tests. Those should retain strict `pytest.raises(..., match=...)` checks.
 
