@@ -1086,7 +1086,10 @@ class TestQueryUTxO:
                     or "expecting transaction id (hexadecimal)" in exc_value
                 ), exc_value
             else:
-                assert "expecting digit" in exc_value, exc_value
+                assert (
+                    # Since cardano-api 11.13.0.0 (cardano-cli 11.7.0.0, c1085dfb).
+                    'expecting "-" or digit' in exc_value or "expecting digit" in exc_value
+                ), exc_value
 
     @allure.link(helpers.get_vcs_link())
     @hypothesis.given(filter_str=st.text(alphabet=common.ADDR_ALPHABET, min_size=1))

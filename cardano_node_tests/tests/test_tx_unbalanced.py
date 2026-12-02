@@ -334,7 +334,15 @@ class TestUnbalanced:
             )
         exc_value = str(excinfo.value)
         with common.allow_unstable_error_messages():
-            assert "out of bounds" in exc_value or "exceeds the max bound" in exc_value, exc_value
+            range_error = (
+                f"expecting a number between 0 and {MAX_LOVELACE_AMOUNT}, but got: {amount}"
+            )
+            assert (
+                # Since cardano-api 11.13.0.0 (cardano-cli 11.7.0.0, c1085dfb).
+                range_error in exc_value
+                or "out of bounds" in exc_value
+                or "exceeds the max bound" in exc_value
+            ), exc_value
 
     @allure.link(helpers.get_vcs_link())
     @markers.SKIPIF_BUILD_UNUSABLE
