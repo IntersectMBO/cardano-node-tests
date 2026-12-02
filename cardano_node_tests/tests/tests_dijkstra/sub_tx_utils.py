@@ -1,4 +1,4 @@
-"""Small assembly helpers for independently authorized payment children."""
+"""Small assembly helpers for independently authorized sub-transactions."""
 
 import dataclasses
 import io
@@ -26,6 +26,7 @@ def build_child(
     txins: list[clusterlib.UTXOData],
     txouts: list[clusterlib.TxOut],
     signing_keys: list[pl.Path],
+    mint: list[clusterlib.Mint] | None = None,
     reference_inputs: list[clusterlib.UTXOData] | None = None,
     tx_files: clusterlib.TxFiles | None = None,
     treasury_donation: int | None = None,
@@ -39,6 +40,7 @@ def build_child(
         out_file=f"{name}.body",
         txins=txins,
         txouts=txouts,
+        mint=mint or [],
         readonly_reference_txins=reference_inputs or [],
         tx_files=tx_files,
         treasury_donation=treasury_donation,
