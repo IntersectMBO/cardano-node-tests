@@ -41,6 +41,8 @@
   };
   const stamp = (iso) => iso.slice(0, 16).replace("T", " ");
   const dateOf = (ms) => new Date(ms).toISOString().slice(0, 10);
+  const dayTick = new Intl.DateTimeFormat("en-GB", { day: "numeric", month: "short", timeZone: "UTC" });
+  const monthTick = new Intl.DateTimeFormat("en-GB", { month: "short", year: "numeric", timeZone: "UTC" });
 
   function valid(doc) {
     return Boolean(doc) && doc.schema === 1 && typeof doc.generated_at === "string" && doc.all_time && doc.all_time.by_source &&
@@ -73,12 +75,15 @@
       svg.appendChild(svgEl("text", { class: "tick", x: PAD.l - 6, y: y + 4, "text-anchor": "end" }, compact(lo + (hi - lo) * f)));
     }
     const step = PW / rows.length;
-    const every = Math.ceil(rows.length / 6);
-    rows.forEach((r, i) => {
-      if (i % every === 0 || i === rows.length - 1) {
-        svg.appendChild(svgEl("text", { class: "tick", x: PAD.l + i * step + step / 2, y: H - 6, "text-anchor": "middle" }, r.label || r.date.slice(5)));
-      }
-    });
+    const ticks = Math.min(rows.length, 5);
+    for (let tick = 0; tick < ticks; tick += 1) {
+      const i = Math.round(tick * (rows.length - 1) / Math.max(ticks - 1, 1));
+      const row = rows[i];
+      // Leave room for the full label at the right edge of the SVG.
+      const x = Math.min(PAD.l + (i + 0.5) * step, W - 30);
+      const label = row.label ?? dayTick.format(new Date(row.date));
+      svg.appendChild(svgEl("text", { class: "tick", x, y: H - 6, "text-anchor": "middle" }, label));
+    }
     return step;
   }
 
@@ -227,7 +232,8 @@
       for (;;) {
         const key = `${y}-${String(m).padStart(2, "0")}`;
         found += perMonth.get(key) || 0;
-        rows.push({ date: `${key}-01`, label: String(y), cumul: found });
+        const date = `${key}-01`;
+        rows.push({ date, label: monthTick.format(new Date(date)), cumul: found });
         if (key >= end) break;
         m += 1;
         if (m > 12) { m = 1; y += 1; }
