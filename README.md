@@ -188,6 +188,7 @@ You can fine-tune test runs using these environment variables:
 | `CI_BYRON_CLUSTER`    | Run cluster from Byron ➝ Conway (slow start).            |
 | `DBSYNC_REV`          | `cardano-db-sync` version.                               |
 | `NODE_REV`            | `cardano-node` version (default: `master`).              |
+| `NODE_TAR_URL`        | URL of a released `cardano-node` tarball.                |
 | `TX_CENTRIFUGE_REV`   | `tx-centrifuge` version (default: `bench/leios-11.0.1`). |
 | `TX_FIREHOSE_REV`     | `tx-firehose` version (default: `leios-prototype`).      |
 | `PYTEST_ARGS`         | Extra options passed to pytest.                          |
@@ -219,7 +220,20 @@ Run on preview testnet with specific node revision:
 NODE_REV=10.6.3 BOOTSTRAP_DIR=~/tmp/preview_config/ ./runner/regression.sh
 ```
 
-> ℹ️ **Pro Tip:** All the examples above can be prefixed with `./runner/runc.sh --` to run inside the containerized environment.
+Test a release artifact inside Ubuntu (use the tarball for your architecture):
+
+```sh
+./runner/runc.sh --ubuntu-container=24.04 -- \
+  NODE_TAR_URL=https://github.com/IntersectMBO/cardano-node/releases/download/11.1.3/cardano-node-11.1.3-linux-amd64.tar.gz \
+  ./runner/regression.sh
+```
+
+`NODE_TAR_URL` takes precedence over `NODE_REV`. `.bin` can supply other tools, but
+cannot contain executables named `cardano-node`, `cardano-cli`, `cardano-submit-api`,
+or `bech32`.
+`CARDANO_CLI_REV` can still override the bundled CLI.
+
+> ℹ️ **Pro Tip:** Prefix any direct `regression.sh` command with `./runner/runc.sh --` to run it in a container.
 
 ---
 

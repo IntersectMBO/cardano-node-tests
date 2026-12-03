@@ -19,14 +19,12 @@ cd "$REPODIR"
 
 export WORKDIR="$REPODIR/run_workdir"
 
-# Usable executables present in `.bin` take priority over the binaries built
-# by this script, and their (nix) build is skipped. For db-sync, the repo is
-# still cloned (schema files are needed) and the release tarball path is
-# unaffected (`.bin` still wins in PATH).
-# The built bin dirs are appended to PATH_PREPEND in setup order. Their
-# relative order mostly doesn't matter, as each nix build output contains a
-# single executable; the db-sync release-tarball bin dir can contain several,
-# which is one reason why the db-sync setup runs last.
+# Usable executables in `.bin` take priority and their builds are skipped,
+# except that NODE_TAR_URL disallows .bin overrides for cardano-node,
+# cardano-cli, cardano-submit-api and bech32. For db-sync, the repo or release
+# tarball is still needed for the schema files.
+# Bin dirs are appended to PATH_PREPEND in setup order. Release tarballs can
+# contain several executables, so set up CLI overrides first and db-sync last.
 BIN_DIR="${REPODIR}/.bin"
 readonly BIN_DIR
 export PATH_PREPEND="$BIN_DIR"
@@ -75,6 +73,15 @@ if [ "${#_bin_dangerous[@]}" -gt 0 ]; then
     printf '%s\n' "${_bin_dangerous[@]}"
   } >&2
   exit 1
+fi
+if [ -n "${NODE_TAR_URL:-}" ]; then
+  for _exe in cardano-node cardano-cli cardano-submit-api bech32; do
+    if is_usable_binary "$BIN_DIR/$_exe"; then
+      echo "Error: NODE_TAR_URL cannot be used with '$BIN_DIR/$_exe'. Move it out of .bin or unset NODE_TAR_URL." >&2
+      exit 1
+    fi
+  done
+  unset _exe
 fi
 if [ "${#_bin_usable[@]}" -gt 0 ]; then
   echo
@@ -199,17 +206,33 @@ case "${CARDANO_CLI_REV:-}" in
     ;;
 esac
 
-# setup cardano-node binaries
-case "${NODE_REV:-}" in
-  "" | "none" )
-    NODE_REV=master
-    ;;
-esac
+# setup cardano-node binaries from a release tarball or a source revision
 # shellcheck disable=SC1091
 . runner/source_cardano_node.sh
-cardano_bins_build_all "$NODE_REV" "${CARDANO_CLI_REV:-}" "" "$BIN_DIR"
-_node_bins="$(cardano_bins_print_path_prepend "${CARDANO_CLI_REV:-}" "" "$BIN_DIR")"
-_node_bins="${_node_bins%:}"
+if [ -n "${NODE_TAR_URL:-}" ]; then
+  _node_exes=(cardano-node cardano-submit-api bech32)
+  if [ -z "${CARDANO_CLI_REV:-}" ]; then _node_exes+=(cardano-cli); fi
+
+  if is_truthy "${ENABLE_TX_GENERATOR:-}"; then
+    if is_usable_binary "$BIN_DIR/tx-generator"; then
+      report_existing_binary "$BIN_DIR/tx-generator" || exit 1
+    else
+      _node_exes+=(tx-generator)
+    fi
+  fi
+
+  _node_bins="$(cardano_bins_download "$NODE_TAR_URL" "${_node_exes[@]}")" || exit 1
+  unset _node_exes
+else
+  case "${NODE_REV:-}" in
+    "" | "none" )
+      NODE_REV=master
+      ;;
+  esac
+  cardano_bins_build_all "$NODE_REV" "${CARDANO_CLI_REV:-}" "" "$BIN_DIR"
+  _node_bins="$(cardano_bins_print_path_prepend "${CARDANO_CLI_REV:-}" "" "$BIN_DIR")"
+  _node_bins="${_node_bins%:}"
+fi
 if [ -n "$_node_bins" ]; then
   PATH_PREPEND="${PATH_PREPEND}:${_node_bins}"
 fi
