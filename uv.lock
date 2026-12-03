@@ -150,14 +150,14 @@ wheels = [
 
 [[package]]
 name = "cardano-clusterlib"
-version = "0.10.9rc2"
+version = "0.10.9rc3"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "packaging" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/19/b7/68beac07facd62ec381218b5b2070de56bb3345d24aaaa5f2c90cb9111ff/cardano_clusterlib-0.10.9rc2.tar.gz", hash = "sha256:776e914c47090320fb40795d420c8b045c27839e8376d7791ba3a6a51128965e", size = 100788, upload-time = "2026-11-10T12:03:50.063Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/c7/89/640c6088d3dc18d6845e66d54a4fbd49f6a2de8a9e9083732fc45d35b01a/cardano_clusterlib-0.10.9rc3.tar.gz", hash = "sha256:09b2b819cf03158e171d404b2d780491c0e298772f174383dd881ae2c8685172", size = 101615, upload-time = "2026-12-03T10:51:09.653Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/48/3e/b4582d63b8ad3e1da47e5d1e81c9d9768c0f0376751d8fdcc52028df2c37/cardano_clusterlib-0.10.9rc2-py3-none-any.whl", hash = "sha256:97e3d3838681ee25caccbacc3156068b71932685f157e3cc81b8fbb26ada86b1", size = 88989, upload-time = "2026-11-10T12:03:48.414Z" },
+    { url = "https://files.pythonhosted.org/packages/b1/0a/1fe9766c73956468958653e89e851fc878445e08484c1eb1d2bb46bad0f4/cardano_clusterlib-0.10.9rc3-py3-none-any.whl", hash = "sha256:4f9caf0d5ee8af1a11b61612b6deac54a974b441ae939d62f878f47fa5b03d9f", size = 89195, upload-time = "2026-12-03T10:51:08.198Z" },
 ]
 
 [[package]]
@@ -206,7 +206,7 @@ docs = [
 [package.metadata]
 requires-dist = [
     { name = "allure-pytest", specifier = ">=2.16.0,<3.0.0" },
-    { name = "cardano-clusterlib", specifier = ">=0.10.9rc2,<0.11.0" },
+    { name = "cardano-clusterlib", specifier = ">=0.10.9rc3,<0.11.0" },
     { name = "cardonnay", specifier = ">=0.4.12rc3,<0.5.0" },
     { name = "cbor2", specifier = ">=6.1.4,<7.0.0" },
     { name = "filelock", specifier = ">=4.2.1,<5.0.0" },
