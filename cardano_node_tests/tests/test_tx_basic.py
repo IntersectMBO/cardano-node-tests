@@ -1193,7 +1193,7 @@ class TestBasicTransactions:
         cluster: clusterlib.ClusterLib,
         payment_addrs: list[clusterlib.AddressRecord],
     ):
-        """Build a transaction with multiple identical txins.
+        """Check that transaction build accepts duplicate inputs and reports a fee.
 
         Uses `cardano-cli transaction build` command for building the transactions.
         """
@@ -1228,8 +1228,11 @@ class TestBasicTransactions:
         )
         assert tx_raw_output.out_file.exists()
 
-        stdout_dec = out.stdout.strip().decode("utf-8") if out.stdout else ""
-        assert " Lovelace" in stdout_dec, "Fee information not found in stdout"
+        # cardano-cli PR #1514 moved the fee estimate from stdout to stderr.
+        fee_pattern = rb"^Estimated transaction fee: [0-9]+ Lovelace$"
+        assert re.search(fee_pattern, out.stderr, re.MULTILINE) or re.search(
+            fee_pattern, out.stdout, re.MULTILINE
+        ), f"Fee estimate missing from CLI output: {out}"
 
     @allure.link(helpers.get_vcs_link())
     @pytest.mark.skipif(
