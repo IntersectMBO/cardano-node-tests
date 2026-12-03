@@ -1,5 +1,42 @@
 #!/bin/bash
 
+# Download and extract a release tarball, then print its bin directory.
+# Arguments after the URL are the executables required from the tarball.
+# Requires `is_usable_binary` and `report_existing_binary` from `scripts/common.sh`.
+cardano_bins_download() (
+  : "${WORKDIR:?"WORKDIR must be set to a writable directory"}"
+  local tar_url="${1:?Missing cardano-node release tarball URL}"
+  shift
+  local release_dir bin_dir exe
+
+  release_dir="$(mktemp -d "$WORKDIR/cardano-node-release.XXXXXX")" || return 1
+  trap 'rm -rf -- "$release_dir"' EXIT
+
+  echo "Downloading cardano-node release from $tar_url" >&2
+  set -o pipefail
+  if ! curl -fsSL -- "$tar_url" | tar -C "$release_dir" --no-same-owner --no-same-permissions -xzf -; then
+    echo "Failed to download or extract the cardano-node release tarball" >&2
+    return 1
+  fi
+
+  bin_dir="$release_dir/bin"
+  # Older releases put the binaries at the archive root.
+  if [ ! -e "$bin_dir/cardano-node" ] && [ -e "$release_dir/cardano-node" ]; then
+    bin_dir="$release_dir"
+  fi
+
+  for exe in "$@"; do
+    if ! is_usable_binary "$bin_dir/$exe"; then
+      echo "Missing or unusable '$exe' in the cardano-node release tarball" >&2
+      return 1
+    fi
+    report_existing_binary "$bin_dir/$exe" >&2 || return 1
+  done
+
+  printf '%s\n' "$bin_dir" || return 1
+  trap - EXIT
+)
+
 # Build all required binaries into $WORKDIR/*-build<postfix>.
 # The `tx-generator` is built only when `ENABLE_TX_GENERATOR` is truthy.
 # When `skip_bindir` (absolute path) is given, usable executables already

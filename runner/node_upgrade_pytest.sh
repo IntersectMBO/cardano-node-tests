@@ -86,22 +86,10 @@ if [ "$1" = "step1" ]; then
   reports_dir="${WORKDIR}/reports-step1"
   mkdir -p "$reports_dir"
 
-  if [ -n "${BASE_TAR_URL:-""}" ]; then
-    # download and extract base revision binaries
-    base_tar_file="$WORKDIR/base_rev.tar.gz"
-    curl -sSL "$BASE_TAR_URL" > "$base_tar_file" || exit 6
-    mkdir -p "$WORKDIR/base_rev"
-    tar -C "$WORKDIR/base_rev" -xzf "$base_tar_file" || exit 6
-    rm -f "$base_tar_file"
-    # add base revision binaries to the PATH
-    base_rev_bin="$WORKDIR/base_rev/bin"
-    mkdir -p "$base_rev_bin"
-    # TODO: there seems to be a change of layout of the archive. Since 10.2.0, there is already a `bin`
-    # dir and the binaries are already placed there.
-    if [ ! -e "$base_rev_bin/cardano-node" ]; then
-      ln -s "$WORKDIR/base_rev/cardano-node" "$base_rev_bin/cardano-node"
-      ln -s "$WORKDIR/base_rev/cardano-cli" "$base_rev_bin/cardano-cli"
-    fi
+  if [ -n "${BASE_TAR_URL:-}" ]; then
+    # shellcheck disable=SC1091
+    . runner/source_cardano_node.sh
+    base_rev_bin="$(cardano_bins_download "$BASE_TAR_URL" cardano-node cardano-cli)" || exit 6
     export PATH="${base_rev_bin}:${PATH}"
   fi
 
