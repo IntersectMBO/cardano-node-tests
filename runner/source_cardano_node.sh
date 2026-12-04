@@ -7,22 +7,34 @@ cardano_bins_download() (
   : "${WORKDIR:?"WORKDIR must be set to a writable directory"}"
   local tar_url="${1:?Missing cardano-node release tarball URL}"
   shift
-  local release_dir bin_dir exe
+  local release_dir archive extract_dir http_status bin_dir exe
 
   release_dir="$(mktemp -d "$WORKDIR/cardano-node-release.XXXXXX")" || return 1
   trap 'rm -rf -- "$release_dir"' EXIT
+  archive="$release_dir/archive.tar.gz"
+  extract_dir="$release_dir/extracted"
 
-  echo "Downloading cardano-node release from $tar_url" >&2
-  set -o pipefail
-  if ! curl -fsSL -- "$tar_url" | tar -C "$release_dir" --no-same-owner --no-same-permissions -xzf -; then
-    echo "Failed to download or extract the cardano-node release tarball" >&2
+  # GitHub's signed asset URLs carry their credentials in the query string.
+  echo "Downloading cardano-node release from ${tar_url%%\?*}" >&2
+  if ! http_status="$(curl -gfsSL -o "$archive" -w '%{http_code}' -- "$tar_url")"; then
+    echo "Failed to download the cardano-node release tarball" >&2
+    if [ "$http_status" = 404 ] && [[ "$tar_url" == https://github.com/*/*/releases/download/untagged-*/* ]]; then
+      echo "This looks like a GitHub draft release. Download the asset while signed in and use a file:///absolute/path/to/asset.tar.gz URL." >&2
+    fi
     return 1
   fi
 
-  bin_dir="$release_dir/bin"
+  mkdir -- "$extract_dir" || return 1
+  if ! tar -C "$extract_dir" --no-same-owner --no-same-permissions -xzf "$archive"; then
+    echo "Failed to extract the cardano-node release tarball" >&2
+    return 1
+  fi
+  rm -f -- "$archive" || return 1
+
+  bin_dir="$extract_dir/bin"
   # Older releases put the binaries at the archive root.
-  if [ ! -e "$bin_dir/cardano-node" ] && [ -e "$release_dir/cardano-node" ]; then
-    bin_dir="$release_dir"
+  if [ ! -e "$bin_dir/cardano-node" ] && [ -e "$extract_dir/cardano-node" ]; then
+    bin_dir="$extract_dir"
   fi
 
   for exe in "$@"; do
