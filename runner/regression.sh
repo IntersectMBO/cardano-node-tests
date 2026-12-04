@@ -292,6 +292,9 @@ case "${DBSYNC_REV:-}" in
   * )
     # shellcheck disable=SC1091
     . runner/source_dbsync.sh
+    export TEST_THREADS="${TEST_THREADS:-15}" CLUSTERS_COUNT="${CLUSTERS_COUNT:-4}"
+    dbsync_setup
+    start_postgres
     ;;
 esac
 
