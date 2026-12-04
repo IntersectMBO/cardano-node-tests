@@ -4,6 +4,7 @@ import logging
 import os
 import typing as tp
 
+import allure
 import pytest
 from packaging import version
 
@@ -120,6 +121,7 @@ class GH:
     def finish_test(self, force_blocked: bool = False) -> None:
         """Fail or Xfail test with GitHub issue reference.
 
+        Add the issue link to the current Allure result.
         Never returns - the test outcome is always set via `pytest.xfail` or `pytest.fail`.
 
         Args:
@@ -132,7 +134,9 @@ class GH:
         reason = f"{self.gh_issue}: {self.message}"
         log_message = f"{self.gh_issue.url} => {self.message}"
 
-        if force_blocked or self.is_blocked():
+        blocked = force_blocked or self.is_blocked()
+        allure.dynamic.issue(self.gh_issue.url)
+        if blocked:
             LOGGER.warning(f"XFAIL: {log_message}")
             pytest.xfail(reason)
         else:
@@ -155,6 +159,7 @@ class GH:
 def finish_test(issues: tp.Collection[GH]) -> None:
     """Fail or Xfail test with references to multiple GitHub issues.
 
+    Add links for the issues to the current Allure result.
     Never returns - the test outcome is always set via `pytest.xfail` or `pytest.fail`.
 
     Args:
@@ -176,6 +181,8 @@ def finish_test(issues: tp.Collection[GH]) -> None:
         return blocked, reason, log_message
 
     outcomes = [_get_outcome(i) for i in issues]
+    for issue in issues:
+        allure.dynamic.issue(issue.gh_issue.url)
 
     should_fail = False
     for blocked, __, log_message in outcomes:
