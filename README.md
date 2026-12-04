@@ -188,7 +188,7 @@ You can fine-tune test runs using these environment variables:
 | `CI_BYRON_CLUSTER`    | Run cluster from Byron ➝ Conway (slow start).            |
 | `DBSYNC_REV`          | `cardano-db-sync` version.                               |
 | `NODE_REV`            | `cardano-node` version (default: `master`).              |
-| `NODE_TAR_URL`        | URL of a released `cardano-node` tarball.                |
+| `NODE_TAR_URL`        | URL of a `cardano-node` release tarball.                 |
 | `TX_CENTRIFUGE_REV`   | `tx-centrifuge` version (default: `bench/leios-11.0.1`). |
 | `TX_FIREHOSE_REV`     | `tx-firehose` version (default: `leios-prototype`).      |
 | `PYTEST_ARGS`         | Extra options passed to pytest.                          |
@@ -232,6 +232,10 @@ Test a release artifact inside Ubuntu (use the tarball for your architecture):
 cannot contain executables named `cardano-node`, `cardano-cli`, `cardano-submit-api`,
 or `bech32`.
 `CARDANO_CLI_REV` can still override the bundled CLI.
+
+For a GitHub draft release, download the asset while signed in and set
+`NODE_TAR_URL=file:///absolute/path/to/cardano-node-linux-amd64.tar.gz`.
+Keep the tarball outside `run_workdir`. If using `runc.sh`, use a path visible inside the container.
 
 > ℹ️ **Pro Tip:** Prefix any direct `regression.sh` command with `./runner/runc.sh --` to run it in a container.
 
