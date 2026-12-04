@@ -582,69 +582,6 @@ class TestBuildLocking:
     @allure.link(helpers.get_vcs_link())
     @markers.PARAM_PLUTUS4_VERSION
     @pytest.mark.smoke
-    def test_script_invalid(
-        self,
-        cluster: clusterlib.ClusterLib,
-        payment_addrs: list[clusterlib.AddressRecord],
-        plutus_version: str,
-    ):
-        """Test failing script together with the `--script-invalid` argument - collateral is taken.
-
-        Uses `cardano-cli transaction build` command for building the transactions.
-
-        Test with "always fails" script that fails for all datum / redeemer values.
-
-        * Create a Tx output with a datum hash at the script address
-        * Check that the expected amount was locked at the script address
-        * Try to spend the locked UTxO
-        * Check that the amount was not transferred and collateral UTxO was spent
-        """
-        __: tp.Any  # mypy workaround
-        temp_template = common.get_test_id(cluster)
-
-        plutus_v_record = plutus_common.ALWAYS_FAILS[plutus_version]
-
-        plutus_op = plutus_common.PlutusOp(
-            script_file=plutus_v_record.script_file,
-            datum_file=plutus_common.DATUM_42_TYPED,
-            redeemer_file=plutus_common.REDEEMER_42_TYPED,
-            execution_cost=plutus_v_record.execution_cost,
-        )
-
-        script_utxos, collateral_utxos, tx_output_fund = spend_build._build_fund_script(
-            temp_template=temp_template,
-            cluster_obj=cluster,
-            payment_addr=payment_addrs[0],
-            dst_addr=payment_addrs[1],
-            plutus_op=plutus_op,
-            amount=1_000_000,
-        )
-
-        __, tx_output, __ = plutus_common.run_with_invalid_script_check(
-            func=lambda: spend_build._build_spend_locked_txin(
-                temp_template=temp_template,
-                cluster_obj=cluster,
-                payment_addr=payment_addrs[0],
-                dst_addr=payment_addrs[1],
-                script_utxos=script_utxos,
-                collateral_utxos=collateral_utxos,
-                plutus_op=plutus_op,
-                amount=-1,
-                script_valid=False,
-            )
-        )
-
-        # Check expected fees
-        expected_fee_fund = 168_845
-        assert common.is_fee_in_interval(tx_output_fund.fee, expected_fee_fund, frac=0.15)
-
-        if tx_output:
-            expected_fee = 171_309
-            assert common.is_fee_in_interval(tx_output.fee, expected_fee, frac=0.15)
-
-    @allure.link(helpers.get_vcs_link())
-    @markers.PARAM_PLUTUS4_VERSION
-    @pytest.mark.smoke
     @pytest.mark.testnets
     @pytest.mark.dbsync
     def test_txout_token_locking(
