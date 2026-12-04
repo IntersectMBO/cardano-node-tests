@@ -1,5 +1,20 @@
-#! /usr/bin/env -S nix develop --accept-flake-config .#base -c bash
+#!/usr/bin/env bash
 # shellcheck shell=bash disable=SC2317
+
+REPODIR="$(cd "$(dirname "$0")/.." && pwd)" || { echo "Cannot determine repo dir, exiting." >&2; exit 1; }
+readonly REPODIR
+
+# Keep the Nix base environment when available, but allow a host-tools run.
+use_nix=false
+if type -P nix >/dev/null; then
+  use_nix=true
+  if [ "${_REGRESSION_NIX_BASE:-}" != 1 ]; then
+    cd "$REPODIR" || exit 1
+    _REGRESSION_NIX_BASE=1 exec nix develop --accept-flake-config .#base \
+      -c bash "$REPODIR/runner/regression.sh" "$@"
+  fi
+fi
+unset _REGRESSION_NIX_BASE
 
 set -Eeuo pipefail
 
@@ -8,14 +23,32 @@ _err_string='echo "Error at line $LINENO"'
 # shellcheck disable=SC2064
 trap "$_err_string" ERR
 
-nix --version
-df -h .
-
-retval=0
-
-REPODIR="$(cd "$(dirname "$0")/.." && pwd)" || { echo "Cannot determine repo dir, exiting." >&2; exit 1; }
-readonly REPODIR
 cd "$REPODIR"
+
+if "$use_nix"; then
+  nix --version
+else
+  echo "Nix not found on PATH; using host tools."
+
+  # Source build helpers can keep calling nix; they only reach it if a
+  # required binary has not been supplied.
+  nix() {
+    echo "Error: 'nix $1' was requested, but Nix is not on PATH." >&2
+    echo "Install Nix or supply prebuilt binaries via NODE_TAR_URL or .bin." >&2
+    return 127
+  }
+fi
+
+run_in_testenv() {
+  if "$use_nix"; then
+    nix develop --accept-flake-config .#testenv --command bash -c "$1"
+  else
+    bash -c "$1"
+  fi
+}
+
+df -h .
+retval=0
 
 export WORKDIR="$REPODIR/run_workdir"
 
@@ -95,6 +128,14 @@ if [ "${#_bin_ignored[@]}" -gt 0 ]; then
   echo
 fi
 unset _bin_usable _bin_ignored _bin_dangerous _f
+
+if ! "$use_nix"; then
+  if [ -n "${DBSYNC_REV:-}" ] && [ "$DBSYNC_REV" != none ]; then
+    echo "Error: the PostgreSQL setup for DBSYNC_REV requires Nix on PATH." >&2
+    exit 3
+  fi
+  assert_cmds_available curl jq python3 uv xz || exit 3
+fi
 
 # Refuse to start if another testrun is already using this workdir.
 # `lock_fd` is set so background processes (e.g. monitor_system) can drop the
@@ -299,7 +340,7 @@ case "${DBSYNC_REV:-}" in
 esac
 
 # optimize nix store if running in GitHub Actions
-if [ -n "${GITHUB_ACTIONS:-}" ]; then
+if "$use_nix" && [ -n "${GITHUB_ACTIONS:-}" ]; then
   nix store gc || :
 fi
 
@@ -330,7 +371,7 @@ _cleanup_testnet_on_interrupt() {
   printf "start: %(%H:%M:%S)T\n" -1
 
   # shellcheck disable=SC2016
-  nix develop --accept-flake-config .#testenv --command bash -c '
+  run_in_testenv '
     . runner/setup_venv.sh
     export PATH="$PATH_PREPEND":"$PATH"
     export CARDANO_NODE_SOCKET_PATH="$CARDANO_NODE_SOCKET_PATH_CI"
@@ -379,7 +420,7 @@ trap "${_err_string}; _last_cleanup" ERR
 
 echo "::endgroup::"  # end group for "Script setup"
 
-echo "::group::Nix env setup"
+echo "::group::Test environment setup"
 printf "start: %(%H:%M:%S)T\n" -1
 
 # Function to monitor host/node resources at the configured sampling interval.
@@ -438,9 +479,9 @@ trap 'kill_monitor' EXIT
 # Run tests and generate report
 
 # shellcheck disable=SC2016
-nix develop --accept-flake-config .#testenv --command bash -c '
+run_in_testenv '
   set -euo pipefail
-  echo "::endgroup::"  # end group for "Nix env setup"
+  echo "::endgroup::"  # end group for "Test environment setup"
 
   echo "::group::Python venv setup"
   printf "start: %(%H:%M:%S)T\n" -1
