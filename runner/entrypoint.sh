@@ -61,6 +61,16 @@ EOF
   fi
 fi
 
+# A bind-mounted checkout may be owned by a different UID. Nix's libgit2
+# reads the global Git config, and the base image may not have git installed.
+# Quote the exact path so spaces, quotes, and backslashes are preserved.
+escaped_repo_dir="$(
+  printf '%s\n' "$REPO_DIR" |
+    sed 's/[\\"]/\\&/g' |
+    awk 'NR > 1 { printf "\\n" } { printf "%s", $0 }'
+)"
+printf '\n[safe]\n\tdirectory = "%s"\n' "$escaped_repo_dir" >> "${HOME:-/root}/.gitconfig"
+
 # Use env(1) so leading NAME=value arguments are applied as environment
 # variables for the command, matching the behaviour of a plain shell command
 # line without needing bash -c (which would require the caller to pre-quote
