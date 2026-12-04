@@ -32,6 +32,7 @@ Pytest uses color on a terminal. Set PY_COLORS=0 or 1 to override.
 
 Worktrees are removed after collection. If interrupted or unable to save
 results, the script keeps the affected worktree and prints its location.
+After the last run, a summary lists each distro's result and artifacts.
 Exit status is nonzero if any run or artifact collection fails.
 EOF
 }
@@ -411,13 +412,29 @@ run_with_cancellation() {
 # Bash parses the whole matrix before starting the first distro. Exit from
 # inside the function so it never reads the script again during the run.
 run_matrix() {
-  local failed=0
+  local distros=(ubuntu mint debian)
+  local image_options=(--ubuntu-container=24.04 --mint-container --debian-container=bookworm)
+  local outcomes=()
+  local index status failed=0
+
   # Give each background job its own process group so it can be canceled.
   set -m
-  run_with_cancellation ubuntu --ubuntu-container=24.04 || failed=1
-  run_with_cancellation mint --mint-container || failed=1
-  run_with_cancellation debian --debian-container=bookworm || failed=1
-  printf '\nResults: %s\n' "$results_dir"
+  for index in "${!distros[@]}"; do
+    status=0
+    run_with_cancellation "${distros[index]}" "${image_options[index]}" || status=$?
+    if (( status == 0 )); then
+      outcomes+=("PASS")
+    else
+      outcomes+=("FAIL (exit $status)")
+      failed=1
+    fi
+  done
+
+  printf '\n=== Release smoke summary ===\n'
+  printf '  %-8s %-16s %s\n' Distro Result 'Artifacts directory'
+  for index in "${!distros[@]}"; do
+    printf '  %-8s %-16s %s\n' "${distros[index]}" "${outcomes[index]}" "$results_dir/${distros[index]}"
+  done
   exit "$failed"
 }
 
