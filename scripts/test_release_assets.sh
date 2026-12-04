@@ -23,6 +23,7 @@ executable filesystem if worktrees cannot run under /tmp.
 
 Passing runs save the standard reports, logs, and archives. Failing runs
 save the runner log and an archive of the available run_workdir evidence.
+Pytest uses color on a terminal. Set PY_COLORS=0 or 1 to override.
 
 Worktrees are removed after collection. If interrupted or unable to save
 results, the script keeps the affected worktree and prints its location.
@@ -200,6 +201,12 @@ trap 'cancel_run 143' TERM
 printf 'NODE_TAR_URL=%s\n' "$release_url" > "$env_file"
 printf 'Results: %s\nTest suite commit: %s\n' "$results_dir" "$revision"
 
+# The runner writes through tee, so pytest cannot detect the host terminal.
+pytest_colors=0
+if [[ -t 1 && -z "${NO_COLOR:-}" && "${TERM:-}" != dumb ]]; then
+  pytest_colors=1
+fi
+
 save_standard_artifacts() {
   local run_dir="$1" destination="$2" name
   local archives=(allure-results.tar.xz testing_artifacts.tar.xz)
@@ -254,7 +261,7 @@ run_distro() {
     ./runner/runc.sh --no-nix "$image_option" --container-name="$active_container" \
       --startup-guard="$startup_guard" \
       --env-file="$env_file" "${mount_args[@]}" -- \
-      RUN_TARGET=testpr "TESTRUN_NAME=$testrun_name" \
+      RUN_TARGET=testpr "TESTRUN_NAME=$testrun_name" "PY_COLORS=${PY_COLORS:-$pytest_colors}" \
       bash -ec '
         owner="$(stat -c "%u:%g" .)"
         restore_owner() {
@@ -347,12 +354,17 @@ run_with_cancellation() {
   return "$result"
 }
 
-# Give each background job its own process group. Waiting with the Bash
-# builtin lets the launcher handle signals immediately.
-set -m
-failed=0
-run_with_cancellation ubuntu --ubuntu-container=24.04 || failed=1
-run_with_cancellation mint --mint-container || failed=1
-run_with_cancellation debian --debian-container=bookworm || failed=1
-printf '\nResults: %s\n' "$results_dir"
-exit "$failed"
+# Bash parses the whole matrix before starting the first distro. Exit from
+# inside the function so it never reads the script again during the run.
+run_matrix() {
+  local failed=0
+  # Give each background job its own process group so it can be canceled.
+  set -m
+  run_with_cancellation ubuntu --ubuntu-container=24.04 || failed=1
+  run_with_cancellation mint --mint-container || failed=1
+  run_with_cancellation debian --debian-container=bookworm || failed=1
+  printf '\nResults: %s\n' "$results_dir"
+  exit "$failed"
+}
+
+run_matrix
