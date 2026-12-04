@@ -5,7 +5,8 @@ set -euo pipefail
 
 usage() {
   cat <<EOF
-Usage: ${0##*/} RELEASE_TARBALL_URL ARTIFACTS_DIR
+Usage: ${0##*/} --url=RELEASE_TARBALL_URL --artifacts-dir=ARTIFACTS_DIR [--env-file=PATH ...]
+       ${0##*/} RELEASE_TARBALL_URL ARTIFACTS_DIR [--env-file=PATH ...]
 
 Run the smoke suite sequentially on Ubuntu, Linux Mint, and Debian
 without Nix. Requires an amd64 host with xz, flock, timeout, and either
@@ -14,6 +15,10 @@ Podman or Docker.
 Use an HTTP(S) URL for a Linux amd64 tarball, or
 file:///absolute/path/to/asset.tar.gz for a local copy. The local tarball
 is mounted read-only in each container.
+
+Pass --env-file=PATH more than once to load GitHub Actions environment
+files in each container. Later files override earlier files. The URL,
+run name, test target, and color settings come from this script.
 
 Each distro runs in a detached worktree at the current commit. Results go
 under ARTIFACTS_DIR/release-smoke.XXXXXX, in one directory per distro.
@@ -31,15 +36,64 @@ Exit status is nonzero if any run or artifact collection fails.
 EOF
 }
 
-if [[ $# -eq 1 && ( "$1" == -h || "$1" == --help ) ]]; then
-  usage
-  exit 0
-fi
-if [[ $# -ne 2 || -z "$2" ]]; then
+release_url=""
+artifacts_dir=""
+positional=()
+env_file_args=()
+while (( $# )); do
+  case "$1" in
+    -h|--help) usage; exit 0 ;;
+    --) shift; positional+=("$@"); break ;;
+    --url|--artifacts-dir|--env-file)
+      if [[ $# -lt 2 || -z "$2" || "$2" == --* ]]; then
+        printf 'Error: %s requires a value.\n' "$1" >&2
+        exit 2
+      fi
+      option="$1"
+      value="$2"
+      shift 2
+      ;;
+    --url=*|--artifacts-dir=*|--env-file=*)
+      option="${1%%=*}"
+      value="${1#*=}"
+      shift
+      ;;
+    -*) printf 'Error: unknown option %s. Use --help for usage.\n' "$1" >&2; exit 2 ;;
+    *) positional+=("$1"); shift; continue ;;
+  esac
+  if [[ -z "$value" ]]; then
+    printf 'Error: %s requires a value.\n' "$option" >&2
+    exit 2
+  fi
+  case "$option" in
+    --url) release_url="$value" ;;
+    --artifacts-dir) artifacts_dir="$value" ;;
+    --env-file)
+      case "$value" in
+        \~/*) value="${HOME:?HOME must be set to expand ~/ in environment file paths}/${value:2}" ;;
+        /*) ;;
+        *) value="$PWD/$value" ;;
+      esac
+      if [[ ! -f "$value" || ! -r "$value" ]]; then
+        printf 'Error: environment file is not a readable file: %s\n' "$value" >&2
+        exit 2
+      fi
+      env_file_args+=("--env-file=$value")
+      ;;
+  esac
+done
+
+if [[ ${#positional[@]} -eq 2 && -z "$release_url" && -z "$artifacts_dir" ]]; then
+  release_url="${positional[0]}"
+  artifacts_dir="${positional[1]}"
+elif [[ ${#positional[@]} -ne 0 ]]; then
   usage >&2
   exit 2
 fi
-release_url="$1"
+if [[ -z "$release_url" || -z "$artifacts_dir" ]]; then
+  usage >&2
+  exit 2
+fi
 url_without_suffix="${release_url%%[?#]*}"
 mount_args=()
 case "$release_url" in
@@ -106,8 +160,8 @@ fi
 repo_dir="$(cd -- "$(dirname -- "$0")/.." && pwd -P)"
 revision="$(git -C "$repo_dir" rev-parse --verify HEAD)"
 worktree_parent="$(realpath -e -- "${RELEASE_WORKTREE_PARENT:-/tmp}")"
-mkdir -p -- "$2"
-artifacts_dir="$(realpath -- "$2")"
+mkdir -p -- "$artifacts_dir"
+artifacts_dir="$(realpath -- "$artifacts_dir")"
 results_dir="$(mktemp -d "$artifacts_dir/release-smoke.XXXXXX")"
 # Keep worktree paths short enough for the cluster's Unix sockets.
 worktrees_dir="$(mktemp -d "$worktree_parent/cnt.XXXXXX")"
@@ -260,7 +314,7 @@ run_distro() {
     # shellcheck disable=SC2016
     ./runner/runc.sh --no-nix "$image_option" --container-name="$active_container" \
       --startup-guard="$startup_guard" \
-      --env-file="$env_file" "${mount_args[@]}" -- \
+      "${env_file_args[@]}" --env-file="$env_file" "${mount_args[@]}" -- \
       RUN_TARGET=testpr "TESTRUN_NAME=$testrun_name" "PY_COLORS=${PY_COLORS:-$pytest_colors}" \
       bash -ec '
         owner="$(stat -c "%u:%g" .)"

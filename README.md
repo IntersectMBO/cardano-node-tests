@@ -246,9 +246,11 @@ For a smoke run without Nix on Ubuntu, Linux Mint, and Debian with separate arti
 
 ```sh
 ./scripts/test_release_assets.sh \
-  https://github.com/IntersectMBO/cardano-node/releases/download/11.1.3/cardano-node-11.1.3-linux-amd64.tar.gz \
-  ./release-artifacts
+  --url=https://github.com/IntersectMBO/cardano-node/releases/download/11.1.3/cardano-node-11.1.3-linux-amd64.tar.gz \
+  --artifacts-dir=./release-artifacts
 ```
+
+Repeat `--env-file=PATH` to pass environment files to each run.
 
 `NODE_TAR_URL` takes precedence over `NODE_REV`. `.bin` can supply other tools, but
 cannot contain executables named `cardano-node`, `cardano-cli`, `cardano-submit-api`,
