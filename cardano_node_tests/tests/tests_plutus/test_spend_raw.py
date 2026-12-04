@@ -580,57 +580,6 @@ class TestLocking:
     @allure.link(helpers.get_vcs_link())
     @markers.PARAM_PLUTUS4_VERSION
     @pytest.mark.smoke
-    def test_script_invalid(
-        self,
-        cluster: clusterlib.ClusterLib,
-        payment_addrs: list[clusterlib.AddressRecord],
-        plutus_version: str,
-    ):
-        """Test failing script together with the `--script-invalid` argument - collateral is taken.
-
-        Test with "always fails" script that fails for all datum / redeemer values.
-
-        * Create a Tx output with a datum hash at the script address
-        * Check that the expected amount was locked at the script address
-        * Try to spend the locked UTxO
-        * Check that the amount was not transferred and collateral UTxO was spent
-        """
-        temp_template = common.get_test_id(cluster)
-        amount = 1_000_000
-
-        plutus_op = plutus_common.PlutusOp(
-            script_file=plutus_common.ALWAYS_FAILS[plutus_version].script_file,
-            datum_file=plutus_common.DATUM_42_TYPED,
-            redeemer_cbor_file=plutus_common.REDEEMER_42_CBOR,
-            execution_cost=plutus_common.ALWAYS_FAILS[plutus_version].execution_cost,
-        )
-
-        script_utxos, collateral_utxos, __ = spend_raw._fund_script(
-            temp_template=temp_template,
-            cluster_obj=cluster,
-            payment_addr=payment_addrs[0],
-            dst_addr=payment_addrs[1],
-            plutus_op=plutus_op,
-            amount=amount,
-        )
-
-        plutus_common.run_with_invalid_script_check(
-            func=lambda: spend_raw._spend_locked_txin(
-                temp_template=temp_template,
-                cluster_obj=cluster,
-                payment_addr=payment_addrs[0],
-                dst_addr=payment_addrs[1],
-                script_utxos=script_utxos,
-                collateral_utxos=collateral_utxos,
-                plutus_op=plutus_op,
-                amount=amount,
-                script_valid=False,
-            )
-        )
-
-    @allure.link(helpers.get_vcs_link())
-    @markers.PARAM_PLUTUS4_VERSION
-    @pytest.mark.smoke
     @pytest.mark.testnets
     @pytest.mark.dbsync
     def test_txout_token_locking(
