@@ -63,13 +63,17 @@ A specific Linux distro can be selected (Ubuntu, Debian, Linux Mint, or NixOS):
 
 > ℹ️ Run `./runner/runc.sh` without arguments to see all available options.
 
-Alternatively, with Nix available on the host, tests can be run directly:
+Alternatively, run regression tests directly on the host:
 
 ```sh
 ./runner/regression.sh
 ```
 
-Or run the upgrade test suite:
+Without Nix, put `jq`, Python 3.13 or later (with `venv`), `uv`, `curl` and `xz` on `PATH`.
+Supply the Cardano binaries with `NODE_TAR_URL` or `.bin`.
+Source builds and the db-sync PostgreSQL setup still require Nix.
+
+To run the upgrade test suite directly (requires Nix):
 
 ```sh
 ./runner/load-gh-env.sh runner/env_nightly_upgrade CI_BYRON_CLUSTER=false ./runner/node_upgrade.sh
