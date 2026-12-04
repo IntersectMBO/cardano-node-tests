@@ -23,7 +23,7 @@ from cardano_node_tests.utils import clusterlib_utils
 from cardano_node_tests.utils import helpers
 from cardano_node_tests.utils import http_client
 from cardano_node_tests.utils import locking
-from cardano_node_tests.utils import logfiles
+from cardano_node_tests.utils import log_errors
 from cardano_node_tests.utils import node_consistency
 from cardano_node_tests.utils import temptools
 from cardano_node_tests.utils.versions import VERSIONS
@@ -258,18 +258,18 @@ class TestKES:
 
         expected_err_regexes = ["KESKeyAlreadyPoisoned", "KESCouldNotEvolve"]
         # Ignore expected errors in bft1 node log file, as bft1 opcert will not get refreshed
-        logfiles.add_ignore_rule(
+        log_errors.add_ignore_rule(
             files_glob="bft1.stdout",
             regex="|".join(expected_err_regexes),
             ignore_file_id=worker_id,
         )
-        logfiles.add_ignore_rule(
+        log_errors.add_ignore_rule(
             files_glob="bft1.stdout",
             regex="TraceNoLedgerView",
             ignore_file_id=worker_id,
         )
         # Ignore `TraceNoLedgerView` in pool1 node log file as well
-        logfiles.add_ignore_rule(
+        log_errors.add_ignore_rule(
             files_glob="pool1.stdout",
             regex="TraceNoLedgerView",
             ignore_file_id=worker_id,
@@ -279,7 +279,7 @@ class TestKES:
             (f"{expire_node_name}.stdout", err) for err in expected_err_regexes
         ]
 
-        with logfiles.expect_errors(expected_errors, worker_id=worker_id):
+        with log_errors.expect_errors(expected_errors, worker_id=worker_id):
             LOGGER.info(
                 f"{datetime.datetime.now(tz=datetime.UTC)}: "
                 f"Waiting for slot no {expire_slot} for KES expiration."
@@ -388,12 +388,12 @@ class TestKES:
         ).resolve()
         shutil.copy(cold_counter_file, cold_counter_file_orig)
 
-        logfiles.add_ignore_rule(
+        log_errors.add_ignore_rule(
             files_glob="*.stdout",
             regex="MuxBearerClosed|CounterOverIncrementedOCERT",
             ignore_file_id=cluster_manager.worker_id,
         )
-        logfiles.add_ignore_rule(
+        log_errors.add_ignore_rule(
             files_glob=f"{node_name}.stdout",
             regex="TraceNoLedgerView",
             ignore_file_id=cluster_manager.worker_id,
@@ -410,7 +410,7 @@ class TestKES:
         )
 
         with cluster_manager.respin_on_failure():
-            with logfiles.expect_errors(expected_errors, worker_id=cluster_manager.worker_id):
+            with log_errors.expect_errors(expected_errors, worker_id=cluster_manager.worker_id):
                 # Restart the node with the new operational certificate (restart all nodes so
                 # the connection is established again)
                 shutil.copy(invalid_opcert_file, opcert_file)
@@ -642,7 +642,7 @@ class TestKES:
             )
 
             # Copy new operational certificate to the node
-            logfiles.add_ignore_rule(
+            log_errors.add_ignore_rule(
                 files_glob="*.stdout",
                 regex="MuxBearerClosed",
                 ignore_file_id=cluster_manager.worker_id,

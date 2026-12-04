@@ -22,7 +22,7 @@ from cardano_node_tests.utils import faucet
 from cardano_node_tests.utils import governance_setup
 from cardano_node_tests.utils import governance_utils
 from cardano_node_tests.utils import helpers
-from cardano_node_tests.utils import logfiles
+from cardano_node_tests.utils import log_errors
 from cardano_node_tests.utils import temptools
 from cardano_node_tests.utils.versions import VERSIONS
 from cardano_node_tests.utils.versions import EraName
@@ -106,7 +106,7 @@ class TestSetup:
         # Here we are comparing the version of "upgraded" release, not the version we are upgrading
         # from.
         if VERSIONS.node < version.parse("10.5.0"):
-            logfiles.add_ignore_rule(
+            log_errors.add_ignore_rule(
                 files_glob="*.stdout",
                 regex="ChainDB:Warning:.* Invalid snapshot DiskSnapshot .*MetadataFileDoesNotExist",
                 ignore_file_id=worker_id,
@@ -117,7 +117,7 @@ class TestSetup:
         # Here we are comparing the version of "upgraded" release, not the version we are upgrading
         # from.
         if VERSIONS.node < version.parse("10.8.0"):
-            logfiles.add_ignore_rule(
+            log_errors.add_ignore_rule(
                 files_glob="*.stdout",
                 regex="tablesCodecVersion",
                 ignore_file_id=worker_id,
@@ -410,7 +410,7 @@ class TestSetup:
             shutil.copy(key_pair.vkey_file, pool_data_dir / "bls.vkey")
 
         # Restarting the nodes drops the connections between them
-        logfiles.add_ignore_rule(
+        log_errors.add_ignore_rule(
             files_glob="*.stdout",
             regex="MuxBearerClosed",
             ignore_file_id=worker_id,

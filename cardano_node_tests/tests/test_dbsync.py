@@ -24,7 +24,7 @@ from cardano_node_tests.utils import dbsync_service_manager
 from cardano_node_tests.utils import dbsync_snapshot_service
 from cardano_node_tests.utils import dbsync_utils
 from cardano_node_tests.utils import helpers
-from cardano_node_tests.utils import logfiles
+from cardano_node_tests.utils import log_errors
 from cardano_node_tests.utils.versions import VERSIONS
 
 LOGGER = logging.getLogger(__name__)
@@ -365,7 +365,7 @@ class TestDBSync:
         cluster = cluster_singleton
         temp_template = common.get_test_id(cluster)
 
-        logfiles.add_ignore_rule(
+        log_errors.add_ignore_rule(
             files_glob="dbsync.stdout",
             regex=r"Network\.Socket\.connect",
             ignore_file_id=worker_id,

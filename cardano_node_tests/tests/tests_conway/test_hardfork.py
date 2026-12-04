@@ -280,7 +280,8 @@ class TestHardfork:
 
         # Check enactment
         expected_msgs = [("pool1.stdout", rf"ProtVer \{{pvMajor = Version {prot_ver_target}")]
-        with logfiles.expect_messages(expected_msgs):
+        state_dir = cluster_nodes.get_cluster_env().state_dir
+        with logfiles.expect_messages(expected_msgs, state_dir=state_dir):
             enact_epoch = cluster.wait_for_epoch(epoch_no=init_epoch + 2, padding_seconds=15)
 
         enact_gov_state = cluster.g_query.get_gov_state()

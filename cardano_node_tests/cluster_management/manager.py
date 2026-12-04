@@ -35,7 +35,7 @@ from cardano_node_tests.utils import cluster_scripts
 from cardano_node_tests.utils import configuration
 from cardano_node_tests.utils import helpers
 from cardano_node_tests.utils import locking
-from cardano_node_tests.utils import logfiles
+from cardano_node_tests.utils import log_errors
 from cardano_node_tests.utils import temptools
 from cardano_node_tests.utils import types as ttypes
 
@@ -251,7 +251,7 @@ class ClusterManager:
             return ""
 
         self.log(f"c{self._cluster_instance_num}: called `get_logfiles_errors`")
-        return logfiles.get_logfiles_errors()
+        return log_errors.get_logfiles_errors()
 
     def on_test_stop(self) -> None:
         """Perform actions after a test is finished."""
@@ -265,8 +265,8 @@ class ClusterManager:
             # Delete an "ignore errors" rules file that was created for the current pytest worker.
             # There's only one test running on a worker at a time. Deleting the corresponding rules
             # file right after a test is finished is therefore safe. The effect is that the rules
-            # apply only from the time they were added (by `logfiles.add_ignore_rule`) until the end
-            # of the test.
+            # apply only from the time they were added (by `log_errors.add_ignore_rule`)
+            # until the end of the test.
             # However sometimes we don't want to remove the rules file. Imagine situation when test
             # failed and cluster instance needs to be respun. The failed test already finished,
             # but other tests are still running and need to finish first before respin can happen.
@@ -274,7 +274,7 @@ class ClusterManager:
             # running on the cluster instance would report that error. Therefore if the cluster
             # instance is scheduled for respin, don't delete the rules file.
             if not status_db.list_respin_needed(instance_num=self.cluster_instance_num):
-                logfiles.clean_ignore_rules(ignore_file_id=self.worker_id)
+                log_errors.clean_ignore_rules(ignore_file_id=self.worker_id)
 
             # Remove "resource locked" records created by the worker, ignore resources
             # that have mark

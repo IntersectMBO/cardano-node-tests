@@ -22,7 +22,7 @@ from cardano_node_tests.utils import dbsync_queries
 from cardano_node_tests.utils import dbsync_types
 from cardano_node_tests.utils import dbsync_utils
 from cardano_node_tests.utils import helpers
-from cardano_node_tests.utils import logfiles
+from cardano_node_tests.utils import log_errors
 from cardano_node_tests.utils import smash_utils
 
 LOGGER = logging.getLogger(__name__)
@@ -349,7 +349,7 @@ class TestBasicSmash:
         # Ignore expected errors in logs that would fail test in teardown phase
         err_msg = "Delisted pool already exists!"
         expected_err_regexes = [err_msg]
-        logfiles.add_ignore_rule(
+        log_errors.add_ignore_rule(
             files_glob="smash.stdout",
             regex="|".join(expected_err_regexes),
             ignore_file_id=worker_id,

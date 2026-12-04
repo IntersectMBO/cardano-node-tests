@@ -25,7 +25,7 @@ from cardano_node_tests.tests import markers
 from cardano_node_tests.tests import tx_common
 from cardano_node_tests.utils import clusterlib_utils
 from cardano_node_tests.utils import helpers
-from cardano_node_tests.utils import logfiles
+from cardano_node_tests.utils import log_errors
 from cardano_node_tests.utils import tx_view
 from cardano_node_tests.utils.versions import VERSIONS
 
@@ -773,14 +773,14 @@ class TestNegative:
             tx_name=temp_template,
         )
 
-        logfiles.add_ignore_rule(
+        log_errors.add_ignore_rule(
             files_glob="*.stdout",
             regex="HandshakeError",
             ignore_file_id="wrong_magic",
             # Ignore errors for next 20 seconds
             skip_after=time.time() + 20,
         )
-        logfiles.add_ignore_rule(
+        log_errors.add_ignore_rule(
             files_glob="*.stdout",
             regex="NodeToClientVersionData",
             ignore_file_id="wrong_magic",

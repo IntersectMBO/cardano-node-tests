@@ -11,6 +11,8 @@ import pytest
 
 from cardano_node_tests.utils import cluster_nodes
 from cardano_node_tests.utils import configuration
+from cardano_node_tests.utils import framework_log
+from cardano_node_tests.utils import log_errors
 from cardano_node_tests.utils import logfiles
 from cardano_node_tests.utils import temptools
 
@@ -467,7 +469,7 @@ class TestLogCursor:
 @pytest.fixture(autouse=True)
 def _reset_logged_warnings():
     """Reset the warn-once dedup cache, so tests don't depend on the execution order."""
-    logfiles._warn_once.cache_clear()
+    log_errors._warn_once.cache_clear()
 
 
 @pytest.fixture
@@ -499,11 +501,11 @@ def test_ignore_rules_roundtrip(cluster_env: cluster_nodes.ClusterEnv):
     must split only on the first two separators, so the regex survives the round trip
     (and comes back without a trailing newline).
     """
-    logfiles.add_ignore_rule(
+    log_errors.add_ignore_rule(
         files_glob="*.stdout", regex="err;;or.*fai;;l", ignore_file_id="test_id"
     )
 
-    rules = logfiles._get_ignore_rules(cluster_env=cluster_env, timestamp=1000.0)
+    rules = log_errors._get_ignore_rules(cluster_env=cluster_env, timestamp=1000.0)
     assert rules == [("*.stdout", "err;;or.*fai;;l")]
 
 
@@ -524,11 +526,11 @@ def test_ignore_rules_expiry(
     A rule expires only when `0 < skip_after < timestamp`. A rule with `skip_after=0.0`
     never expires.
     """
-    logfiles.add_ignore_rule(
+    log_errors.add_ignore_rule(
         files_glob="*", regex="foo", ignore_file_id="test_id", skip_after=skip_after
     )
 
-    rules = logfiles._get_ignore_rules(cluster_env=cluster_env, timestamp=1000.0)
+    rules = log_errors._get_ignore_rules(cluster_env=cluster_env, timestamp=1000.0)
     assert rules == ([("*", "foo")] if expected_kept else [])
 
 
@@ -554,11 +556,11 @@ def test_ignore_rules_skip_malformed_lines(
     subsequent log check on the cluster instance. Valid rules on other lines are still
     parsed. Blank lines are skipped silently.
     """
-    rules_file = cluster_env.state_dir / f"{logfiles.ERRORS_IGNORE_FILE_NAME}_test_id"
+    rules_file = cluster_env.state_dir / f"{log_errors.ERRORS_IGNORE_FILE_NAME}_test_id"
     rules_file.write_text(f"\n{malformed_line}\n*.stdout;;0.0;;valid\n", encoding="utf-8")
 
     with caplog.at_level(logging.WARNING):
-        rules = logfiles._get_ignore_rules(cluster_env=cluster_env, timestamp=1000.0)
+        rules = log_errors._get_ignore_rules(cluster_env=cluster_env, timestamp=1000.0)
 
     assert rules == [("*.stdout", "valid")]
     malformed_warnings = [r for r in caplog.records if "malformed ignore rule" in r.message]
@@ -566,7 +568,7 @@ def test_ignore_rules_skip_malformed_lines(
 
     # Repeated parsing must not log the same warning again
     with caplog.at_level(logging.WARNING):
-        logfiles._get_ignore_rules(cluster_env=cluster_env, timestamp=1000.0)
+        log_errors._get_ignore_rules(cluster_env=cluster_env, timestamp=1000.0)
     malformed_warnings = [r for r in caplog.records if "malformed ignore rule" in r.message]
     assert len(malformed_warnings) == 1
 
@@ -596,9 +598,9 @@ def test_add_ignore_rule_validation(
     combined into an alternation with other rules, would crash every log check.
     """
     with pytest.raises(ValueError, match=match):
-        logfiles.add_ignore_rule(files_glob=files_glob, regex=regex, ignore_file_id="test_id")
+        log_errors.add_ignore_rule(files_glob=files_glob, regex=regex, ignore_file_id="test_id")
 
-    assert not list(cluster_env.state_dir.glob(f"{logfiles.ERRORS_IGNORE_FILE_NAME}_*"))
+    assert not list(cluster_env.state_dir.glob(f"{log_errors.ERRORS_IGNORE_FILE_NAME}_*"))
 
 
 @pytest.mark.parametrize("skip_after", (float("nan"), float("inf"), -1.0))
@@ -609,42 +611,73 @@ def test_add_ignore_rule_invalid_skip_after(skip_after: float):
     Such expire time would silently turn "expire after X" into "never expire".
     """
     with pytest.raises(ValueError, match="skip_after"):
-        logfiles.add_ignore_rule(
+        log_errors.add_ignore_rule(
             files_glob="*.stdout", regex="foo", ignore_file_id="test_id", skip_after=skip_after
         )
 
 
 def test_ignore_rules_multiple_files(cluster_env: cluster_nodes.ClusterEnv):
     """Check that rules are collected from all ignore files in the state dir."""
-    logfiles.add_ignore_rule(files_glob="*.stdout", regex="foo", ignore_file_id="id1")
-    logfiles.add_ignore_rule(files_glob="*.stderr", regex="bar", ignore_file_id="id2")
+    log_errors.add_ignore_rule(files_glob="*.stdout", regex="foo", ignore_file_id="id1")
+    log_errors.add_ignore_rule(files_glob="*.stderr", regex="bar", ignore_file_id="id2")
 
-    rules = logfiles._get_ignore_rules(cluster_env=cluster_env, timestamp=1000.0)
+    rules = log_errors._get_ignore_rules(cluster_env=cluster_env, timestamp=1000.0)
     assert sorted(rules) == [("*.stderr", "bar"), ("*.stdout", "foo")]
 
 
 def test_ignore_rules_append_same_file(cluster_env: cluster_nodes.ClusterEnv):
     """Check that rules with the same id are appended to a single file and all parsed."""
-    logfiles.add_ignore_rule(files_glob="*.stdout", regex="foo", ignore_file_id="id1")
-    logfiles.add_ignore_rule(files_glob="*.stderr", regex="bar", ignore_file_id="id1")
+    log_errors.add_ignore_rule(files_glob="*.stdout", regex="foo", ignore_file_id="id1")
+    log_errors.add_ignore_rule(files_glob="*.stderr", regex="bar", ignore_file_id="id1")
 
-    rules_files = list(cluster_env.state_dir.glob(f"{logfiles.ERRORS_IGNORE_FILE_NAME}_*"))
+    rules_files = list(cluster_env.state_dir.glob(f"{log_errors.ERRORS_IGNORE_FILE_NAME}_*"))
     assert len(rules_files) == 1
 
-    rules = logfiles._get_ignore_rules(cluster_env=cluster_env, timestamp=1000.0)
+    rules = log_errors._get_ignore_rules(cluster_env=cluster_env, timestamp=1000.0)
     assert rules == [("*.stdout", "foo"), ("*.stderr", "bar")]
 
 
 def test_clean_ignore_rules(cluster_env: cluster_nodes.ClusterEnv):
     """Check that `clean_ignore_rules` removes only the file with the given id."""
-    logfiles.add_ignore_rule(files_glob="*", regex="foo", ignore_file_id="id1")
-    logfiles.add_ignore_rule(files_glob="*", regex="bar", ignore_file_id="id2")
+    log_errors.add_ignore_rule(files_glob="*", regex="foo", ignore_file_id="id1")
+    log_errors.add_ignore_rule(files_glob="*", regex="bar", ignore_file_id="id2")
 
-    logfiles.clean_ignore_rules(ignore_file_id="id1")
+    log_errors.clean_ignore_rules(ignore_file_id="id1")
 
-    assert not (cluster_env.state_dir / f"{logfiles.ERRORS_IGNORE_FILE_NAME}_id1").exists()
-    rules = logfiles._get_ignore_rules(cluster_env=cluster_env, timestamp=1000.0)
+    assert not (cluster_env.state_dir / f"{log_errors.ERRORS_IGNORE_FILE_NAME}_id1").exists()
+    rules = log_errors._get_ignore_rules(cluster_env=cluster_env, timestamp=1000.0)
     assert rules == [("*", "bar")]
+
+
+def test_expect_messages_with_current_directory(tmp_path: pl.Path, monkeypatch: pytest.MonkeyPatch):
+    """Find expected messages when the log directory is given as Path('.')."""
+    monkeypatch.chdir(tmp_path)
+    logfile = _write_log(state_dir=tmp_path, name="node.stdout", content="before\n")
+
+    with (
+        logfiles.expect_messages([("*.stdout", "expected message")], state_dir=pl.Path()),
+        logfile.open("a", encoding="utf-8") as outfile,
+    ):
+        outfile.write("expected message\n")
+
+
+def test_expect_errors_checks_new_lines(cluster_env: cluster_nodes.ClusterEnv):
+    """Ignore expected errors during scanning and require a new occurrence in the context."""
+    logfile = _write_log(
+        state_dir=cluster_env.state_dir, name="node1.stdout", content="expected error\n"
+    )
+    expected_errors = [("*.stdout", "expected error")]
+
+    with log_errors.expect_errors(expected_errors, worker_id="id1"):
+        with logfile.open("a", encoding="utf-8") as infile:
+            infile.write("expected error\n")
+        assert log_errors.search_cluster_logs() == []
+
+    with (
+        pytest.raises(AssertionError, match="No line matching `expected error`"),
+        log_errors.expect_errors(expected_errors, worker_id="id1"),
+    ):
+        pass
 
 
 @pytest.mark.parametrize(
@@ -662,7 +695,7 @@ def test_get_ignore_regex(ignore_rules: list[tuple[str, str]], regexes: list[str
     Rules are applied only when their file glob matches the log file name, duplicates
     are folded, and an empty result falls back to a placeholder regex.
     """
-    regex = logfiles._get_ignore_regex(
+    regex = log_errors._get_ignore_regex(
         ignore_rules=ignore_rules, regexes=regexes, logfile=pl.Path("/tmp/node1.stdout")
     )
     assert regex == expected
@@ -670,7 +703,7 @@ def test_get_ignore_regex(ignore_rules: list[tuple[str, str]], regexes: list[str
 
 def test_get_ignore_regex_multiple():
     """Check that multiple applicable regexes are combined into an alternation."""
-    regex = logfiles._get_ignore_regex(
+    regex = log_errors._get_ignore_regex(
         ignore_rules=[("*.stdout", "foo")], regexes=["bar"], logfile=pl.Path("/tmp/node1.stdout")
     )
     assert sorted(regex.split("|")) == ["bar", "foo"]
@@ -686,7 +719,7 @@ def test_get_ignore_regex_skips_hazardous(caplog: pytest.LogCaptureFixture):
     Such regexes can appear in hand-edited rules files. Valid regexes are kept.
     """
     with caplog.at_level(logging.WARNING):
-        regex = logfiles._get_ignore_regex(
+        regex = log_errors._get_ignore_regex(
             ignore_rules=[
                 ("*.stdout", ""),
                 ("*.stdout", "b*|bar"),
@@ -884,6 +917,18 @@ def test_offset_file_roundtrip(tmp_path: pl.Path):
     assert logfiles._read_offset_file(offset_file=offset_file) == (1234, 56, 789.5)
 
 
+def test_write_offset_file_preserves_other_cursor(tmp_path: pl.Path):
+    """Saving an offset must not overwrite another search's cursor at a distinct path."""
+    offset_file = tmp_path / "search.offset"
+    other_offset_file = tmp_path / "search.offset.tmp"
+    logfiles._write_offset_file(offset_file=other_offset_file, seek=10, inode=20, timestamp=30.0)
+    logfiles._write_offset_file(offset_file=offset_file, seek=40, inode=50, timestamp=60.0)
+
+    assert logfiles.load_search_state(offset_file) == (40, 60.0, 50)
+    assert logfiles.load_search_state(other_offset_file) == (10, 30.0, 20)
+    assert set(tmp_path.iterdir()) == {offset_file, other_offset_file}
+
+
 @pytest.mark.parametrize(
     ("content", "expected"),
     (
@@ -997,14 +1042,17 @@ def test_rotated_logs_seek_without_inode(tmp_path: pl.Path):
 
 
 def _search_cluster_like(logfile: pl.Path) -> list[tuple[pl.Path, str]]:
-    """Search the log file for errors the same way `search_cluster_logs` does."""
-    seek, timestamp, inode = logfiles._load_search_state(logfile=logfile)
-    return logfiles._search_log_lines(
+    """Search for matches starting at the persisted position."""
+    offset_file = logfile.parent / "search.offset"
+    seek, timestamp, inode = logfiles.load_search_state(offset_file=offset_file)
+    return logfiles.search_log_lines(
         logfile=logfile,
-        rotated_logs=logfiles._get_rotated_logs(
-            logfile=logfile, seek=seek, timestamp=timestamp, inode=inode
-        ),
-        errors_re=logfiles.ERRORS_RE,
+        offset_file=offset_file,
+        seek=seek,
+        timestamp=timestamp,
+        inode=inode,
+        pattern=re.compile("error"),
+        chunk_prefilter=True,
     )
 
 
@@ -1023,7 +1071,7 @@ def test_search_log_lines_offset_persistence(tmp_path: pl.Path):
         outfile.write("error two\n")
     # Make sure the log file modification time is newer than the recorded search time
     # even on filesystems with coarse timestamps.
-    offset_mtime = logfiles._get_offset_file(logfile=logfile).stat().st_mtime
+    offset_mtime = (tmp_path / "search.offset").stat().st_mtime
     os.utime(logfile, (offset_mtime + 10, offset_mtime + 10))
 
     errors = _search_cluster_like(logfile=logfile)
@@ -1045,7 +1093,7 @@ def test_search_log_lines_after_rotation(tmp_path: pl.Path):
     # Rotate: rename the searched file and let its mtime predate the last search
     rotated = tmp_path / "node1.stdout.1"
     logfile.rename(rotated)
-    offset_mtime = logfiles._get_offset_file(logfile=logfile).stat().st_mtime
+    offset_mtime = (tmp_path / "search.offset").stat().st_mtime
     os.utime(rotated, (offset_mtime - 10, offset_mtime - 10))
 
     # The fresh live log file has an error at its beginning and is larger than the
@@ -1057,6 +1105,127 @@ def test_search_log_lines_after_rotation(tmp_path: pl.Path):
 
     errors = _search_cluster_like(logfile=logfile)
     assert [e[1] for e in errors] == ["error two"]
+
+
+@pytest.mark.parametrize("evict_backup", [False, True])
+def test_search_log_lines_preserves_matches_during_rollover(
+    tmp_path: pl.Path, monkeypatch: pytest.MonkeyPatch, evict_backup: bool
+):
+    """Report each match once, even if rollover evicts a backup that was read."""
+    logfile = _write_log(state_dir=tmp_path, name="node.stdout", content="error one\n")
+    assert _search_cluster_like(logfile) == [(logfile, "error one")]
+
+    with logfile.open("a", encoding="utf-8") as outfile:
+        outfile.write("error two")
+    backup = logfile.rename(tmp_path / "node.stdout.1")
+
+    def reopen_log(_delay: float = 0.0) -> None:
+        logfile.write_text("error three\n", encoding="utf-8")
+        if evict_backup:
+            backup.unlink()
+
+    monkeypatch.setattr(logfiles.time, "sleep", reopen_log)
+    matches = _search_cluster_like(logfile)
+    if not logfile.exists():
+        reopen_log()
+    matches.extend(_search_cluster_like(logfile))
+
+    assert matches == [(backup, "error two"), (logfile, "error three")]
+    assert _search_cluster_like(logfile) == []
+
+
+def test_search_log_lines_does_not_repeat_backup_discovered_during_scan(
+    tmp_path: pl.Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Do not reread a backup older than the saved inode just because its mtime is newer."""
+    logfile = _write_log(state_dir=tmp_path, name="node.stdout", content="error live\n")
+    backup = _write_log(state_dir=tmp_path, name="node.stdout.1", content="error backup\n")
+    os.utime(backup, (100.0, 100.0))
+    os.utime(logfile, (110.0, 110.0))
+    monkeypatch.setattr(logfiles.time, "time", lambda: 90.0)
+    assert _search_cluster_like(logfile) == [(backup, "error backup"), (logfile, "error live")]
+
+    monkeypatch.setattr(logfiles.time, "time", lambda: 120.0)
+    assert _search_cluster_like(logfile) == []
+
+
+def test_search_log_lines_finds_first_unterminated_line_after_rotation(tmp_path: pl.Path):
+    """Keep a zero-offset backup eligible even if its mtime predates the checkpoint."""
+    logfile = _write_log(state_dir=tmp_path, name="node.stdout", content="error incomplete")
+    os.utime(logfile, (1.0, 1.0))
+    assert _search_cluster_like(logfile) == []
+
+    backup = logfile.rename(tmp_path / "node.stdout.1")
+    logfile.write_text("ordinary line\n", encoding="utf-8")
+
+    assert _search_cluster_like(logfile) == [(backup, "error incomplete")]
+    assert _search_cluster_like(logfile) == []
+
+
+def test_search_log_lines_retries_if_rollover_changes_live_inode_during_discovery(
+    tmp_path: pl.Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Retry a snapshot taken across the first rollover, when the backup was not listed."""
+    logfile = _write_log(state_dir=tmp_path, name="node.stdout", content="error before rollover\n")
+    backup = tmp_path / "node.stdout.1"
+    glob_paths = pl.Path.glob
+
+    def rotate_after_listing(path: pl.Path, pattern: str) -> tp.Iterator[pl.Path]:
+        paths = list(glob_paths(path, pattern))
+        if path == tmp_path and pattern == "node.stdout*" and not backup.exists():
+            logfile.rename(backup)
+            logfile.write_text("ordinary line\n", encoding="utf-8")
+        return iter(paths)
+
+    monkeypatch.setattr(pl.Path, "glob", rotate_after_listing)
+    monkeypatch.setattr(logfiles.time, "sleep", lambda _delay: None)
+    assert _search_cluster_like(logfile) == [(backup, "error before rollover")]
+    assert _search_cluster_like(logfile) == []
+
+
+@pytest.mark.parametrize("dated_mtime", [10.0, 110.0])
+def test_search_log_lines_keeps_numbered_backups_with_dated_backups(
+    tmp_path: pl.Path, monkeypatch: pytest.MonkeyPatch, dated_mtime: float
+):
+    """Scan newer numbered backups even when their mtime equals the saved timestamp."""
+    logfile = _write_log(state_dir=tmp_path, name="node.stdout", content="error previous\n")
+    dated = _write_log(state_dir=tmp_path, name="node.stdout.2026-12-03", content="error dated\n")
+    os.utime(dated, (10.0, 10.0))
+    monkeypatch.setattr(logfiles.time, "time", lambda: 100.0)
+    assert _search_cluster_like(logfile) == [(dated, "error dated"), (logfile, "error previous")]
+
+    logfile.rename(tmp_path / "node.stdout.2")
+    backup = _write_log(state_dir=tmp_path, name="node.stdout.1", content="error backup\n")
+    os.utime(backup, (100.0, 100.0))
+    os.utime(dated, (dated_mtime, dated_mtime))
+    logfile.write_text("ordinary line\n", encoding="utf-8")
+    monkeypatch.setattr(logfiles.time, "time", lambda: 120.0)
+
+    expected = [(backup, "error backup")]
+    if dated_mtime > 100.0:
+        expected.append((dated, "error dated"))
+    assert sorted(_search_cluster_like(logfile)) == sorted(expected)
+
+
+def test_search_log_lines_handles_reused_inode(tmp_path: pl.Path):
+    """A replacement live log must not hide an unread backup or inherit its seek offset."""
+    logfile = _write_log(state_dir=tmp_path, name="node.stdout", content="error previous\n")
+    assert _search_cluster_like(logfile) == [(logfile, "error previous")]
+
+    evicted = logfile.rename(tmp_path / "evicted.log")
+    backup = _write_log(state_dir=tmp_path, name="node.stdout.1", content="error backup\n")
+    logfile.write_text("error live\nordinary line\n", encoding="utf-8")
+    evicted.unlink()
+
+    # Model inode reuse without depending on the filesystem's inode allocator.
+    offset_file = tmp_path / "search.offset"
+    saved = offset_file.read_text(encoding="utf-8").splitlines(keepends=True)
+    saved[1] = f"{logfile.stat().st_ino}\n"
+    offset_file.write_text("".join(saved), encoding="utf-8")
+    timestamp = float(saved[2]) + 1
+    os.utime(backup, (timestamp, timestamp))
+
+    assert _search_cluster_like(logfile) == [(backup, "error backup"), (logfile, "error live")]
 
 
 def test_rotated_logs_seek_on_live(tmp_path: pl.Path):
@@ -1100,7 +1269,8 @@ def test_search_log_lines_rotation_with_new_content(tmp_path: pl.Path):
     # Make sure the log file modification times are newer than the recorded search time
     # even on filesystems with coarse timestamps, and that the rotated file is older
     # than the live file.
-    offset_mtime = logfiles._get_offset_file(logfile=logfile).stat().st_mtime
+    offset_file = tmp_path / "search.offset"
+    offset_mtime = offset_file.stat().st_mtime
     os.utime(rotated, (offset_mtime + 5, offset_mtime + 5))
     os.utime(logfile, (offset_mtime + 10, offset_mtime + 10))
 
@@ -1108,7 +1278,6 @@ def test_search_log_lines_rotation_with_new_content(tmp_path: pl.Path):
     assert [e[1] for e in errors] == ["error two", "error three"]
 
     # The new search state belongs to the live log file
-    offset_file = logfiles._get_offset_file(logfile=logfile)
     seek, inode, timestamp = logfiles._read_offset_file(offset_file=offset_file)
     assert (seek, inode) == (len(live_content), logfile.stat().st_ino)
     assert timestamp is not None
@@ -1116,11 +1285,10 @@ def test_search_log_lines_rotation_with_new_content(tmp_path: pl.Path):
 
 def test_load_search_state_stored_timestamp(tmp_path: pl.Path):
     """Check that the timestamp of the last search is read from the offset file."""
-    logfile = _write_log(state_dir=tmp_path, name="node1.stdout", content="ok\n")
-    offset_file = logfiles._get_offset_file(logfile=logfile)
+    offset_file = tmp_path / "search.offset"
     logfiles._write_offset_file(offset_file=offset_file, seek=3, inode=7, timestamp=123.5)
 
-    assert logfiles._load_search_state(logfile=logfile) == (3, 123.5, 7)
+    assert logfiles.load_search_state(offset_file=offset_file) == (3, 123.5, 7)
 
 
 def test_load_search_state_mtime_fallback(tmp_path: pl.Path):
@@ -1129,11 +1297,10 @@ def test_load_search_state_mtime_fallback(tmp_path: pl.Path):
     When the offset file has no timestamp record, the modification time of the offset
     file is used as the timestamp of the last search.
     """
-    logfile = _write_log(state_dir=tmp_path, name="node1.stdout", content="ok\n")
-    offset_file = logfiles._get_offset_file(logfile=logfile)
+    offset_file = tmp_path / "search.offset"
     offset_file.write_text("3\n7\n", encoding="utf-8")
 
-    assert logfiles._load_search_state(logfile=logfile) == (
+    assert logfiles.load_search_state(offset_file=offset_file) == (
         3,
         offset_file.stat().st_mtime,
         7,
@@ -1157,7 +1324,7 @@ def test_search_log_lines_appended_during_search(tmp_path: pl.Path):
     # modification time predates the offset file, but is after the recorded search start.
     with open(logfile, "a", encoding="utf-8") as outfile:
         outfile.write("error two\n")
-    offset_file = logfiles._get_offset_file(logfile=logfile)
+    offset_file = tmp_path / "search.offset"
     offset_mtime = offset_file.stat().st_mtime
     seek, inode, _ = logfiles._read_offset_file(offset_file=offset_file)
     assert inode is not None
@@ -1187,7 +1354,7 @@ def test_search_log_lines_coarse_mtime(tmp_path: pl.Path):
         outfile.write("error two\n")
     # Simulate a coarse filesystem timestamp: the log file modification time is exactly
     # the recorded search start time, so the `mtime > timestamp` check filters it out.
-    offset_file = logfiles._get_offset_file(logfile=logfile)
+    offset_file = tmp_path / "search.offset"
     _seek, _inode, stored_timestamp = logfiles._read_offset_file(offset_file=offset_file)
     assert stored_timestamp is not None
     os.utime(logfile, (stored_timestamp, stored_timestamp))
@@ -1315,15 +1482,19 @@ def test_check_msgs_unterminated_line_anchored(tmp_path: pl.Path):
 
 def _search_cluster_like_ignores(logfile: pl.Path) -> list[tuple[pl.Path, str]]:
     """Search the log file for errors with ignore rules and a look-back map."""
-    seek, timestamp, inode = logfiles._load_search_state(logfile=logfile)
-    return logfiles._search_log_lines(
+    offset_file = logfile.parent / "search.offset"
+    seek, timestamp, inode = logfiles.load_search_state(offset_file=offset_file)
+    return logfiles.search_log_lines(
         logfile=logfile,
-        rotated_logs=logfiles._get_rotated_logs(
-            logfile=logfile, seek=seek, timestamp=timestamp, inode=inode
-        ),
-        errors_re=logfiles.ERRORS_RE,
-        errors_ignored_re=re.compile("harmless"),
+        offset_file=offset_file,
+        seek=seek,
+        timestamp=timestamp,
+        inode=inode,
+        pattern=re.compile("error"),
+        ignore_pattern=re.compile("harmless"),
         look_back_map={"error mapped": "trigger msg"},
+        look_back_lines=10,
+        chunk_prefilter=True,
     )
 
 
@@ -1397,19 +1568,170 @@ def test_search_cluster_logs_first_search_expiry(cluster_env: cluster_nodes.Clus
         state_dir=cluster_env.state_dir, name="node1.stdout", content="ignored error one\n"
     )
     # The expire time is far in the past
-    logfiles.add_ignore_rule(
+    log_errors.add_ignore_rule(
         files_glob="*.stdout", regex="ignored error", ignore_file_id="id1", skip_after=100.0
     )
 
     # First search: the rule applies to the whole unsearched file history
-    assert logfiles.search_cluster_logs() == []
+    assert log_errors.search_cluster_logs() == []
 
     # Further searches: the rule is expired, new occurrences are reported
     with open(logfile, "a", encoding="utf-8") as outfile:
         outfile.write("ignored error two\n")
 
-    errors = logfiles.search_cluster_logs()
+    errors = log_errors.search_cluster_logs()
     assert [e[1] for e in errors] == ["ignored error two"]
+
+
+def test_search_log_lines_preserves_cluster_offset(cluster_env: cluster_nodes.ClusterEnv):
+    """An independent search must not advance the cluster error checker's offset."""
+    earlier = "previous error\n"
+    logfile = _write_log(
+        state_dir=cluster_env.state_dir,
+        name="node1.stdout",
+        content=f"{earlier}NodeReady\nunexpected error\n",
+    )
+    offset_file = logfile.parent / ".node1.stdout.offset"
+    saved_offset = f"{len(earlier)}\n{logfile.stat().st_ino}\n0.0\n"
+    offset_file.write_text(saved_offset, encoding="utf-8")
+
+    assert logfiles.search_log_lines(logfile=logfile, pattern=re.compile("NodeReady")) == [
+        (logfile, "NodeReady")
+    ]
+    assert offset_file.read_text(encoding="utf-8") == saved_offset
+    assert log_errors.search_cluster_logs() == [(logfile, "unexpected error")]
+    assert log_errors.search_cluster_logs() == []
+
+
+def test_search_cluster_logs_excludes_offset_files_from_look_back(
+    cluster_env: cluster_nodes.ClusterEnv,
+):
+    """Keep cursor metadata from displacing the fork-switch message in the look-back."""
+    state_dir = cluster_env.state_dir
+    files = [
+        _write_log(
+            state_dir=state_dir,
+            name="node1.stdout.1",
+            content="Switched to a fork\n" + "filler\n" * 7,
+        ),
+        _write_log(state_dir=state_dir, name="node1.stdout.offset", content="10\n20\n30.0\n"),
+        _write_log(state_dir=state_dir, name="node1.stdout.offset.tmp", content="10\n20\n30.0\n"),
+        _write_log(
+            state_dir=state_dir, name="node1.stdout", content="Error: Forge.Loop.NoLedgerState\n"
+        ),
+    ]
+    for mtime, path in enumerate(files, start=1):
+        os.utime(path, (mtime, mtime))
+
+    assert log_errors.search_cluster_logs() == []
+
+
+@pytest.mark.parametrize("backup_state", ["retained", "evicted", "gap"])
+@pytest.mark.parametrize("partial_line", [False, True])
+def test_search_cluster_logs_resumes_look_back_after_rotation(
+    cluster_env: cluster_nodes.ClusterEnv,
+    monkeypatch: pytest.MonkeyPatch,
+    backup_state: str,
+    partial_line: bool,
+):
+    """Keep the saved look-back window only with an unbroken rotation sequence."""
+    state_dir = cluster_env.state_dir
+    logfile = _write_log(state_dir=state_dir, name="node.stdout", content="Switched to a fork\n")
+    backup = state_dir / "node.stdout.1"
+    glob_paths = pl.Path.glob
+
+    def rotate_after_discovery(path: pl.Path, pattern: str) -> tp.Iterator[pl.Path]:
+        paths = glob_paths(path, pattern)
+        if path == state_dir and pattern == "*.std*":
+            discovered = list(paths)
+            logfile.rename(backup)
+            return iter(discovered)
+        return paths
+
+    with monkeypatch.context() as patch:
+        patch.setattr(pl.Path, "glob", rotate_after_discovery)
+        assert log_errors.search_cluster_logs() == []
+
+    expected_error = "Error: Forge.Loop.NoLedgerState"
+    if backup_state == "evicted":
+        # The previous backup and intervening logs were evicted by further rotation.
+        intermediate = state_dir / "intermediate.log"
+        intermediate.write_text("filler\n", encoding="utf-8")
+        intermediate.replace(backup)
+    if backup_state == "gap":
+        backup.rename(state_dir / "node.stdout.2")
+        monkeypatch.setattr(logfiles.time, "sleep", lambda _delay: None)
+    if partial_line:
+        logfile.write_text(expected_error, encoding="utf-8")
+        assert log_errors.search_cluster_logs() == []
+        with logfile.open("a", encoding="utf-8") as outfile:
+            outfile.write("\nunrelated error\n")
+    else:
+        logfile.write_text(f"{expected_error}\nunrelated error\n", encoding="utf-8")
+    expected = [] if backup_state == "retained" else [(logfile, expected_error)]
+    assert log_errors.search_cluster_logs() == [*expected, (logfile, "unrelated error")]
+
+
+def test_search_cluster_logs_retries_before_discarding_look_back(
+    cluster_env: cluster_nodes.ClusterEnv, monkeypatch: pytest.MonkeyPatch
+):
+    """Keep look-back across a gap caused by an in-progress Supervisor rollover."""
+    state_dir = cluster_env.state_dir
+    _write_log(state_dir=state_dir, name="node.stdout.2", content="Switched to a fork\n")
+    logfile = _write_log(
+        state_dir=state_dir, name="node.stdout", content="Error: Forge.Loop.NoLedgerState\n"
+    )
+
+    def finish_rotation(_delay: float) -> None:
+        logfile.rename(state_dir / "node.stdout.1")
+        logfile.write_text("unrelated error\n", encoding="utf-8")
+
+    monkeypatch.setattr(logfiles.time, "sleep", finish_rotation)
+    assert log_errors.search_cluster_logs() == [(logfile, "unrelated error")]
+    assert log_errors.search_cluster_logs() == []
+
+
+@pytest.mark.parametrize("intervening_mtime", [None, 5.0, 20.0])
+def test_search_cluster_logs_restores_contiguous_timed_look_back(
+    cluster_env: cluster_nodes.ClusterEnv,
+    monkeypatch: pytest.MonkeyPatch,
+    intervening_mtime: float | None,
+):
+    """Carry the timed checkpoint's context only when it is adjacent to the resumed stream."""
+    state_dir = cluster_env.state_dir
+    trigger = _write_log(
+        state_dir=state_dir, name="node.stdout.2026-12-03_12", content="Switched to a fork\n"
+    )
+    os.utime(trigger, (10.0, 10.0))
+    logfile = _write_log(state_dir=state_dir, name="node.stdout", content="")
+    monkeypatch.setattr(logfiles.time, "time", lambda: 30.0)
+    assert log_errors.search_cluster_logs() == []
+
+    if intervening_mtime is not None:
+        backup = _write_log(
+            state_dir=state_dir, name="node.stdout.2026-12-03_13", content="filler\n" * 11
+        )
+        os.utime(backup, (intervening_mtime, intervening_mtime))
+    error = "Error: Forge.Loop.NoLedgerState"
+    logfile.write_text(f"{error}\n", encoding="utf-8")
+
+    assert log_errors.search_cluster_logs() == (
+        [(logfile, error)] if intervening_mtime is not None else []
+    )
+
+
+def test_search_log_lines_default_look_back(tmp_path: pl.Path):
+    """A look-back map checks the immediately preceding line by default."""
+    logfile = _write_log(
+        state_dir=tmp_path,
+        name="node1.stdout",
+        content="trigger\nerror one\ntrigger\nfiller\nerror two\n",
+    )
+    assert logfiles.search_log_lines(
+        logfile=logfile,
+        pattern=re.compile("error"),
+        look_back_map={"error": "trigger"},
+    ) == [(logfile, "error two")]
 
 
 def test_look_back_across_rotation(tmp_path: pl.Path):
@@ -1426,6 +1748,20 @@ def test_look_back_across_rotation(tmp_path: pl.Path):
 
     errors = _search_cluster_like_ignores(logfile=logfile)
     assert errors == []
+
+
+def test_look_back_respects_numbered_order_with_dated_backups(tmp_path: pl.Path):
+    """A later trigger must not suppress an older error when backup mtimes disagree."""
+    error = "error mapped one"
+    older = _write_log(state_dir=tmp_path, name="node1.stdout.2", content=f"{error}\n")
+    newer = _write_log(state_dir=tmp_path, name="node1.stdout.1", content="trigger msg\n")
+    dated = _write_log(state_dir=tmp_path, name="node1.stdout.2026-12-03", content="dated\n")
+    logfile = _write_log(state_dir=tmp_path, name="node1.stdout", content="live\n")
+    os.utime(older, (30.0, 30.0))
+    os.utime(newer, (20.0, 20.0))
+    os.utime(dated, (10.0, 10.0))
+
+    assert _search_cluster_like_ignores(logfile) == [(older, error)]
 
 
 def test_look_back_window_across_rotation(tmp_path: pl.Path):
@@ -1454,7 +1790,7 @@ def test_look_back_window_across_rotation(tmp_path: pl.Path):
         pytest.param(["other line"], False, id="no_trigger"),
     ),
 )
-def test_should_ignore_error_multiple_pairs(lookback_lines: list[str], expected: bool):
+def test_matches_look_back_rule_multiple_pairs(lookback_lines: list[str], expected: bool):
     """Check that all look-back pairs are consulted for a line.
 
     A line can match the 'error' key of multiple pairs. It is ignored when any of the
@@ -1462,12 +1798,14 @@ def test_should_ignore_error_multiple_pairs(lookback_lines: list[str], expected:
     first one.
     """
     pairs = logfiles._compile_look_back_map_bytes(
-        m={"error one": "trigger one", "error": "trigger two"}
+        look_back_map={"error one": "trigger one", "error": "trigger two"}
     )
     lookback = deque(line.encode("utf-8") for line in lookback_lines)
 
     assert (
-        logfiles._should_ignore_error(line_b=b"error one happened", lookback=lookback, pairs=pairs)
+        logfiles._matches_look_back_rule(
+            line_b=b"error one happened", lookback=lookback, pairs=pairs
+        )
         is expected
     )
 
@@ -1542,12 +1880,12 @@ def test_get_ignored_error_regexes(
     )
     monkeypatch.setattr(cluster_nodes, "get_cluster_type", lambda: cluster_type_obj)
 
-    regexes = logfiles._get_ignored_error_regexes()
+    regexes = log_errors._get_ignored_error_regexes()
 
-    assert set(logfiles.ERRORS_IGNORED).issubset(regexes)
+    assert set(log_errors.ERRORS_IGNORED).issubset(regexes)
     for extra in extra_regexes:
         assert extra in regexes
-    assert len(regexes) == len(logfiles.ERRORS_IGNORED) + len(extra_regexes)
+    assert len(regexes) == len(log_errors.ERRORS_IGNORED) + len(extra_regexes)
 
 
 @pytest.mark.parametrize(
@@ -1587,14 +1925,48 @@ def test_search_log_lines_crlf_chunk_boundary(tmp_path: pl.Path, monkeypatch: py
         content="trigger msg\r\nfiller\r\nerror mapped one\r\n",
     )
 
-    errors = logfiles._search_log_lines(
+    errors = logfiles.search_log_lines(
         logfile=logfile,
-        rotated_logs=logfiles._get_rotated_logs(logfile=logfile, seek=0, timestamp=0.0, inode=None),
-        errors_re=re.compile("error"),
+        pattern=re.compile("error"),
         look_back_map={"error mapped": "trigger msg"},
         look_back_lines=2,
+        chunk_prefilter=True,
     )
     assert errors == []
+
+
+def test_search_log_lines_anchored_pattern(tmp_path: pl.Path):
+    """Match anchors against individual lines rather than the whole read buffer."""
+    logfile = _write_log(
+        state_dir=tmp_path, name="node1.stdout", content="before\nmessage\nafter\n"
+    )
+    assert logfiles.search_log_lines(logfile=logfile, pattern=re.compile("^message$")) == [
+        (logfile, "message")
+    ]
+
+
+def test_search_log_lines_does_not_read_its_offset_file(tmp_path: pl.Path):
+    """A search that resumes at EOF must not return its saved position as a match."""
+    logfile = _write_log(state_dir=tmp_path, name="node1.stdout", content="ready\n")
+    offset_file = logfile.with_name(f"{logfile.name}.offset")
+    pattern = re.compile(".+")
+    assert logfiles.search_log_lines(logfile=logfile, pattern=pattern, offset_file=offset_file) == [
+        (logfile, "ready")
+    ]
+    seek, timestamp, inode = logfiles.load_search_state(offset_file)
+    os.utime(offset_file, (timestamp + 10, timestamp + 10))
+
+    assert (
+        logfiles.search_log_lines(
+            logfile=logfile,
+            pattern=pattern,
+            offset_file=offset_file,
+            seek=seek,
+            timestamp=timestamp,
+            inode=inode,
+        )
+        == []
+    )
 
 
 def test_rotated_logs_glob_metacharacters(tmp_path: pl.Path):
@@ -1611,6 +1983,24 @@ def test_rotated_logs_glob_metacharacters(tmp_path: pl.Path):
 
     records = logfiles._get_rotated_logs(logfile=logfile, seek=0, timestamp=0.0, inode=None)
     assert [r.logfile for r in records] == [rotated, logfile]
+
+
+@pytest.mark.parametrize(
+    "suffix",
+    ["2026-12-03", "2026-12-03_12", "2026-12-03_12-34", "2026-12-03_12-34-56"],
+)
+def test_find_msgs_in_logs_reads_timed_backup(tmp_path: pl.Path, suffix: str):
+    """Include dated rotations but exclude caller-owned cursor files."""
+    logfile = _write_log(state_dir=tmp_path, name="node.stdout", content="live\n")
+    _write_log(state_dir=tmp_path, name=f"node.stdout.{suffix}", content="rotated\n")
+    _write_log(state_dir=tmp_path, name="node.stdout.offset", content="cursor\n")
+    logfiles.search_log_lines(
+        logfile=logfile, pattern=re.compile("live"), offset_file=tmp_path / "node.stdout.cursor"
+    )
+
+    assert logfiles.find_msgs_in_logs(
+        regex=r"rotated|cursor|^[0-9]", logfile=logfile, seek_offset=0, timestamp=0.0
+    ) == ["rotated"]
 
 
 def test_check_msgs_metacharacters_in_state_dir(tmp_path: pl.Path):
@@ -1659,6 +2049,67 @@ def test_check_msgs_search_failure_reported(tmp_path: pl.Path):
     assert all("Cannot search" in e for e in errors)
 
 
+def test_search_cluster_logs_skips_cursor_directory(cluster_env: cluster_nodes.ClusterEnv):
+    """A directory matching the cluster log glob does not prevent checking real logs."""
+    logfile = _write_log(
+        state_dir=cluster_env.state_dir, name="node.stdout", content="unexpected error\n"
+    )
+    cursor_dir = cluster_env.state_dir / "cursors.stdout"
+    cursor_dir.mkdir()
+    logfiles.search_log_lines(
+        logfile=logfile, pattern=re.compile("NodeReady"), offset_file=cursor_dir / "search.offset"
+    )
+
+    assert log_errors.search_cluster_logs() == [(logfile, "unexpected error")]
+
+
+def test_search_cluster_logs_skips_caller_cursor(cluster_env: cluster_nodes.ClusterEnv):
+    """Cluster log discovery does not create an offset for another search's cursor."""
+    state_dir = cluster_env.state_dir
+    logfile = _write_log(state_dir=state_dir, name="node.stdout", content="unexpected error\n")
+    cursor_file = state_dir / "node.stdout.cursor"
+    logfiles.search_log_lines(
+        logfile=logfile, pattern=re.compile("NodeReady"), offset_file=cursor_file
+    )
+
+    assert log_errors.search_cluster_logs() == [(logfile, "unexpected error")]
+    assert not (state_dir / ".node.stdout.cursor.offset").exists()
+
+
+def test_search_cluster_logs_reports_symlink_loop(cluster_env: cluster_nodes.ClusterEnv):
+    """Report an unsearchable log without dropping results from other logs."""
+    logfile = _write_log(
+        state_dir=cluster_env.state_dir, name="node.stdout", content="unexpected error\n"
+    )
+    link = cluster_env.state_dir / "broken.stderr"
+    link.symlink_to(link.name)
+
+    errors = dict(log_errors.search_cluster_logs())
+    assert errors[logfile] == "unexpected error"
+    assert errors[link].startswith("Cannot search the log file:")
+
+
+def test_search_cluster_logs_checks_backup_when_discovered_log_rotates(
+    cluster_env: cluster_nodes.ClusterEnv, monkeypatch: pytest.MonkeyPatch
+):
+    """Check a log discovered just before it is renamed during rotation."""
+    state_dir = cluster_env.state_dir
+    logfile = _write_log(state_dir=state_dir, name="node.stdout", content="unexpected error\n")
+    backup = state_dir / "node.stdout.1"
+    glob_paths = pl.Path.glob
+
+    def rotate_after_discovery(path: pl.Path, pattern: str) -> tp.Iterator[pl.Path]:
+        paths = glob_paths(path, pattern)
+        if path == state_dir and pattern == "*.std*":
+            discovered = list(paths)
+            logfile.rename(backup)
+            return iter(discovered)
+        return paths
+
+    monkeypatch.setattr(pl.Path, "glob", rotate_after_discovery)
+    assert log_errors.search_cluster_logs() == [(backup, "unexpected error")]
+
+
 @pytest.mark.usefixtures("_failing_validate_inode")
 def test_search_cluster_logs_search_failure_reported(cluster_env: cluster_nodes.ClusterEnv):
     """Check that a failed log file search is reported as an error entry.
@@ -1670,7 +2121,7 @@ def test_search_cluster_logs_search_failure_reported(cluster_env: cluster_nodes.
         state_dir=cluster_env.state_dir, name="node1.stdout", content="error one\n"
     )
 
-    errors = logfiles.search_cluster_logs()
+    errors = log_errors.search_cluster_logs()
     assert len(errors) == 1
     assert errors[0][0] == logfile
     assert "Cannot search the log file" in errors[0][1]
@@ -1680,12 +2131,24 @@ def test_search_cluster_logs_search_failure_reported(cluster_env: cluster_nodes.
 def test_search_framework_log_failure_reported(tmp_path: pl.Path, monkeypatch: pytest.MonkeyPatch):
     """Check that a failed framework log search is reported as an error entry."""
     logfile = _write_log(state_dir=tmp_path, name="framework.log", content="error one\n")
-    monkeypatch.setattr(logfiles.framework_log, "get_framework_log_path", lambda: logfile)
+    monkeypatch.setattr(framework_log, "get_framework_log_path", lambda: logfile)
 
-    errors = logfiles.search_framework_log()
+    errors = log_errors.search_framework_log()
     assert errors == [
         (logfile, f"Cannot search the log file: Log file {logfile} was rotated during search.")
     ]
+
+
+def test_search_supervisord_logs_reads_timed_backup(cluster_env: cluster_nodes.ClusterEnv):
+    """Report retained timed backups in the error checker, once per saved position."""
+    state_dir = cluster_env.state_dir
+    backup = _write_log(
+        state_dir=state_dir, name="supervisord.log.2026-12-03_12", content="FATAL x\n"
+    )
+    _write_log(state_dir=state_dir, name="supervisord.log", content="ready\n")
+
+    assert log_errors.search_supervisord_logs() == [(backup, "FATAL x")]
+    assert log_errors.search_supervisord_logs() == []
 
 
 @pytest.mark.usefixtures("_failing_validate_inode")
@@ -1695,7 +2158,28 @@ def test_search_supervisord_logs_failure_reported(cluster_env: cluster_nodes.Clu
         state_dir=cluster_env.state_dir, name="supervisord.log", content="FATAL x\n"
     )
 
-    errors = logfiles.search_supervisord_logs()
+    errors = log_errors.search_supervisord_logs()
     assert len(errors) == 1
     assert errors[0][0] == logfile
     assert "Cannot search the log file" in errors[0][1]
+
+
+@pytest.mark.parametrize("evict_checkpoint", [False, True])
+def test_search_supervisord_logs_keeps_pending_line_after_timed_rotation(
+    cluster_env: cluster_nodes.ClusterEnv, evict_checkpoint: bool
+):
+    """Scan an unfinished live line after it rotates, even with an older mtime."""
+    state_dir = cluster_env.state_dir
+    older = _write_log(state_dir=state_dir, name="supervisord.log.2026-12-03_12", content="ready\n")
+    logfile = _write_log(state_dir=state_dir, name="supervisord.log", content="FATAL pending")
+    os.utime(older, (10, 10))
+    os.utime(logfile, (20, 20))
+    assert log_errors.search_supervisord_logs() == []
+
+    backup = logfile.rename(state_dir / "supervisord.log.2026-12-03_13")
+    if evict_checkpoint:
+        older.unlink()
+    logfile.write_text("ready\n", encoding="utf-8")
+
+    assert log_errors.search_supervisord_logs() == [(backup, "FATAL pending")]
+    assert log_errors.search_supervisord_logs() == []

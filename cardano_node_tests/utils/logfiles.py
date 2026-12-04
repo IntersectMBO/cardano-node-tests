@@ -1,10 +1,11 @@
-"""Rotation-aware log searches and checks for expected messages and errors."""
+"""Rotation-aware log searches and checks for expected messages."""
 
 import contextlib
 import dataclasses
 import fnmatch
 import functools
 import glob
+import hashlib
 import io
 import itertools
 import logging
@@ -13,161 +14,27 @@ import os
 import pathlib as pl
 import re
 import re._parser as re_parser  # The same parser the `re` module itself uses
+import stat
+import tempfile
 import time
 import typing as tp
 from collections import deque
 
-from cardano_node_tests.utils import cluster_nodes
-from cardano_node_tests.utils import configuration
-from cardano_node_tests.utils import framework_log
-from cardano_node_tests.utils import locking
-from cardano_node_tests.utils import temptools
-
 LOGGER = logging.getLogger(__name__)
 
-
-@functools.lru_cache(maxsize=1000)
-def _warn_once(message: str) -> None:
-    """Log the warning at most once per process (while it stays in the LRU cache).
-
-    The ignore rules files are parsed again in every log search, so a warning about
-    a malformed record would be logged again in every log search. The LRU cache keeps
-    the deduplication memory bounded - after eviction, the warning can be logged again.
-    """
-    LOGGER.warning("%s", message)
-
-
 BUFFER_SIZE = 512 * 1024  # 512 KB buffer
+_ROTATION_RETRY_DELAY = 2
 ROTATED_RE = re.compile(r".+\.[0-9]+$")  # Detect rotated log file
-# NOTE: The regex needs to be unanchored.
-ERRORS_RE = re.compile("error|fail", re.IGNORECASE)
-ERRORS_IGNORE_FILE_NAME = ".errors_to_ignore"
-
-ERRORS_IGNORED = [
-    # New tracing system
-    r"\]\(Debug,",
-    r"\]\(Info,",
-    # Old tracing system
-    ":Debug:",
-    ":Info:",
-    # Allowed errors - new tracing
-    "Forge.Loop.DidntAdoptBlock",
-    # Allowed errors
-    "Event: LedgerUpdate",
-    "trace.*ErrorPolicy",
-    "ErrorPolicySuspendConsumer",
-    "Connection Attempt Exception",
-    "EKGServerStartupError",
-    "ExceededTimeLimit",
-    "Failed to start all required subscriptions",
-    "TraceDidntAdoptBlock",
-    "failedScripts",
-    "closed when reading data, waiting on next header",
-    "IOException writev: resource vanished",
-    r"IOException Network\.Socket\.recvBuf: resource vanished",
-    # tx-generator allowed errors
-    "BenchTxSubDebug",
-    "BenchTxSubSummary",
-    "QRT Last Message",
-    # tx-firehose allowed errors - it is a load generator, not the system under test.
-    # A chain switch can drop its in-flight tx and invalidate its fund set. It then
-    # rejects until `--max-consecutive-errors` is reached, exits, and is restarted
-    # with a freshly queried fund set.
-    "TxFirehose.Submit.Reject",
-    "TxFirehose.Build.Fail",
-    "TxFirehose.Exit.MaxErrors",
-    "tx-firehose: [0-9]+ consecutive rejects",
-    "tx-firehose failed, retrying",
-    # Its connection drops when a test restarts the nodes; it is then restarted
-    "tx-firehose: IOException .*resource vanished",
-    # Can happen when single postgres instance is used for multiple db-sync services
-    "db-sync-node.*could not serialize access",
-    # Can happen on p2p when node is shutting down
-    "AsyncCancelled",
-    # The ledger metrics thread can query ChainDB after it closes during shutdown.
-    # TODO: remove once https://github.com/IntersectMBO/cardano-node/issues/6781 is fixed.
-    r'cardano-node: ExceptionInLinkedThread "ThreadId [0-9]+" \(ClosedDBError\b',
-    # DB-Sync table name
-    "OffChainPoolFetchError",
-    # DB-Sync table name
-    "OffChainVoteFetchError",
-    # DB-Sync table name (lowercase)
-    "off_chain_vote_fetch_error",
-    # TODO: p2p failures on testnet
-    "PeerStatusChangeFailure",
-    # TODO: p2p failures on testnet - PeerMonitoringError
-    "DeactivationTimeout",
-    # TODO: p2p failures on testnet
-    "PeerMonitoringError .* MuxError",
-    # Harmless when whole network is shutting down
-    "SubscriberWorkerCancelled, .*SubscriptionWorker exiting",
-    # TODO: see node issue https://github.com/IntersectMBO/cardano-node/issues/5312
-    "DiffusionError thread killed",
-    # TODO: connection to other node before the other node is started
-    r"AcquireConnectionError Network\.Socket\.connect",
-    # TODO: Leios announcement past the forecast horizon of our immutable tip, which
-    # tears down the connection. The horizon is 3k/f slots, and on a testnet with a low
-    # `k` the immutable tip can legitimately lag further behind than that by chance.
-    "ReactToAnnouncementError .*OutsideHorizon",
-    "expected change in the serialization format",
-]
-# Already removed from the list above:
-# * Workaround for node issue https://github.com/IntersectMBO/cardano-node/issues/4369
-#   "MAIN THREAD FAILED"
-
-
-def _get_ignored_error_regexes() -> list[str]:
-    """Return regexes of errors that are ignored in all log files.
-
-    The environment-specific regexes are added lazily, so the cluster type is
-    determined on first use rather than at import time, and the module doesn't
-    mutate `ERRORS_IGNORED` on import.
-    """
-    errors_ignored = list(ERRORS_IGNORED)
-
-    if (os.environ.get("GITHUB_ACTIONS") or "").lower() == "true":
-        # We sometimes see this error on CI. It seems time is not synced properly
-        # on GitHub runners.
-        errors_ignored.append("TraceBlockFromFuture")
-
-    if configuration.HAS_TX_LOAD_GENERATOR:
-        # The forge loop forecasts the ledger view from the tip of the chain the node has
-        # selected, and the forecast reaches only `3k/f` slots past that tip. A node that
-        # is busy with the Tx load can fall further behind than that, and then it just
-        # skips the slot it was about to forge and recovers as soon as it catches up.
-        errors_ignored.extend(
-            (
-                r"Forge\.Loop\.NoLedgerView",
-                "TraceNoLedgerView",
-            )
-        )
-
-    if cluster_nodes.get_cluster_type().is_testnet:
-        errors_ignored.extend(
-            (
-                # We can get this error when some clients are old, or are using wrong
-                # network magic.
-                "TrHandshakeClientError",
-                "TracePromoteWarmBigLedgerPeerAborted",
-            )
-        )
-
-    return errors_ignored
-
-
-# Errors that are ignored if there are expected messages in the log file before the error
-ERRORS_LOOK_BACK_LINES = 10
-ERRORS_LOOK_BACK_MAP = {
-    r"Forge\.Loop\.NoLedgerState": "Switched to a fork",  # can happen on a fork switch
-}
-
-# Relevant errors from supervisord.log
-# NOTE: The regex needs to be unanchored.
-SUPERVISORD_ERRORS_RE = re.compile("not expected|FATAL", re.IGNORECASE)
+# Date and optional time suffixes from logging.handlers.TimedRotatingFileHandler.
+_TIMED_BACKUP_SUFFIX_RE = re.compile(
+    r"\.[0-9]{4}-[0-9]{2}-[0-9]{2}(?:_[0-9]{2}(?:-[0-9]{2}){0,2})?"
+)
 
 
 @dataclasses.dataclass(frozen=True)
 class RotableLog:
+    """A log version and the byte offset to start reading it from."""
+
     logfile: pl.Path
     seek: int
     timestamp: float
@@ -176,7 +43,7 @@ class RotableLog:
 
 @dataclasses.dataclass
 class LogCursor:
-    """In-memory tail search position and matches, independent of error-checker offsets."""
+    """In-memory tail search position and matches, independent of persisted offsets."""
 
     seek_offset: int
     inode: int | None
@@ -199,7 +66,7 @@ def _retry_search[T](search_func: tp.Callable[[], T]) -> T:
                 raise
             # Let the file system settle after rotation before retrying. In practice, the rotation
             # should be very quick, but this is to be safe and avoid flakiness in tests.
-            time.sleep(2)
+            time.sleep(_ROTATION_RETRY_DELAY)
 
     raise RuntimeError  # Unreachable, here for linters instead of return
 
@@ -214,16 +81,41 @@ def _rotation_index(logfile: pl.Path, *, live_log: pl.Path) -> int:
     return int(suffix) if basename == live_log.name and suffix.isdecimal() else 0
 
 
+def _live_log_identity(logfile: pl.Path) -> tuple[int, int] | None:
+    """Return the live log's device and inode, or None during rollover."""
+    try:
+        log_stat = logfile.stat()
+    except FileNotFoundError:
+        return None
+    return log_stat.st_dev, log_stat.st_ino
+
+
 def _log_rotation_snapshot(logfile: pl.Path, *, numbered_order: bool) -> list[RotableLog]:
-    """Capture log inodes in the requested rotation order."""
+    """Capture the live log and backups with numbered or timed suffixes."""
+    live_identity = _live_log_identity(logfile)
     # Escape glob metacharacters in the live filename.
     paths = logfile.parent.glob(f"{glob.escape(logfile.name)}*")
+    records = []
+    for path in paths:
+        if path != logfile:
+            suffix = path.name.removeprefix(logfile.name)
+            if _rotation_index(path, live_log=logfile) <= 0 and (
+                numbered_order or not _TIMED_BACKUP_SUFFIX_RE.fullmatch(suffix)
+            ):
+                continue
+        path_stat = path.stat()
+        if stat.S_ISREG(path_stat.st_mode):
+            records.append(
+                RotableLog(
+                    logfile=path, seek=0, timestamp=path_stat.st_mtime, inode=path_stat.st_ino
+                )
+            )
+    if _live_log_identity(logfile) != live_identity:
+        msg = f"Log file {logfile} was rotated during discovery."
+        raise FileNotFoundError(msg)
+
     return sorted(
-        (
-            RotableLog(logfile=f, seek=0, timestamp=(st := f.stat()).st_mtime, inode=st.st_ino)
-            for f in paths
-            if not numbered_order or f == logfile or _rotation_index(f, live_log=logfile) > 0
-        ),
+        records,
         key=lambda r: (
             0.0 if numbered_order else r.timestamp,
             -_rotation_index(r.logfile, live_log=logfile),
@@ -237,11 +129,12 @@ def _get_rotated_logs(
     seek: int = 0,
     timestamp: float = 0.0,
     inode: int | None = None,
+    pending_inode: int | None = None,
     end: LogCursor | None = None,
     numbered_order: bool = False,
     snapshot: list[RotableLog] | None = None,
 ) -> list[RotableLog]:
-    """Return list of versions of the log file (list of `RotableLog`).
+    """Return the live log and its backups as `RotableLog` records.
 
     When the seek offset was recorded for a log file and the log file was rotated,
     the seek offset now belongs to the rotated file and the "live" log file has seek offset 0.
@@ -259,6 +152,7 @@ def _get_rotated_logs(
     Use `numbered_order` to also follow rotation order on an unbounded read.
     Such a read includes every rotation from the start inode onward.
     A supplied snapshot must already be in the requested order.
+    A `pending_inode` also keeps the backup with an unfinished line eligible for a full read.
 
     The live log file and the files identified by the start and end inodes are always
     included, even when their modification time is not newer than `timestamp`. Already searched
@@ -278,7 +172,10 @@ def _get_rotated_logs(
     logfile_records = [
         r
         for r in records
-        if numbered_order or r.timestamp > timestamp or r.logfile == logfile or r.inode == inode
+        if numbered_order
+        or r.timestamp > timestamp
+        or r.logfile == logfile
+        or r.inode in (inode, pending_inode)
     ]
 
     if end is not None:
@@ -318,66 +215,111 @@ def _get_rotated_logs(
     return logfile_records
 
 
+def _checkpoint_fingerprint(fb: tp.BinaryIO, seek: int) -> str:
+    """Sample both ends of the processed bytes so renames and appends preserve the fingerprint."""
+    file_stat = os.fstat(fb.fileno())
+    if seek == 0:
+        # An empty file has no bytes to verify.
+        return f"{file_stat.st_dev}:empty:{file_stat.st_mtime_ns}" if not file_stat.st_size else ""
+    if file_stat.st_size < seek:
+        return ""
+    sample_size = 4096
+    fb.seek(0)
+    digest = hashlib.sha256(fb.read(min(seek, sample_size)))
+    if seek > sample_size:
+        fb.seek(max(sample_size, seek - sample_size))
+        digest.update(fb.read(min(seek - sample_size, sample_size)))
+    return f"{file_stat.st_dev}:{digest.hexdigest()}"
+
+
+def _get_scan_logs(
+    logfile: pl.Path,
+    *,
+    seek: int,
+    timestamp: float,
+    inode: int | None,
+    fingerprint: str | None,
+    pending_inode: int | None,
+) -> tuple[list[RotableLog], bool, bool]:
+    """Return scan candidates, whether to restore look-back, and whether to use numbered order."""
+    snapshot = _log_rotation_snapshot(logfile, numbered_order=False)
+    numbered_indices = {logfile: 0}
+    for rec in snapshot:
+        index = _rotation_index(rec.logfile, live_log=logfile)
+        if index:
+            numbered_indices[rec.logfile] = index
+
+    numbered = not any(
+        rec.logfile not in numbered_indices
+        and (rec.timestamp > timestamp or rec.inode in (inode, pending_inode))
+        for rec in snapshot
+    )
+    if numbered:
+        snapshot = [rec for rec in snapshot if rec.logfile in numbered_indices]
+
+    # Keep timed backups in their mtime slots, but order the numbered backups
+    # by index. Read the live log last so it becomes the checkpoint.
+    snapshot.sort(key=lambda rec: rec.logfile == logfile)
+    numbered_records = iter(
+        sorted(
+            (rec for rec in snapshot if rec.logfile in numbered_indices),
+            key=lambda rec: -numbered_indices[rec.logfile],
+        )
+    )
+    snapshot = [
+        next(numbered_records) if rec.logfile in numbered_indices else rec for rec in snapshot
+    ]
+
+    verified = False
+    saved = next((rec for rec in snapshot if rec.inode == inode), None)
+    if fingerprint and saved is not None:
+        with saved.logfile.open("rb") as fb:
+            _validate_inode(saved)
+            verified = _checkpoint_fingerprint(fb, seek) == fingerprint
+        if verified and saved.logfile in numbered_indices:
+            saved_index = numbered_indices[saved.logfile]
+            logs = [
+                dataclasses.replace(rec, seek=seek) if rec is saved else rec
+                for rec in snapshot
+                if (
+                    numbered_indices[rec.logfile] <= saved_index
+                    if rec.logfile in numbered_indices
+                    else rec.timestamp > timestamp or rec.inode == pending_inode
+                )
+            ]
+            return logs, numbered, numbered
+
+    # Legacy offsets can still resume by inode, but cannot prove that older backups
+    # were already scanned. A failed fingerprint check invalidates a nonzero offset.
+    # At zero the inode can safely make an older backup eligible for a full scan.
+    use_saved_offset = verified or fingerprint is None
+    logs = _get_rotated_logs(
+        logfile,
+        seek=seek if use_saved_offset else 0,
+        timestamp=timestamp,
+        inode=inode if use_saved_offset or seek == 0 else None,
+        pending_inode=pending_inode,
+        snapshot=snapshot,
+    )
+    # A timed checkpoint can seed look-back only if the scan starts there, reads
+    # all following records, and mtime order agrees with the dated suffixes.
+    timed_names = [rec.logfile.name for rec in snapshot if rec.logfile not in numbered_indices]
+    restore_look_back = (
+        verified
+        and saved is not None
+        and timed_names == sorted(timed_names)
+        and [rec.logfile for rec in logs]
+        == [rec.logfile for rec in snapshot[snapshot.index(saved) :]]
+    )
+    return logs, restore_look_back, numbered
+
+
 def _validate_inode(log: RotableLog) -> None:
     """Validate that the log file has not been rotated since the record was created."""
     current_inode = log.logfile.stat().st_ino
     if log.inode != current_inode:
         msg = f"Log file {log.logfile} was rotated during search."
         raise FileNotFoundError(msg)
-
-
-def _get_ignore_rules_lock_file(instance_num: int) -> pl.Path:
-    """Return path to the lock file for ignored errors rules."""
-    return temptools.get_basetemp() / f"{ERRORS_IGNORE_FILE_NAME}_{instance_num}.lock"
-
-
-def _get_ignore_rules(
-    cluster_env: cluster_nodes.ClusterEnv, timestamp: float
-) -> list[tuple[str, str]]:
-    """Get rules (file glob and regex) for ignored errors.
-
-    Malformed rule records are skipped with a warning. Skipping a rule can only lead to
-    reporting previously ignored errors, while a crash would abort the whole log check.
-    """
-    rules: list[tuple[str, str]] = []
-    lock_file = _get_ignore_rules_lock_file(instance_num=cluster_env.instance_num)
-
-    with locking.FileLockIfXdist(lock_file):
-        for rules_file in cluster_env.state_dir.glob(f"{ERRORS_IGNORE_FILE_NAME}_*"):
-            with open(rules_file, encoding="utf-8") as infile:
-                for line in infile:
-                    if not line.strip():
-                        continue
-                    # Split on the first two separators only, so the regex itself may contain ";;"
-                    parts = line.split(";;", maxsplit=2)
-                    if len(parts) != 3:
-                        # A malformed line must not crash the whole log check. Skipping the
-                        # rule can only lead to reporting the previously ignored errors.
-                        _warn_once(f"Skipping malformed ignore rule in '{rules_file}': {line!r}")
-                        continue
-                    files_glob, skip_after_str, regex = parts
-                    try:
-                        skip_after = float(skip_after_str)
-                        # Reject nan/inf/negative - they would silently turn the expire
-                        # time into "never expire"
-                        if not (math.isfinite(skip_after) and skip_after >= 0):
-                            raise ValueError
-                    except ValueError:
-                        _warn_once(f"Skipping malformed ignore rule in '{rules_file}': {line!r}")
-                        continue
-                    # Skip the rule if it is expired. The `timestamp` is the start time of the
-                    # last log search, so the expire time is compared to the time when the log
-                    # file was last checked.
-                    if 0 < skip_after < timestamp:
-                        continue
-                    rules.append((files_glob, regex.rstrip("\n")))
-
-    return rules
-
-
-def _get_offset_file(logfile: pl.Path) -> pl.Path:
-    """Return path to the file that stores the seek offset for the given log file."""
-    return logfile.parent / f".{logfile.name}.offset"
 
 
 def _read_offset_file(offset_file: pl.Path) -> tuple[int, int | None, float | None]:
@@ -428,24 +370,66 @@ def _read_offset_file(offset_file: pl.Path) -> tuple[int, int | None, float | No
     return seek, inode, timestamp
 
 
-def _write_offset_file(offset_file: pl.Path, *, seek: int, inode: int, timestamp: float) -> None:
-    """Store the seek offset, the inode of the log file the offset belongs to and the timestamp.
+def _read_offset_checkpoint(
+    offset_file: pl.Path, *, seek: int, inode: int, timestamp: float
+) -> tuple[str | None, list[bytes], int | None]:
+    """Read the checkpoint fingerprint, look-back context and optional pending inode."""
+    header = f"{seek}\n{inode}\n{timestamp}\n"
+    try:
+        with offset_file.open(encoding="utf-8") as infile:
+            if infile.read(len(header)) == header:
+                marker = infile.readline().rstrip("\n")
+                if marker.startswith("fingerprint "):
+                    fingerprint, _, pending = marker.removeprefix("fingerprint ").partition(" ")
+                    look_back = [bytes.fromhex(line) for line in infile]
+                    return fingerprint, look_back, int(pending) if pending else None
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError):
+        LOGGER.warning("Cannot read checkpoint data in '%s'.", offset_file, exc_info=True)
+    return None, [], None
 
-    The timestamp is the time when the search started reading the log files, **not** the time
-    the search finished. Lines can be appended to a log file while it is being searched. When
+
+def _write_offset_file(
+    offset_file: pl.Path,
+    *,
+    seek: int,
+    inode: int,
+    timestamp: float,
+    fingerprint: str | None = None,
+    look_back: tp.Iterable[bytes] = (),
+    pending_inode: int | None = None,
+) -> None:
+    """Store a search position and optional look-back context and pending inode.
+
+    The timestamp is the time when the search began, **not** the time
+    it finished. Lines can be appended to a log file while it is being searched. When
     the time of the search start is compared with the log file modification time, such log
     file is included in the next search.
 
-    Write to a temp file first and rename, so that an interrupted write cannot leave
-    a partial record.
+    Write to a unique temporary file in the same directory, then atomically replace
+    the destination so an interrupted write cannot leave a partial record.
     """
-    tmp_file = offset_file.parent / f"{offset_file.name}.tmp"
-    tmp_file.write_text(f"{seek}\n{inode}\n{timestamp}\n", encoding="utf-8")
-    tmp_file.replace(offset_file)
+    tmp_file = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=offset_file.parent, prefix=".log-offset-", delete=False
+        ) as tmp:
+            tmp_file = pl.Path(tmp.name)
+            tmp.write(f"{seek}\n{inode}\n{timestamp}\n")
+            if fingerprint is not None:
+                pending = f" {pending_inode}" if pending_inode is not None else ""
+                tmp.write(f"fingerprint {fingerprint}{pending}\n")
+                for line in look_back:
+                    tmp.write(f"{line.hex()}\n")
+        tmp_file.replace(offset_file)
+    finally:
+        if tmp_file is not None:
+            tmp_file.unlink(missing_ok=True)
 
 
-def _load_search_state(logfile: pl.Path) -> tuple[int, float, int | None]:
-    """Return the seek offset, the timestamp of the last search and the inode.
+def load_search_state(offset_file: pl.Path) -> tuple[int, float, int | None]:
+    """Load the seek offset, timestamp and inode from the caller's offset file.
 
     The seek offset says where to start searching the log file. The timestamp of the last
     search is read from the offset file, with fallback to the offset file modification time.
@@ -454,7 +438,6 @@ def _load_search_state(logfile: pl.Path) -> tuple[int, float, int | None]:
     When there is no offset file, the log file was not searched yet and `(0, 0.0, None)`
     is returned.
     """
-    offset_file = _get_offset_file(logfile=logfile)
     if offset_file.exists():
         seek, inode, timestamp = _read_offset_file(offset_file=offset_file)
         if timestamp is None:
@@ -462,56 +445,6 @@ def _load_search_state(logfile: pl.Path) -> tuple[int, float, int | None]:
     else:
         seek, timestamp, inode = 0, 0.0, None
     return seek, timestamp, inode
-
-
-def _get_ignore_regex(
-    ignore_rules: list[tuple[str, str]], regexes: list[str], logfile: pl.Path
-) -> str:
-    """Combine together regex for the given log file using file specific and global ignore rules.
-
-    Regexes that match an empty string or that cannot be combined into the alternation
-    (they don't compile, they use global inline flags that are not valid mid-pattern, or
-    they conflict with other rules, e.g. on a redefined group name) are skipped with
-    a warning. Skipping a regex can only lead to reporting previously ignored errors,
-    while a bad regex in the alternation would crash every log check on compile.
-    """
-    regex_set = set(regexes)
-    for record in ignore_rules:
-        files_glob, regex = record
-        if fnmatch.filter([logfile.name], files_glob):
-            regex_set.add(regex)
-
-    valid_regexes: list[str] = []
-    # Sorted iteration makes the outcome deterministic when regexes conflict
-    for regex in sorted(regex_set):
-        try:
-            compiled = re.compile(regex)
-        except re.error as err:
-            _warn_once(f"Skipping ignore regex that is not valid: {regex!r}: {err}")
-            continue
-        if compiled.search(""):
-            _warn_once(
-                f"Skipping ignore regex that matches an empty string, as it would suppress "
-                f"all errors: {regex!r}"
-            )
-            continue
-        valid_regexes.append(regex)
-        combined = "x|" + "|".join(valid_regexes)
-        try:
-            # Compile the actual combination, so that also conflicts between the rules
-            # (e.g. a redefined group name) and global inline flags that are not valid
-            # mid-pattern are caught. The "x|" prefix makes sure no regex relies on being
-            # the first branch of the alternation. Compile also as bytes - the log search
-            # compiles the combined regex as bytes, and e.g. the "\\N{...}" escape is
-            # valid only in str regexes.
-            re.compile(combined)
-            re.compile(combined.encode("utf-8"))
-        except re.error as err:
-            valid_regexes.pop()
-            _warn_once(f"Skipping ignore regex that cannot be combined: {regex!r}: {err}")
-            continue
-
-    return "|".join(valid_regexes) or "nothing_to_ignore"
 
 
 def _resume_at_line_boundary(
@@ -609,20 +542,6 @@ def _bytes_flags(flags: int) -> int:
     return flags & ~(re.UNICODE | re.LOCALE)
 
 
-def _compile_bytes_from_pattern(
-    pat: re.Pattern[str] | None, *, encoding: str = "utf-8"
-) -> re.Pattern[bytes] | None:
-    """Compile a *string* regex as a *bytes* regex, sanitizing flags.
-
-    Note: IGNORECASE on bytes is ASCII-only.
-    """
-    if pat is None:
-        return None
-    bpat = pat.pattern.encode(encoding)
-    bflags = _bytes_flags(pat.flags)
-    return re.compile(bpat, bflags)
-
-
 def _compile_bytes_from_str(
     pat: str, *, flags: int = 0, encoding: str = "utf-8"
 ) -> re.Pattern[bytes]:
@@ -634,29 +553,25 @@ def _compile_bytes_from_str(
 
 
 def _compile_look_back_map_bytes(
-    m: dict[str, str] | None, *, flags: int = 0, encoding: str = "utf-8"
+    look_back_map: dict[str, str] | None, *, flags: int = 0, encoding: str = "utf-8"
 ) -> list[tuple[re.Pattern[bytes], re.Pattern[bytes]]]:
-    """Compile {error_regex: preceding_regex} to bytes regex pairs (flags sanitized)."""
-    if not m:
+    """Compile {line_regex: preceding_regex} to bytes regex pairs."""
+    if not look_back_map:
         return []
     bflags = _bytes_flags(flags)
     return [
-        (re.compile(err.encode(encoding), bflags), re.compile(prev.encode(encoding), bflags))
-        for err, prev in m.items()
+        (re.compile(line.encode(encoding), bflags), re.compile(prev.encode(encoding), bflags))
+        for line, prev in look_back_map.items()
     ]
 
 
-def _should_ignore_error(
+def _matches_look_back_rule(
     line_b: bytes, lookback: deque[bytes], pairs: list[tuple[re.Pattern[bytes], re.Pattern[bytes]]]
 ) -> bool:
-    """Return True if line matches an 'error' key and a preceding regex is in the look-back.
-
-    All pairs are checked - a line can match the 'error' key of multiple pairs, and it is
-    enough when any of them has its preceding message in the look-back buffer.
-    """
+    """Return True if any pair matches the current line and a preceding line."""
     return any(
-        err_pat_b.search(line_b) and any(prev_pat_b.search(prev_b) for prev_b in lookback)
-        for err_pat_b, prev_pat_b in pairs
+        line_pat_b.search(line_b) and any(prev_pat_b.search(prev_b) for prev_b in lookback)
+        for line_pat_b, prev_pat_b in pairs
     )
 
 
@@ -671,70 +586,165 @@ def _validated_start(seek: int | None, size: int) -> int:
     return seek
 
 
-def _search_log_lines(  # noqa: C901
-    logfile: pl.Path,
-    rotated_logs: list[RotableLog],
-    errors_re: re.Pattern[str],  # The error regex needs to be unanchored
+def search_log_lines(
     *,
-    errors_ignored_re: re.Pattern[str] | None = None,
+    logfile: pl.Path,
+    pattern: re.Pattern[str],
+    offset_file: pl.Path | None = None,
+    seek: int = 0,
+    timestamp: float = 0.0,
+    inode: int | None = None,
+    ignore_pattern: re.Pattern[str] | None = None,
     look_back_map: dict[str, str] | None = None,
-    look_back_lines: int = 10,
+    look_back_lines: int = 1,
     encoding: str = "utf-8",
+    chunk_prefilter: bool = False,
 ) -> list[tuple[pl.Path, str]]:
-    """Search for error lines, ignoring mapped errors when a preceding message appears.
+    """Find matching lines from a given position and optionally save the next position.
 
-    - Uses binary I/O + byte offsets for correctness and speed.
-    - Decodes only matched lines for output.
-    - Persists the search state for the live logfile: a byte offset at a line boundary,
-      the file inode and the search start time.
-    - An unterminated final line of the live logfile is not searched. It is searched by
-      a later search, once the line is complete or the file is rotated. When the line is
-      never completed (e.g. the writer died mid-line and the file is never rotated), the
-      line is never searched. A final line terminated by a bare CR also counts as
-      unterminated. An unterminated final line of a rotated log file will never be
-      completed, so it is searched right away.
+    Numbered backups are read in rotation-index order. A verified numbered
+    checkpoint limits the scan to that backup and newer numbered logs. Timed
+    backups are selected by modification time. An unterminated final line of the
+    live log is deferred until the line is complete or the file rotates. A trailing
+    bare CR also counts as unterminated.
+
+    If the live log is missing or has no complete lines yet after rotation, save
+    the position and look-back context at the end of the last backup read. Also
+    remember the inode of an unfinished live log so rotation cannot hide its line.
+
+    Args:
+        logfile: Path to the live log file.
+        pattern: Regex to match against each line, compiled as bytes for the search.
+        offset_file: Caller-owned path for saving the next position. Use a distinct
+            path for each independent search, separate from the live log and its
+            backups. By default no position is saved.
+        seek: Starting byte offset, as returned by `load_search_state`.
+        timestamp: Start time of the previous search, used to select rotated files.
+        inode: Inode of the file that the starting offset belongs to.
+        ignore_pattern: Optional regex that excludes matching lines.
+        look_back_map: Line regexes mapped to preceding-line regexes that suppress them.
+            Both use the flags from `pattern`.
+        look_back_lines: Number of preceding lines to consider across rotations.
+            Defaults to the immediately preceding line. Pass 0 to disable look-back.
+        encoding: Encoding for regexes and decoded results.
+        chunk_prefilter: Skip chunks with no match. Enable only if a match on a
+            line always implies a match in the containing chunk (e.g. literal tokens).
+
+    Returns:
+        Pairs of the path that contained each match and its decoded line.
+
+    Raises:
+        FileNotFoundError: If rotation prevents the search from completing after retrying.
     """
-    errs_b = _compile_bytes_from_pattern(pat=errors_re, encoding=encoding)
-    if not errs_b:
-        return []
-    ign_b = _compile_bytes_from_pattern(pat=errors_ignored_re, encoding=encoding)
+    pattern_b = _compile_bytes_from_str(pat=pattern.pattern, flags=pattern.flags, encoding=encoding)
+    ignore_b = (
+        _compile_bytes_from_str(
+            pat=ignore_pattern.pattern, flags=ignore_pattern.flags, encoding=encoding
+        )
+        if ignore_pattern is not None
+        else None
+    )
     lb_pairs = _compile_look_back_map_bytes(
-        m=look_back_map, flags=errors_re.flags, encoding=encoding
+        look_back_map=look_back_map, flags=pattern.flags, encoding=encoding
+    )
+    fingerprint = None
+    saved_look_back: list[bytes] = []
+    pending_inode = None
+    if offset_file is not None and inode is not None:
+        fingerprint, saved_look_back, pending_inode = _read_offset_checkpoint(
+            offset_file, seek=seek, inode=inode, timestamp=timestamp
+        )
+
+    discover_logs = functools.partial(
+        _get_scan_logs,
+        logfile,
+        seek=seek,
+        timestamp=timestamp,
+        inode=inode,
+        fingerprint=fingerprint,
+        pending_inode=pending_inode,
     )
 
-    results: list[tuple[pl.Path, str]] = []
-    last_offset_bytes = -1
-    last_inode = -1
-    # Time when this search starts reading the log files. Recorded in the offset file, so
-    # the next search doesn't skip lines that were appended while this search was running.
-    search_start = time.time()
+    def _search() -> list[tuple[pl.Path, str]]:
+        # Capture the timestamp before discovery so the next search can see
+        # backups created while this snapshot was being scanned.
+        search_start = time.time()
+        rotated_logs, restore_look_back, numbered = discover_logs()
+        if numbered and lb_pairs and look_back_lines:
+            indices = (_rotation_index(rec.logfile, live_log=logfile) for rec in rotated_logs)
+            if any(older - newer != 1 for older, newer in itertools.pairwise(indices)):
+                # Supervisor shifts its numbered backups before renaming the live log.
+                # Give that rollover a chance to finish before breaking look-back continuity.
+                time.sleep(_ROTATION_RETRY_DELAY)
+                rotated_logs, restore_look_back, numbered = discover_logs()
+        return _search_log_lines(
+            logfile=logfile,
+            offset_file=offset_file,
+            rotated_logs=rotated_logs,
+            pattern_b=pattern_b,
+            ignore_b=ignore_b,
+            lb_pairs=lb_pairs,
+            look_back_lines=look_back_lines,
+            saved_look_back=saved_look_back if restore_look_back else [],
+            numbered=numbered,
+            encoding=encoding,
+            chunk_prefilter=chunk_prefilter,
+            search_start=search_start,
+        )
 
-    def _check_line(line_b: bytes, look_back: deque[bytes], path: pl.Path) -> None:
-        is_reported = not (
-            # Fast ignore
-            (ign_b and ign_b.search(line_b))
-            # Not an error
-            or not errs_b.search(line_b)
-            # Error, but ignored because of a preceding message in the look-back buffer
+    return _retry_search(_search)
+
+
+def _search_log_lines(  # noqa: C901
+    *,
+    logfile: pl.Path,
+    offset_file: pl.Path | None,
+    rotated_logs: list[RotableLog],
+    pattern_b: re.Pattern[bytes],
+    ignore_b: re.Pattern[bytes] | None,
+    lb_pairs: list[tuple[re.Pattern[bytes], re.Pattern[bytes]]],
+    look_back_lines: int,
+    saved_look_back: list[bytes],
+    numbered: bool,
+    encoding: str,
+    chunk_prefilter: bool,
+    search_start: float,
+) -> list[tuple[pl.Path, str]]:
+    """Search a rotation snapshot and save the next byte offset if requested."""
+    results: list[tuple[pl.Path, str]] = []
+    checkpoint = None
+    next_fingerprint = ""
+    next_seek = 0
+    pending_inode = None
+
+    def _check_line(line_b: bytes, path: pl.Path) -> None:
+        is_match = not (
+            (ignore_b and ignore_b.search(line_b))
+            or not pattern_b.search(line_b)
             or (
-                lb_pairs and _should_ignore_error(line_b=line_b, lookback=look_back, pairs=lb_pairs)
+                lb_pairs
+                and _matches_look_back_rule(line_b=line_b, lookback=look_back, pairs=lb_pairs)
             )
         )
         look_back.append(line_b)
-        if is_reported:
-            # Report: decode only now
+        if is_match:
             line = line_b.decode(encoding, errors="surrogateescape")
             results.append((path, line))
 
     # The look-back buffer is shared by all versions of the log file. The versions are
     # sorted from oldest to newest, so lines at the end of a rotated log file are the
     # look-back context for lines at the beginning of the next version of the log file.
-    # The buffer holds only lines read by this search - lines before the seek offset or
-    # in versions that were already fully searched are not part of the context.
-    look_back: deque[bytes] = deque(maxlen=look_back_lines)
+    # A backup checkpoint can also carry context from the previous search if rollover
+    # interrupted it before the live log could be read.
+    look_back = deque(saved_look_back, maxlen=look_back_lines)
+    previous_index = None
 
     for rec in rotated_logs:
         path = rec.logfile
+        index = _rotation_index(path, live_log=logfile)
+        if numbered and previous_index is not None and previous_index - index != 1:
+            look_back.clear()
+        previous_index = index
         size = path.stat().st_size
         start = _validated_start(seek=rec.seek, size=size)
 
@@ -751,115 +761,47 @@ def _search_log_lines(  # noqa: C901
 
                 buf = leftover + chunk
 
-                # Fast prefilter: is there *any* error token in this chunk?
-                # Safe only when the error regex is unanchored.
-                has_error_in_chunk = bool(errs_b.search(buf))
-
                 lines_b, leftover = _split_complete_lines(buf=buf)
 
-                if not has_error_in_chunk:
-                    # No error candidates: just update look-back (cheap) and continue.
-                    # (Deque will keep only the last look_back_lines lines.)
-                    for ln in lines_b:
-                        look_back.append(ln)
+                if chunk_prefilter and not pattern_b.search(buf):
+                    # No candidates, but these lines can still supply context for later matches.
+                    look_back.extend(lines_b)
                     continue
 
                 for line_b in lines_b:
-                    _check_line(line_b=line_b, look_back=look_back, path=path)
+                    _check_line(line_b=line_b, path=path)
 
             # An unterminated final line of a rotated log file will never be completed.
             # Search it now, otherwise it would never be searched. A trailing CR is
             # a line terminator here - at the end of a rotated file it can no longer be
             # the first half of a CRLF pair.
             if leftover and path != logfile:
-                _check_line(line_b=leftover.rstrip(b"\r"), look_back=look_back, path=path)
+                _check_line(line_b=leftover.rstrip(b"\r"), path=path)
 
-            # Persist next offset for the "live" logfile at a line boundary
-            if path == logfile:
-                cur = fb.tell()
-                last_offset_bytes = cur - len(leftover)
-                last_inode = rec.inode
+            if offset_file is not None:
+                # Only a live log can have an incomplete line left to read.
+                end = fb.tell() - (len(leftover) if path == logfile else 0)
+                # Keep the backup checkpoint if the replacement has no complete line yet.
+                if end or checkpoint is None or path != logfile:
+                    checkpoint = rec
+                    next_seek = end
+                    next_fingerprint = _checkpoint_fingerprint(fb, end)
+                elif leftover:
+                    pending_inode = rec.inode
 
-    if last_offset_bytes >= 0:
-        offset_file = _get_offset_file(logfile=logfile)
+    if offset_file is not None and checkpoint is not None:
         _write_offset_file(
             offset_file=offset_file,
-            seek=last_offset_bytes,
-            inode=last_inode,
+            seek=next_seek,
+            inode=checkpoint.inode,
             # Clamp to the current time in case the clock stepped backward during the search
             timestamp=min(search_start, time.time()),
+            fingerprint=next_fingerprint,
+            look_back=look_back if checkpoint.logfile != logfile and lb_pairs else (),
+            pending_inode=pending_inode,
         )
 
     return results
-
-
-def add_ignore_rule(
-    *, files_glob: str, regex: str, ignore_file_id: str, skip_after: float = 0.0
-) -> None:
-    r"""Add ignore rule for expected errors.
-
-    Args:
-        files_glob: A glob matching files that the `regex` should apply to.
-        regex: A regex that should be ignored.
-        ignore_file_id: The id of a ignore file the ignore rule will be added to.
-
-            NOTE: When `ignore_file_id` matches pytest-xdist worker id (the `worker_id` fixture),
-            the rule will be deleted during the test teardown.
-
-        skip_after: The time in seconds after which the rule will expire. This is to avoid
-            reporting the ignored errors in subsequent tests. It can take several seconds for the
-            errors to appear in log files and we don't want to wait for them after each test.
-
-            NOTE: The rule will expire **only** when there are no yet to be searched log messages
-            that were created before the `skip_after` time.
-
-    Raises:
-        ValueError: When the rule cannot be stored in the rules file format (";;" in the
-            file glob, a line break in the file glob or in the regex), when the regex is
-            not valid or cannot be combined with other rules, when the regex matches an
-            empty string (it would suppress all errors for the matching files), or when
-            the `skip_after` value is not a non-negative finite number.
-
-    NOTE: Conflicts between rules that fail compilation of the combined ignore regex
-    (e.g. two rules redefining the same group name) cannot be detected here. Such rules
-    are skipped with a warning when the combined ignore regex is built. Avoid numeric
-    backreferences (e.g. "\1") - group numbers shift in the combined regex, so the
-    backreference can silently bind to a group of a different rule.
-    """
-    if ";;" in files_glob:
-        msg = f"The files glob must not contain ';;': {files_glob!r}"
-        raise ValueError(msg)
-    if any(char in files_glob or char in regex for char in "\r\n"):
-        msg = (
-            f"The files glob and the regex must not contain line breaks: {files_glob!r}, {regex!r}"
-        )
-        raise ValueError(msg)
-    try:
-        compiled = re.compile(regex)
-        # Compile also in an alternation context, as the rule is combined with other rules.
-        # This rejects global inline flags that are not valid mid-pattern. Compile also as
-        # bytes - the log search compiles the combined regex as bytes, and e.g. the
-        # "\\N{...}" escape is valid only in str regexes.
-        re.compile(f"x|{regex}")
-        re.compile(f"x|{regex}".encode())
-    except re.error as err:
-        msg = f"The regex is not valid or cannot be combined with other rules: {regex!r}: {err}"
-        raise ValueError(msg) from err
-    if compiled.search(""):
-        msg = (
-            f"The regex must not match an empty string, as it would suppress all errors: {regex!r}"
-        )
-        raise ValueError(msg)
-    if not (math.isfinite(skip_after) and skip_after >= 0):
-        msg = f"The `skip_after` value must be a non-negative finite number: {skip_after!r}"
-        raise ValueError(msg)
-
-    cluster_env = cluster_nodes.get_cluster_env()
-    rules_file = cluster_env.state_dir / f"{ERRORS_IGNORE_FILE_NAME}_{ignore_file_id}"
-    lock_file = _get_ignore_rules_lock_file(instance_num=cluster_env.instance_num)
-
-    with locking.FileLockIfXdist(lock_file), open(rules_file, "a", encoding="utf-8") as infile:
-        infile.write(f"{files_glob};;{skip_after};;{regex}\n")
 
 
 def find_msgs_in_logs(
@@ -878,6 +820,10 @@ def find_msgs_in_logs(
 
     Reads in binary for speed, resumes at a line boundary near `seek_offset`,
     matches with a bytes regex, and decodes only matching lines.
+
+    Backups use `.N` or the standard `TimedRotatingFileHandler` suffixes
+    (`.YYYY-MM-DD` with optional `_HH`, `_HH-MM`, or `_HH-MM-SS`).
+    Bounded and joined searches require numbered backups.
 
     Args:
         regex: Regular expression (interpreted as UTF-8 when compiled to bytes).
@@ -898,8 +844,7 @@ def find_msgs_in_logs(
 
     Raises:
         FileNotFoundError: When the log file keeps getting rotated during the search.
-            Unlike the error-aggregating searches, the failure is propagated - the
-            caller needs the matching lines, and an empty result would be misread
+            The caller needs the matching lines; an empty result would be misread
             as "no matches".
     """
     lines, _ = _find_msgs_in_logs(
@@ -1436,56 +1381,16 @@ def check_msgs_presence_in_logs(  # noqa: C901
 
 
 @contextlib.contextmanager
-def expect_errors(regex_pairs: list[tuple[str, str]], *, worker_id: str) -> tp.Generator[None]:
-    """Make sure the expected errors are present in logs.
-
-    Context manager.
-
-    Args:
-        regex_pairs: [(glob, regex)] - A list of regexes matching strings that need to be present
-            in files described by the glob.
-        worker_id: The id of the pytest-xdist worker (the `worker_id` fixture) that the test
-            is running on.
-    """
-    state_dir = cluster_nodes.get_cluster_env().state_dir
-
-    glob_list = []
-    for files_glob, regex in regex_pairs:
-        add_ignore_rule(files_glob=files_glob, regex=regex, ignore_file_id=worker_id)
-        glob_list.append(files_glob)
-    # Resolve the globs
-    _expanded_paths = [list(state_dir.glob(glob_item)) for glob_item in glob_list]
-    # Flatten the list
-    expanded_paths = list(itertools.chain.from_iterable(_expanded_paths))
-    # Record each end-of-file as a starting offset for searching the log file
-    # Single `stat` call per file, so the offset (file size) and the inode belong to the
-    # same file even when the file is rotated in between.
-    seek_offsets = {str(p): ((st := p.stat()).st_size, st.st_ino) for p in expanded_paths}
-
-    timestamp = time.time()
-
-    yield
-
-    errors = check_msgs_presence_in_logs(
-        regex_pairs=regex_pairs, seek_offsets=seek_offsets, state_dir=state_dir, timestamp=timestamp
-    )
-    if errors:
-        errors_joined = "\n".join(errors)
-        raise AssertionError(errors_joined) from None
-
-
-@contextlib.contextmanager
-def expect_messages(regex_pairs: list[tuple[str, str]]) -> tp.Generator[None]:
-    """Make sure the expected messages are present in logs.
-
-    Context manager.
+def expect_messages(
+    regex_pairs: list[tuple[str, str]], *, state_dir: pl.Path
+) -> tp.Generator[None]:
+    """Assert that the expected messages appear in logs during the context.
 
     Args:
-        regex_pairs: [(glob, regex)] - A list of regexes matching strings that need to be present
-            in files described by the glob.
+        regex_pairs: Pairs of file globs and regexes expected in each matching log.
+        state_dir: Root directory for globs, made absolute on context entry.
     """
-    state_dir = cluster_nodes.get_cluster_env().state_dir
-
+    state_dir = state_dir.absolute()
     glob_list = [r[0] for r in regex_pairs]
     # Resolve the globs
     _expanded_paths = [list(state_dir.glob(glob_item)) for glob_item in glob_list]
@@ -1506,150 +1411,3 @@ def expect_messages(regex_pairs: list[tuple[str, str]]) -> tp.Generator[None]:
     if errors:
         errors_joined = "\n".join(errors)
         raise AssertionError(errors_joined) from None
-
-
-def search_cluster_logs() -> list[tuple[pl.Path, str]]:
-    """Search cluster logs for errors."""
-    cluster_env = cluster_nodes.get_cluster_env()
-    lock_file = temptools.get_basetemp() / f"search_cluster_{cluster_env.instance_num}.lock"
-
-    def _search(
-        logfile: pl.Path, seek: int, timestamp: float, inode: int | None, errors_ignored: str
-    ) -> list[tuple[pl.Path, str]]:
-        return _search_log_lines(
-            logfile=logfile,
-            rotated_logs=_get_rotated_logs(
-                logfile=logfile, seek=seek, timestamp=timestamp, inode=inode
-            ),
-            errors_re=ERRORS_RE,
-            errors_ignored_re=re.compile(errors_ignored),
-            look_back_map=ERRORS_LOOK_BACK_MAP,
-        )
-
-    ignored_error_regexes = _get_ignored_error_regexes()
-
-    with locking.FileLockIfXdist(lock_file):
-        errors = []
-        for logfile in cluster_env.state_dir.glob("*.std*"):
-            # Skip if the log file is offset file (or its temp file) or rotated log
-            if logfile.name.endswith((".offset", ".offset.tmp")) or ROTATED_RE.match(logfile.name):
-                continue
-
-            # Get seek offset (from where to start searching), timestamp of last search
-            # and inode of the log file the seek offset was recorded for
-            seek, timestamp, inode = _load_search_state(logfile=logfile)
-
-            # Get ignore rules for the log file. A log file that was not searched yet (or
-            # whose offset file was lost) has timestamp 0.0, so no rule is expired for it -
-            # the whole file is going to be searched and the rules apply to all of it.
-            ignore_rules = _get_ignore_rules(cluster_env=cluster_env, timestamp=timestamp)
-            errors_ignored = _get_ignore_regex(
-                ignore_rules=ignore_rules, regexes=ignored_error_regexes, logfile=logfile
-            )
-
-            # Search for errors in the log file
-            try:
-                errors.extend(
-                    _retry_search(
-                        functools.partial(
-                            _search,
-                            logfile=logfile,
-                            seek=seek,
-                            timestamp=timestamp,
-                            inode=inode,
-                            errors_ignored=errors_ignored,
-                        )
-                    )
-                )
-            except FileNotFoundError as err:
-                # Report the failure instead of raising, so that errors that were already
-                # found in other log files are not lost
-                errors.append((logfile, f"Cannot search the log file: {err}"))
-
-    return errors
-
-
-def search_framework_log() -> list[tuple[pl.Path, str]]:
-    """Search framework log for errors."""
-    # It is not necessary to lock the `framework.log` file because there is one log file per worker.
-    # Each worker is checking only its own log file.
-    logfile = framework_log.get_framework_log_path()
-
-    # Get seek offset (from where to start searching), timestamp of last search
-    # and inode of the log file the seek offset was recorded for
-    seek, timestamp, inode = _load_search_state(logfile=logfile)
-
-    def _search() -> list[tuple[pl.Path, str]]:
-        return _search_log_lines(
-            logfile=logfile,
-            rotated_logs=_get_rotated_logs(
-                logfile=logfile, seek=seek, timestamp=timestamp, inode=inode
-            ),
-            errors_re=ERRORS_RE,
-        )
-
-    # Search for errors in the log file. Report a failure instead of raising, so that
-    # errors found by the other log searches are not lost.
-    try:
-        errors = _retry_search(_search)
-    except FileNotFoundError as err:
-        errors = [(logfile, f"Cannot search the log file: {err}")]
-
-    return errors
-
-
-def search_supervisord_logs() -> list[tuple[pl.Path, str]]:
-    """Search cluster logs for errors."""
-    cluster_env = cluster_nodes.get_cluster_env()
-    lock_file = temptools.get_basetemp() / f"search_supervisord_{cluster_env.instance_num}.lock"
-
-    with locking.FileLockIfXdist(lock_file):
-        logfile = cluster_env.state_dir / "supervisord.log"
-
-        # Get seek offset (from where to start searching), timestamp of last search
-        # and inode of the log file the seek offset was recorded for
-        seek, timestamp, inode = _load_search_state(logfile=logfile)
-
-        def _search() -> list[tuple[pl.Path, str]]:
-            return _search_log_lines(
-                logfile=logfile,
-                rotated_logs=_get_rotated_logs(
-                    logfile=logfile, seek=seek, timestamp=timestamp, inode=inode
-                ),
-                errors_re=SUPERVISORD_ERRORS_RE,
-            )
-
-        # Search for errors in the log file. Report a failure instead of raising, so that
-        # errors found by the other log searches are not lost.
-        try:
-            errors = _retry_search(_search)
-        except FileNotFoundError as err:
-            errors = [(logfile, f"Cannot search the log file: {err}")]
-
-    return errors
-
-
-def clean_ignore_rules(*, ignore_file_id: str) -> None:
-    """Cleanup relevant ignore rules file.
-
-    Delete ignore file identified by `ignore_file_id` when it is no longer valid.
-    """
-    cluster_env = cluster_nodes.get_cluster_env()
-    rules_file = cluster_env.state_dir / f"{ERRORS_IGNORE_FILE_NAME}_{ignore_file_id}"
-    lock_file = _get_ignore_rules_lock_file(instance_num=cluster_env.instance_num)
-
-    with locking.FileLockIfXdist(lock_file):
-        rules_file.unlink(missing_ok=True)
-
-
-def get_logfiles_errors() -> str:
-    """Get errors found in cluster artifacts."""
-    errors = search_cluster_logs()
-    errors.extend(search_framework_log())
-    errors.extend(search_supervisord_logs())
-    if not errors:
-        return ""
-
-    err = [f"{e[0]}: {e[1]}" for e in errors]
-    err_joined = "\n".join(err)
-    return err_joined

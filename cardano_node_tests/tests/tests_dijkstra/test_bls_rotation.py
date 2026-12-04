@@ -77,6 +77,7 @@ from cardano_node_tests.utils import configuration
 from cardano_node_tests.utils import faucet
 from cardano_node_tests.utils import helpers
 from cardano_node_tests.utils import locking
+from cardano_node_tests.utils import log_errors
 from cardano_node_tests.utils import logfiles
 from cardano_node_tests.utils import node_consistency
 from cardano_node_tests.utils import temptools
@@ -1105,7 +1106,7 @@ class TestBlsKeyExpiration:
             )
 
         # The node restart drops the connections to the other nodes
-        logfiles.add_ignore_rule(
+        log_errors.add_ignore_rule(
             files_glob="*.stdout",
             regex="MuxBearerClosed",
             ignore_file_id=cluster_manager.worker_id,
@@ -1288,7 +1289,7 @@ class TestBlsKeyRotationVoting:
         cluster.wait_for_epoch(epoch_no=leios.VOTING_START_EPOCH, padding_seconds=5)
 
         # Restarting the nodes drops the connections between them
-        logfiles.add_ignore_rule(
+        log_errors.add_ignore_rule(
             files_glob="*.stdout",
             regex="MuxBearerClosed",
             ignore_file_id=cluster_manager.worker_id,

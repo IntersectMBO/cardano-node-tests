@@ -31,6 +31,7 @@ from cardano_node_tests.utils import clusterlib_utils
 from cardano_node_tests.utils import configuration
 from cardano_node_tests.utils import dbsync_queries
 from cardano_node_tests.utils import helpers
+from cardano_node_tests.utils import log_errors
 from cardano_node_tests.utils import logfiles
 from cardano_node_tests.utils.versions import VERSIONS
 
@@ -687,7 +688,7 @@ class TestDynamicBlockProd:
                 # and is never stored in the file, so the validation always fails. The
                 # failure is non-fatal (the reload is simply skipped), so ignore the error.
                 # See https://github.com/IntersectMBO/cardano-node/issues/6589
-                logfiles.add_ignore_rule(
+                log_errors.add_ignore_rule(
                     files_glob=f"{self.backup_node_name}.stdout",
                     regex="RpcConfigUpdateError",
                     ignore_file_id=worker_id,

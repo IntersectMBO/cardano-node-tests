@@ -21,6 +21,7 @@ from cardano_node_tests.utils import cluster_nodes
 from cardano_node_tests.utils import configuration
 from cardano_node_tests.utils import dbsync_utils
 from cardano_node_tests.utils import helpers
+from cardano_node_tests.utils import log_errors
 from cardano_node_tests.utils import logfiles
 
 LOGGER = logging.getLogger(__name__)
@@ -263,7 +264,7 @@ class TestLeiosSync:
         assert target_db.resolve().parent == state_dir.resolve(), target_db
         backup = pl.Path(f"{template}_original_db_bft1").resolve()
         assert not backup.exists(), backup
-        logfiles.add_ignore_rule(
+        log_errors.add_ignore_rule(
             files_glob="*.stdout", regex="MuxBearerClosed", ignore_file_id=cluster_manager.worker_id
         )
         instance_num = cluster_nodes.get_instance_num()

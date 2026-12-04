@@ -30,7 +30,7 @@ from cardano_node_tests.utils import blockers
 from cardano_node_tests.utils import clusterlib_utils
 from cardano_node_tests.utils import dbsync_utils
 from cardano_node_tests.utils import helpers
-from cardano_node_tests.utils import logfiles
+from cardano_node_tests.utils import log_errors
 from cardano_node_tests.utils import node_consistency
 from cardano_node_tests.utils import submit_api
 from cardano_node_tests.utils import submit_utils
@@ -777,7 +777,7 @@ class TestMinting:
             )
 
         if tokens_num >= 500:
-            logfiles.add_ignore_rule(
+            log_errors.add_ignore_rule(
                 files_glob="*.stdout",
                 regex="Too many asset ids in the tx output",
                 ignore_file_id=worker_id,
@@ -933,7 +933,7 @@ class TestMinting:
             )
 
         if tokens_num >= 500:
-            logfiles.add_ignore_rule(
+            log_errors.add_ignore_rule(
                 files_glob="*.stdout",
                 regex="Too many asset ids in the tx output",
                 ignore_file_id=worker_id,
