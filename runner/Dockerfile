@@ -1,22 +1,23 @@
 ARG BASE_IMAGE
 FROM ${BASE_IMAGE}
 
-# Install bash and coreutils if not already present. Pure Alpine ships neither;
-# the NixOS container is also Alpine-based but already includes both, so this
-# is a no-op there.  coreutils provides a GNU env(1) with -S support, which is
-# required for shebangs like:
-#   #!/usr/bin/env -S nix develop --accept-flake-config .#base -c bash
-# Busybox env does not support -S and would fail with "unrecognized option".
+# Install the runner's download, archive, locking and monitoring tools.
+# Alpine also needs GNU env for shebangs that use `env -S`.
+# Keep the official Nix image's tools and certificates in its default profile.
 RUN if command -v apk > /dev/null 2>&1; then \
-        apk add --no-cache bash coreutils shadow; \
-    fi
-
-# Install ca-certificates on Debian-based images.
-RUN if command -v apt-get > /dev/null 2>&1; then \
+        apk add --no-cache bash ca-certificates coreutils curl findutils flock \
+            git grep gzip jq make procps-ng sed shadow tar xz; \
+    elif command -v apt-get > /dev/null 2>&1; then \
         apt-get update && \
-        apt-get install -y ca-certificates && \
+        apt-get install -y --no-install-recommends bash ca-certificates \
+            coreutils curl findutils git grep gzip jq make procps sed tar util-linux xz-utils && \
         rm -rf /var/lib/apt/lists/*; \
+    elif command -v nix-env > /dev/null 2>&1; then \
+        mkdir -p /opt && \
+        nix-env --profile /opt/runner-tools --install --attr \
+            nixpkgs.gnumake nixpkgs.gnused nixpkgs.jq nixpkgs.procps nixpkgs.util-linux nixpkgs.xz; \
     fi
+ENV PATH="/opt/runner-tools/bin:${PATH}"
 
 COPY entrypoint.sh /entrypoint.sh
 RUN chmod +x /entrypoint.sh
