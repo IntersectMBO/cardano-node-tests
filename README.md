@@ -242,6 +242,14 @@ Test a release artifact inside Ubuntu (use the tarball for your architecture):
   ./runner/regression.sh
 ```
 
+For a smoke run without Nix on Ubuntu, Linux Mint, and Debian with separate artifacts per distro:
+
+```sh
+./scripts/test_release_assets.sh \
+  https://github.com/IntersectMBO/cardano-node/releases/download/11.1.3/cardano-node-11.1.3-linux-amd64.tar.gz \
+  ./release-artifacts
+```
+
 `NODE_TAR_URL` takes precedence over `NODE_REV`. `.bin` can supply other tools, but
 cannot contain executables named `cardano-node`, `cardano-cli`, `cardano-submit-api`,
 or `bech32`.
@@ -250,6 +258,7 @@ or `bech32`.
 For a GitHub draft release, download the asset while signed in and set
 `NODE_TAR_URL=file:///absolute/path/to/cardano-node-linux-amd64.tar.gz`.
 Keep the tarball outside `run_workdir`. If using `runc.sh`, use a path visible inside the container.
+`test_release_assets.sh` accepts the same file URL and mounts the tarball read-only for each run.
 
 > ℹ️ **Pro Tip:** Prefix any direct `regression.sh` command with `./runner/runc.sh --` to run it in a container.
 

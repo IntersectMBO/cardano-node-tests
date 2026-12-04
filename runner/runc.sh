@@ -23,6 +23,8 @@ mint_version="$default_mint_version"
 no_nix=0
 extra_mounts=()
 container_env=()
+container_name=""
+startup_guard=""
 
 usage() {
   local script_name
@@ -64,6 +66,13 @@ Options:
                                     --no-nix).  VERSION is the Mint version and
                                     defaults to '${default_mint_version}'.
                                     amd64 hosts only.
+  --container-name=NAME             Name the container so it can be stopped
+                                    from another process.
+  --startup-guard=PATH              Coordinate noninteractive startup through a
+                                    lock file. Nonempty contents cancel startup.
+                                    Requires --container-name, flock, and timeout.
+                                    A timed-out startup also marks the file.
+                                    The caller must remove the container.
   --extra-mount=HOST_PATH:CONTAINER_PATH[:OPTIONS]
                                     Bind-mount an additional path from the host
                                     into the container.  Both paths must be
@@ -88,7 +97,8 @@ require_value() {
   fi
 }
 
-# Append explicit -e assignments so values also apply to the entrypoint.
+# Callback for parse_gh_env_file. Explicit -e assignments apply to the entrypoint.
+# shellcheck disable=SC2329
 add_container_env() {
   container_env+=("-e" "$1=$2")
 }
@@ -114,6 +124,8 @@ while [ $# -gt 0 ]; do
     --debian-container=*) require_value "$1"; container_type="debian"; container_version="${1#*=}"; shift ;;
     --mint-container)     container_type="mint";   mint_version="$default_mint_version"; shift ;;
     --mint-container=*)   require_value "$1"; container_type="mint"; mint_version="${1#*=}"; shift ;;
+    --container-name=*)   require_value "$1"; container_name="${1#*=}"; shift ;;
+    --startup-guard=*)    require_value "$1"; startup_guard="${1#*=}"; shift ;;
     --extra-mount)
       echo "Error: --extra-mount requires a value: --extra-mount=HOST_PATH:CONTAINER_PATH[:OPTIONS]." >&2
       exit 2
@@ -140,6 +152,10 @@ done
 if [ $# -eq 0 ]; then
   echo "Error: No command provided." >&2
   usage >&2
+  exit 2
+fi
+if [[ -n "$startup_guard" && -z "$container_name" ]]; then
+  echo "Error: --startup-guard requires --container-name." >&2
   exit 2
 fi
 
@@ -514,18 +530,58 @@ if [ -t 0 ] && [ -t 1 ]; then
 fi
 
 # `seccomp=unconfined` is needed so GHC's RTS can call io_uring_setup
-$container_manager run \
-  --rm \
-  --security-opt label=disable \
-  --security-opt seccomp=unconfined \
-  -i \
-  "${tty_flag[@]}" \
-  "${nix_mounts[@]}" \
-  -v "$REPO_DIR":"$REPO_DIR" \
-  "${extra_mounts[@]}" \
-  "${container_env[@]}" \
-  -e REPO_DIR="$REPO_DIR" \
-  -e RUNNER_NO_NIX="$no_nix" \
-  -e RUNNER_BIN_MOUNT_PATHS="$bin_mount_paths" \
-  "$tag" \
+container_args=()
+if [[ -n "$container_name" ]]; then
+  container_args+=(--name "$container_name")
+fi
+container_args+=(
+  --security-opt label=disable
+  --security-opt seccomp=unconfined
+  "${nix_mounts[@]}"
+  -v "$REPO_DIR:$REPO_DIR"
+  "${extra_mounts[@]}"
+  "${container_env[@]}"
+  -e "REPO_DIR=$REPO_DIR"
+  -e "RUNNER_NO_NIX=$no_nix"
+  -e "RUNNER_BIN_MOUNT_PATHS=$bin_mount_paths"
+  "$tag"
   "$@"
+)
+
+if [[ -z "$startup_guard" ]]; then
+  "$container_manager" run --rm -i "${tty_flag[@]}" "${container_args[@]}"
+  exit
+fi
+
+# Bound the client request while holding the guard. On timeout, the daemon
+# may still complete the request, so tell the caller not to remove the worktree.
+guarded_startup_request() {
+  local status=0
+  timeout --foreground --kill-after=5s 30s "$container_manager" "$@" >/dev/null 9>&- || status=$?
+  if (( status == 124 || status == 137 )); then
+    printf 'unresolved\n' >>"$startup_guard"
+    printf 'Error: %s %s timed out for container %s; startup may still complete.\n' \
+      "$container_manager" "$1" "$container_name" >&2
+  fi
+  return "$status"
+}
+
+# Cancellation marks the file, then waits for any in-flight create or start
+# request to finish. Release the lock before following the container logs.
+# The append descriptor is only opened for locking; it does not write.
+# shellcheck disable=SC2094
+(
+  flock -x 9
+  [[ ! -s "$startup_guard" ]] || exit 143
+  guarded_startup_request create "${container_args[@]}"
+  [[ ! -s "$startup_guard" ]] || exit 143
+  guarded_startup_request start "$container_name"
+) 9>>"$startup_guard"
+
+logs_status=0
+"$container_manager" logs --follow "$container_name" || logs_status=$?
+container_status="$("$container_manager" wait "$container_name")"
+if [[ "$container_status" != 0 ]]; then
+  exit "$container_status"
+fi
+exit "$logs_status"
