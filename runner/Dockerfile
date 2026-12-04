@@ -17,7 +17,10 @@ RUN if command -v apk > /dev/null 2>&1; then \
         nix-env --profile /opt/runner-tools --install --attr \
             nixpkgs.gnumake nixpkgs.gnused nixpkgs.jq nixpkgs.procps nixpkgs.util-linux nixpkgs.xz; \
     fi
-ENV PATH="/opt/runner-tools/bin:${PATH}"
+
+# Use the same standalone uv binary on all supported base images.
+COPY --from=ghcr.io/astral-sh/uv:0.13.5@sha256:32a7bb39b496babbd997b0a39a4d66c126bdaf5661b302bf6f06abda8deca6ff /uv /opt/uv/bin/uv
+ENV PATH="/opt/runner-tools/bin:/opt/uv/bin:${PATH}"
 
 COPY entrypoint.sh /entrypoint.sh
 RUN chmod +x /entrypoint.sh
