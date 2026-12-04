@@ -22,6 +22,14 @@ RUN if command -v apk > /dev/null 2>&1; then \
 COPY --from=ghcr.io/astral-sh/uv:0.13.5@sha256:32a7bb39b496babbd997b0a39a4d66c126bdaf5661b302bf6f06abda8deca6ff /uv /opt/uv/bin/uv
 ENV PATH="/opt/runner-tools/bin:/opt/uv/bin:${PATH}"
 
+ARG RUNNER_NO_NIX=0
+ENV RUNNER_NO_NIX=${RUNNER_NO_NIX}
+RUN if [ "$RUNNER_NO_NIX" = 1 ]; then \
+        UV_PYTHON_BIN_DIR=/opt/uv/bin uv python install --no-cache \
+            --install-dir /opt/runner-python 3.13 && \
+        ln -s python3.13 /opt/uv/bin/python3; \
+    fi
+
 COPY entrypoint.sh /entrypoint.sh
 RUN chmod +x /entrypoint.sh
 

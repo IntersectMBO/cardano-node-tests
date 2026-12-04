@@ -20,6 +20,7 @@ default_mint_version="22.3"
 container_type=""     # empty = auto-detect
 container_version="latest"
 mint_version="$default_mint_version"
+no_nix=0
 extra_mounts=()
 container_env=()
 
@@ -41,6 +42,8 @@ variable expansion, wrap the command explicitly, e.g.
 
 Options:
   -h, --help                        Show this help message and exit.
+  --no-nix                          Run without Nix or a /nix mount. Defaults to
+                                    Alpine; incompatible with --nixos-container.
   --env-file=PATH                   Load container environment variables from a
                                     GitHub Actions environment file (NAME=value
                                     or multiline NAME<<DELIMITER). Values are
@@ -51,14 +54,14 @@ Options:
   --nixos-container[=VERSION]       Force use of a NixOS container (/nix
                                     pre-installed inside it, host /nix not
                                     required).  VERSION defaults to 'latest'.
-  --ubuntu-container[=VERSION]      Use an Ubuntu container (requires host /nix).
+  --ubuntu-container[=VERSION]      Use Ubuntu (requires host /nix unless --no-nix).
                                     VERSION is the image tag, e.g. '24.04'.
                                     VERSION defaults to 'latest'.
-  --debian-container[=VERSION]      Use a Debian container (requires host /nix).
+  --debian-container[=VERSION]      Use Debian (requires host /nix unless --no-nix).
                                     VERSION is the image tag, e.g. 'bookworm'.
                                     VERSION defaults to 'stable'.
-  --mint-container[=VERSION]        Use a Linux Mint container (requires host
-                                    /nix).  VERSION is the Mint version and
+  --mint-container[=VERSION]        Use Linux Mint (requires host /nix unless
+                                    --no-nix).  VERSION is the Mint version and
                                     defaults to '${default_mint_version}'.
                                     amd64 hosts only.
   --extra-mount=HOST_PATH:CONTAINER_PATH[:OPTIONS]
@@ -93,6 +96,7 @@ add_container_env() {
 while [ $# -gt 0 ]; do
   case "$1" in
     -h|--help)            usage; exit 0 ;;
+    --no-nix)             no_nix=1; shift ;;
     --env-file)
       if [ $# -lt 2 ] || [ -z "$2" ]; then
         echo "Error: --env-file requires a file path." >&2
@@ -139,9 +143,13 @@ if [ $# -eq 0 ]; then
   exit 2
 fi
 
+if [ "$no_nix" -eq 1 ] && [ "$container_type" = "nixos" ]; then
+  echo "Error: --no-nix cannot be combined with --nixos-container." >&2
+  exit 2
+fi
+
 if [ -z "$container_type" ]; then
-  # Auto-detect: Alpine with bind-mounted /nix when available, NixOS otherwise.
-  if [ -d "/nix" ]; then
+  if [ "$no_nix" -eq 1 ] || [ -d "/nix" ]; then
     container_type="alpine"
   else
     container_type="nixos"
@@ -190,26 +198,118 @@ add_worktree_git_mount() {
 
 add_worktree_git_mount "$REPO_DIR"
 
+# Mount destinations are container paths. Normalize components without looking
+# up symlinks on the host or depending on GNU realpath options.
+normalize_absolute_path() {
+  local component normalized=""
+  while IFS= read -r -d / component; do
+    case "$component" in
+      ""|.) ;;
+      ..) normalized="${normalized%/*}" ;;
+      *) normalized="$normalized/$component" ;;
+    esac
+  done < <(printf '%s/' "$1")
+  printf '%s\n' "${normalized:-/}"
+}
+
+mount_sources=()
+mount_targets=()
+if [ "$no_nix" -eq 1 ]; then
+  mount_sources+=("$(readlink -f -- "$REPO_DIR")")
+  mount_targets+=("$REPO_DIR")
+  for mount_spec in "${extra_mounts[@]}"; do
+    [ "$mount_spec" != "-v" ] || continue
+    mount_source="$(readlink -f -- "${mount_spec%%:*}")"
+    mount_target="${mount_spec#*:}"
+    mount_target="$(normalize_absolute_path "${mount_target%%:*}")"
+    if [[ "${mount_spec%%:*}/" == /nix/* || "${mount_source}/" == /nix/* || "${mount_target}/" == /nix/* ]]; then
+      echo "Error: --no-nix cannot mount /nix: $mount_spec" >&2
+      exit 2
+    fi
+    mount_sources+=("$mount_source")
+    mount_targets+=("$mount_target")
+  done
+fi
+
+# List container paths for a resolved host directory. The entrypoint compares
+# these paths with .bin after mounting, so the kernel follows every link.
+mounted_bin_paths() {
+  local host_dir="${1%/}/" index source_prefix
+  for index in "${!mount_sources[@]}"; do
+    source_prefix="${mount_sources[index]%/}/"
+    if [[ "$host_dir" == "$source_prefix"* ]]; then
+      normalize_absolute_path "${mount_targets[index]}/${host_dir#"$source_prefix"}"
+    fi
+  done
+}
+
+# Check embedded dependency paths rather than letting the host resolve libraries
+# that may live in different places in the selected container.
+check_no_nix_binary() {
+  local binary="$1" file_type="$2" elf_info
+  case "$file_type" in
+    *ELF*)
+      if ! command -v readelf >/dev/null 2>&1; then
+        echo "cannot inspect ELF dependencies: 'readelf' not installed"
+        return 1
+      fi
+      if ! elf_info="$(LC_ALL=C readelf -W -l -d "$binary" 2>&1)"; then
+        echo "cannot inspect ELF dependencies: ${elf_info%%$'\n'*}"
+        return 1
+      fi
+      if [[ "$elf_info" == *"/nix/"* ]]; then
+        echo "ELF loader or dynamic dependencies reference /nix"
+        return 1
+      fi
+      ;;
+    *script*|*text*)
+      if LC_ALL=C grep -Fq '/nix/' "$binary"; then
+        echo "script references /nix"
+        return 1
+      fi
+      ;;
+  esac
+}
+
 # Validate .bin contents for container compatibility.
-# Two regimes exist:
 # * Containers with the host /nix bind-mounted (alpine, ubuntu, debian, mint):
 #   symlinks into /nix and binaries whose dynamic deps all live under /nix work.
 # * NixOS containers with their own separate /nix store: host /nix paths do not
 #   exist inside, so only statically-linked binaries work.
-# Anything else (symlinks outside /nix, dynamically-linked system binaries,
-# broken symlinks) is not guaranteed to exist inside the container and is
-# rejected.  Non-binary entries (scripts, data files) carry no dynamic deps
-# and are accepted when they can be identified as such.  Symlinks are always
-# checked; other entries that are non-regular, empty, or exec-bit-less are
-# ignored, since they either cannot run at all or behave identically inside
-# and outside the container.
+# * Containers without Nix: use regular files compatible with the selected
+#   image, without loader, library, or script paths into /nix.
+# Symlinks are always checked; other entries that are non-regular, empty, or
+# exec-bit-less are ignored.
 validate_bin_dir() {
   local bin_dir="$1"
   local container_type="$2"
+  local no_nix="$3"
   local bad=()
   local entries=()
-  local f direct real b perms file_out file_rc ldd_out ldd_rc glob_restore
+  local f link_target direct real b perms file_out file_rc ldd_out ldd_rc glob_restore reason
 
+  if [ "$no_nix" -eq 1 ] && [ -L "$bin_dir" ]; then
+    link_target="$(readlink -- "$bin_dir")" || return 1
+    direct="$link_target"
+    if [[ "$direct" != /* ]]; then
+      direct="${bin_dir%/*}/$direct"
+    fi
+    direct="$(normalize_absolute_path "$direct")"
+    real="$(readlink -f -- "$bin_dir")" || real=""
+    if [[ "$link_target/" == /nix/* || "$direct/" == /nix/* || "$real/" == /nix/* ]]; then
+      echo "Error: '$bin_dir' points into /nix, which is unavailable with --no-nix." >&2
+      return 1
+    fi
+    # A stale link is equivalent to an absent .bin directory. For an existing
+    # directory, check that the container sees the same target before running.
+    [ -d "$bin_dir" ] || return 0
+    bin_mount_paths="$(mounted_bin_paths "$real")"
+    if [ -z "$bin_mount_paths" ]; then
+      echo "Error: '$bin_dir' points to an unmounted directory: '$real'." >&2
+      echo "Copy the binaries into .bin or mount the target at its original path with --extra-mount." >&2
+      return 1
+    fi
+  fi
   if [ ! -d "$bin_dir" ]; then
     return 0
   fi
@@ -242,14 +342,16 @@ validate_bin_dir() {
     # /nix targets are supported.
     if [ -L "$f" ]; then
       direct=$(readlink "$f")
-      if [[ "$direct" == /nix/* ]]; then
+      if [ "$no_nix" -eq 1 ]; then
+        bad+=("$(basename "$f") -> $direct (symlinks are unsupported with --no-nix)")
+      elif [[ "$direct" == /nix/* ]]; then
         if [ "$container_type" = "nixos" ]; then
           # NixOS container has its own /nix store; host /nix paths will not exist inside it.
           bad+=("$(basename "$f") -> $direct (symlink to host /nix path; will not work in NixOS container with separate /nix store)")
         fi
-        continue
+      else
+        bad+=("$(basename "$f") -> $direct (symlink does not point directly into /nix)")
       fi
-      bad+=("$(basename "$f") -> $direct (symlink does not point directly into /nix)")
       continue
     fi
     real="$f"
@@ -281,6 +383,12 @@ validate_bin_dir() {
         bad+=("$(basename "$f") (cannot verify binary type: file(1) failed: ${file_out%%$'\n'*})")
         continue
       fi
+      if [ "$no_nix" -eq 1 ]; then
+        if ! reason="$(check_no_nix_binary "$real" "$file_out")"; then
+          bad+=("$(basename "$f") ($reason)")
+        fi
+        continue
+      fi
       case "$file_out" in
         *ELF*dynamically\ linked*) ;;
         *) continue ;;
@@ -291,9 +399,7 @@ validate_bin_dir() {
         bad+=("$(basename "$f") -> $real (dynamically linked; its deps will not exist in NixOS container with separate /nix store)")
         continue
       fi
-    elif [ "$container_type" = "nixos" ]; then
-      # Without file(1) we cannot tell static from dynamic binaries, and only
-      # static ones work in a NixOS container.
+    elif [ "$container_type" = "nixos" ] || [ "$no_nix" -eq 1 ]; then
       bad+=("$(basename "$f") (cannot verify binary type: 'file' not installed)")
       continue
     fi
@@ -322,7 +428,9 @@ validate_bin_dir() {
   if [ ${#bad[@]} -gt 0 ]; then
     echo "Error: the following .bin/ entries will not work inside the container:" >&2
     for b in "${bad[@]}"; do echo "  $b" >&2; done
-    if [ "$container_type" = "nixos" ]; then
+    if [ "$no_nix" -eq 1 ]; then
+      echo "With --no-nix, .bin must contain regular executables compatible with the selected image and independent of /nix." >&2
+    elif [ "$container_type" = "nixos" ]; then
       echo "NixOS containers use their own /nix store; only statically-linked binaries are supported there." >&2
     else
       echo "Only symlinks into the bind-mounted host /nix and statically-linked binaries are supported." >&2
@@ -331,8 +439,7 @@ validate_bin_dir() {
   fi
 }
 
-# Select base image, tag, and runtime options based on the container type.
-# Sets globals BASE_IMAGE, tag, and appends to nix_mounts.
+# Select the base image and tag for the requested distro.
 select_image() {
   local container_type="$1"
   local container_version="$2"
@@ -346,17 +453,10 @@ select_image() {
       echo "NixOS container selected; /nix is provided by the base image."
       ;;
     alpine)
-      echo "Host /nix found; mounting into Alpine container."
       BASE_IMAGE="docker.io/library/alpine:${container_version}"
       tag="cardano-tests-alpine"
-      nix_mounts+=("-v" "/nix:/nix")
       ;;
     ubuntu|debian|mint)
-      if [ ! -d "/nix" ]; then
-        echo "Error: Host /nix not found; --${container_type}-container requires /nix on the host." >&2
-        return 1
-      fi
-      nix_mounts+=("-v" "/nix:/nix")
       tag="cardano-tests-${container_type}"
       case "$container_type" in
         ubuntu) BASE_IMAGE="docker.io/library/ubuntu:${container_version}" ;;
@@ -370,7 +470,6 @@ select_image() {
           BASE_IMAGE="docker.io/linuxmintd/mint${mint_version}-amd64:latest"
           ;;
       esac
-      echo "Host /nix found; mounting into ${container_type} container."
       ;;
     *)
       echo "Error: Unknown container type '${container_type}'. Expected one of: nixos, alpine, ubuntu, debian, or mint." >&2
@@ -381,9 +480,20 @@ select_image() {
 
 # NOTE: 'fn ... || exit 1' disables errexit inside the function body, so every
 # failure path in these functions must be (and is) explicitly checked.
-nix_mounts=()
 select_image "$container_type" "$container_version" "$mint_version" || exit 1
-validate_bin_dir "$REPO_DIR/.bin" "$container_type" || exit 1
+nix_mounts=()
+if [ "$no_nix" -eq 1 ]; then
+  tag="${tag}-no-nix"
+elif [ "$container_type" != "nixos" ]; then
+  if [ ! -d "/nix" ]; then
+    echo "Error: Host /nix not found; use --no-nix or --nixos-container." >&2
+    exit 1
+  fi
+  echo "Host /nix found; mounting into ${container_type} container."
+  nix_mounts+=("-v" "/nix:/nix")
+fi
+bin_mount_paths=""
+validate_bin_dir "$REPO_DIR/.bin" "$container_type" "$no_nix" || exit 1
 
 echo "Using base image:  $BASE_IMAGE"
 echo "Building image:    $tag"
@@ -395,6 +505,7 @@ $container_manager build "$script_dir" \
   --pull \
   -f "$script_dir/Dockerfile" \
   --build-arg BASE_IMAGE="$BASE_IMAGE" \
+  --build-arg RUNNER_NO_NIX="$no_nix" \
   -t "$tag"
 
 tty_flag=()
@@ -414,5 +525,7 @@ $container_manager run \
   "${extra_mounts[@]}" \
   "${container_env[@]}" \
   -e REPO_DIR="$REPO_DIR" \
+  -e RUNNER_NO_NIX="$no_nix" \
+  -e RUNNER_BIN_MOUNT_PATHS="$bin_mount_paths" \
   "$tag" \
   "$@"

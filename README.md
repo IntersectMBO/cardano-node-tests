@@ -61,6 +61,13 @@ A specific Linux distro can be selected (Ubuntu, Debian, Linux Mint, or NixOS):
 ./runner/runc.sh --ubuntu-container=24.04 -- ./runner/regression.sh
 ```
 
+Use `--no-nix` to run in Alpine without mounting `/nix`, or combine it with
+an explicit Ubuntu, Debian, or Mint image. Supply prebuilt binaries via `NODE_TAR_URL` or `.bin`:
+
+```sh
+./runner/runc.sh --no-nix -- NODE_TAR_URL="file://$PWD/node.tar.gz" ./runner/regression.sh
+```
+
 > ℹ️ Run `./runner/runc.sh` without arguments to see all available options.
 
 Alternatively, run regression tests directly on the host:
@@ -95,7 +102,10 @@ In AI agent, `/analyze-failures [run_dir]` triages a finished run (`run_workdir`
    > host `/nix` store (the default when the host has `/nix`) - symlinks pointing
    > directly into `/nix` or binaries whose dynamic dependencies all live under
    > `/nix`. A NixOS container has its own `/nix` store, so only statically linked
-   > binaries work there.
+   > binaries work there. With `--no-nix`, copy regular binaries compatible with
+   > the selected image into `.bin`; they must not reference `/nix`. The launcher
+   > uses `file` and `readelf` on the host to check them. If `.bin` itself points
+   > outside the repository, mount its target at the same path with `--extra-mount`.
 
 2. Run a specific test:
 
