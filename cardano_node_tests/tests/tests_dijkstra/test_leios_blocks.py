@@ -51,6 +51,7 @@ from cardano_node_tests.utils import configuration
 from cardano_node_tests.utils import dbsync_utils
 from cardano_node_tests.utils import helpers
 from cardano_node_tests.utils import locking
+from cardano_node_tests.utils import log_errors
 from cardano_node_tests.utils import logfiles
 from cardano_node_tests.utils import temptools
 
@@ -2848,7 +2849,7 @@ class TestLeiosQuorum:
         )
 
         # Stopping a node drops the connections the other nodes have to it
-        logfiles.add_ignore_rule(
+        log_errors.add_ignore_rule(
             files_glob="*.stdout",
             regex="MuxBearerClosed",
             ignore_file_id=cluster_manager.worker_id,

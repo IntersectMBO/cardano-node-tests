@@ -20,7 +20,7 @@ from cardano_node_tests.tests.tests_plutus import spend_raw
 from cardano_node_tests.utils import clusterlib_utils
 from cardano_node_tests.utils import dbsync_utils
 from cardano_node_tests.utils import helpers
-from cardano_node_tests.utils import logfiles
+from cardano_node_tests.utils import log_errors
 from cardano_node_tests.utils import tx_view
 from cardano_node_tests.utils.versions import VERSIONS
 
@@ -554,7 +554,7 @@ class TestLocking:
             amount=amount,
         )
 
-        logfiles.add_ignore_rule(
+        log_errors.add_ignore_rule(
             files_glob="*.stdout",
             regex="ValidationTagMismatch",
             ignore_file_id="plutus_always_fails",

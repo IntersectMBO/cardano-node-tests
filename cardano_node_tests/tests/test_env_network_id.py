@@ -14,7 +14,7 @@ from cardano_node_tests.tests import addrs_common
 from cardano_node_tests.tests import common
 from cardano_node_tests.tests import markers
 from cardano_node_tests.utils import helpers
-from cardano_node_tests.utils import logfiles
+from cardano_node_tests.utils import log_errors
 
 LOGGER = logging.getLogger(__name__)
 
@@ -280,7 +280,7 @@ class TestNegativeNetworkIdEnv:
 
     def _ignore_log_errors(self) -> None:
         """Ignore expected handshake errors in the log files."""
-        logfiles.add_ignore_rule(
+        log_errors.add_ignore_rule(
             files_glob="*.stdout",
             regex="HandshakeError.*Refused NodeToClient",
             ignore_file_id="neg_network_id_env",

@@ -27,6 +27,7 @@ from cardano_node_tests.utils import configuration
 from cardano_node_tests.utils import dbsync_utils
 from cardano_node_tests.utils import helpers
 from cardano_node_tests.utils import locking
+from cardano_node_tests.utils import log_errors
 from cardano_node_tests.utils import logfiles
 from cardano_node_tests.utils import temptools
 
@@ -360,7 +361,7 @@ class TestLeiosStorage:
 
         # Keep firehose's submission node online. This leios_fast subset restart is
         # intentional: its longer epochs allow peer reconnection after the restart.
-        logfiles.add_ignore_rule(
+        log_errors.add_ignore_rule(
             files_glob="*.stdout", regex="MuxBearerClosed", ignore_file_id=cluster_manager.worker_id
         )
         recovery = logfiles.init_searches(node_logs)
