@@ -38,7 +38,7 @@ done
 # Not part of `runner/env_leios`, because in CI it is a workflow input. Unlike
 # the values in the env file, an already exported value wins here, so the node
 # branch can be switched without touching the setup.
-export NODE_REV="${NODE_REV:-leios-prototype}"
+export NODE_REV="${NODE_REV:-leios-main}"
 
 # The default session timeout of the regression run is too short for the full
 # Leios testrun. In CI, a smaller set of tests is run instead, to fit into the

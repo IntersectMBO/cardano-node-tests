@@ -292,7 +292,7 @@ unset _node_bins
 . runner/source_tx_tool.sh
 _tx_tools=(
   "tx-centrifuge:ENABLE_TX_CENTRIFUGE:TX_CENTRIFUGE_REV:bench/leios-11.0.1"
-  "tx-firehose:ENABLE_TX_FIREHOSE:TX_FIREHOSE_REV:leios-prototype"
+  "tx-firehose:ENABLE_TX_FIREHOSE:TX_FIREHOSE_REV:leios-main"
 )
 export ENABLED_TX_TOOLS=""
 for _tx_tool_spec in "${_tx_tools[@]}"; do

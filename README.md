@@ -204,7 +204,7 @@ You can fine-tune test runs using these environment variables:
 | `NODE_REV`            | `cardano-node` version (default: `master`).              |
 | `NODE_TAR_URL`        | URL of a `cardano-node` release tarball.                 |
 | `TX_CENTRIFUGE_REV`   | `tx-centrifuge` version (default: `bench/leios-11.0.1`). |
-| `TX_FIREHOSE_REV`     | `tx-firehose` version (default: `leios-prototype`).      |
+| `TX_FIREHOSE_REV`     | `tx-firehose` version (default: `leios-main`).           |
 | `PYTEST_ARGS`         | Extra options passed to pytest.                          |
 | `TEST_THREADS`        | Number of pytest workers (default: `20`).                |
 | `MONITOR_INTERVAL`    | Resource snapshot interval in seconds (default: `60`).   |

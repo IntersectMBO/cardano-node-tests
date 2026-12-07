@@ -10,7 +10,7 @@ The setup lives in [`runner/env_leios`](https://github.com/IntersectMBO/cardano-
 
 | Variable              | Value                                  | Why                                                     |
 | --------------------- | -------------------------------------- | ------------------------------------------------------- |
-| `NODE_REV`            | `leios-prototype`                      | The node branch that has Leios.                         |
+| `NODE_REV`            | `leios-main`                           | The node branch that has Leios.                         |
 | `TESTNET_VARIANT`     | `leios_fast`                           | Starts in Dijkstra, block rate slow enough to see EBs.  |
 | `PROTOCOL_VERSION`    | `12`                                   | Dijkstra protocol version.                              |
 | `ENABLE_TX_FIREHOSE`  | `true`                                 | Tx load generator, needed to fill the mempool.          |
@@ -32,7 +32,7 @@ Inputs:
 
 | Input                       | Default            | Description                                            |
 | --------------------------- | ------------------ | ------------------------------------------------------ |
-| `node_rev`                  | `leios-prototype`  | `cardano-node` revision.                               |
+| `node_rev`                  | `leios-main`       | `cardano-node` revision.                               |
 | `cli_rev`                   | (empty)            | `cardano-cli` revision, optional.                      |
 | `allow_unstable_error_msgs` | `false`            | Let tests pass with unstable error messages.           |
 
