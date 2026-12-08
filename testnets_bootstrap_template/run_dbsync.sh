@@ -1,5 +1,4 @@
-#! /usr/bin/env -S nix develop --accept-flake-config github:IntersectMBO/cardano-node-tests#postgres --no-write-lock-file -c bash
-# shellcheck shell=bash
+#!/usr/bin/env bash
 
 # Optional env vars:
 #   DBSYNC_ALLOW_PRIVATE_OFFCHAIN_URLS - if truthy, start db-sync with

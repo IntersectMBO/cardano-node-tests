@@ -10,10 +10,12 @@ Configuration
 * Replace the empty placeholder files in this directory with the downloaded files, preserving the original file names.
 * Ensure that `config-relay1.json` references the correct genesis file names (these typically differ from the downloaded names).
 
-Nix Shell
----------
+Prerequisites
+-------------
 
-All commands below assume you are running inside the DevOps Nix shell.
+Use the DevOps Nix shell, or put prebuilt Cardano binaries and PostgreSQL
+tools on `PATH`. Without Nix, use `PG_INITDB_LOCALE=C.UTF-8 scripts/postgres-start.sh`
+in place of `scripts/postgres-start-nix.sh` in the examples below.
 
 Faucet
 ------

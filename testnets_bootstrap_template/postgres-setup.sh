@@ -1,7 +1,18 @@
-#! /usr/bin/env -S nix develop --accept-flake-config github:IntersectMBO/cardano-node-tests#postgres -i -k CARDANO_NODE_SOCKET_PATH -k PGHOST -k PGPORT -k PGUSER --no-write-lock-file -c bash
-# shellcheck shell=bash
+#!/usr/bin/env bash
 
 set -euo pipefail
+
+if ! type -P createdb dropdb >/dev/null; then
+  # Try the Nix shell once, even if it still lacks the client tools.
+  if [ "${_BOOTSTRAP_POSTGRES_NIX:-}" != 1 ] && type -P nix >/dev/null; then
+    export _BOOTSTRAP_POSTGRES_NIX=1
+    exec nix develop --accept-flake-config github:IntersectMBO/cardano-node-tests#postgres \
+      -i -k _BOOTSTRAP_POSTGRES_NIX -k CARDANO_NODE_SOCKET_PATH -k PGHOST -k PGPORT -k PGUSER \
+      --no-write-lock-file -c bash "$0" "$@"
+  fi
+  echo "Error: database setup requires createdb and dropdb on PATH." >&2
+  exit 1
+fi
 
 socket_path="$(readlink -m "$CARDANO_NODE_SOCKET_PATH")"
 state_cluster="${socket_path%/*}"

@@ -24,7 +24,7 @@
               nativeBuildInputs = with pkgs; [ bash coreutils curl git gnugrep gnumake gnutar jq procps util-linux xz ];
             };
             postgres = pkgs.mkShell {
-              nativeBuildInputs = with pkgs; [ glibcLocales postgresql lsof procps ];
+              nativeBuildInputs = with pkgs; [ glibcLocales postgresql procps ];
             };
             testenv = pkgs.mkShell {
               nativeBuildInputs = base.nativeBuildInputs ++ postgres.nativeBuildInputs ++ [
