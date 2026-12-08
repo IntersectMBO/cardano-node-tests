@@ -6,7 +6,7 @@ on:
       node_rev:
         description: "cardano-node revision"
         required: true
-        default: leios-prototype
+        default: leios-main
       cli_rev:
         description: "cardano-cli revision (optional)"
         default: ""
@@ -26,7 +26,7 @@ jobs:
       # Defaulted here as well, because `required: true` is enforced only by the
       # dispatch form - an API or `gh workflow run` dispatch can still pass an
       # empty value, which `regression.sh` would turn into `master`.
-      node_rev: ${{ inputs.node_rev || 'leios-prototype' }}
+      node_rev: ${{ inputs.node_rev || 'leios-main' }}
       cli_rev: ${{ inputs.cli_rev }}
       cluster_era: dijkstra 12
       allow_unstable_error_msgs: ${{ inputs.allow_unstable_error_msgs }}
