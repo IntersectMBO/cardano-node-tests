@@ -6,6 +6,7 @@ from cardano_clusterlib import clusterlib
 from cardano_node_tests.tests import plutus_common
 from cardano_node_tests.utils import clusterlib_utils
 from cardano_node_tests.utils import dbsync_utils
+from cardano_node_tests.utils import submit_utils
 from cardano_node_tests.utils import tx_view
 from cardano_node_tests.utils.versions import VERSIONS
 
@@ -182,7 +183,7 @@ def _build_reference_txin(
     payment_addr: clusterlib.AddressRecord,
     dst_addr: clusterlib.AddressRecord | None = None,
 ) -> list[clusterlib.UTXOData]:
-    """Create a basic txin to use as readonly reference input.
+    """Create and confirm a basic txin to use as a read-only reference input.
 
     Uses `cardano-cli transaction build` command for building the transaction.
     """
@@ -190,14 +191,14 @@ def _build_reference_txin(
 
     dst_addr = dst_addr or cluster.g_address.gen_payment_addr_and_keys(name=temp_template)
 
-    txouts = [clusterlib.TxOut(address=dst_addr.address, amount=amount)]
+    txout = clusterlib.TxOut(address=dst_addr.address, amount=amount)
     tx_files = clusterlib.TxFiles(signing_key_files=[payment_addr.skey_file])
 
     tx_output = cluster.g_transaction.build_tx(
         src_address=payment_addr.address,
         tx_name=temp_template,
         tx_files=tx_files,
-        txouts=txouts,
+        txouts=[txout],
         fee_buffer=1_000_000,
     )
     tx_signed = cluster.g_transaction.sign_tx(
@@ -205,12 +206,11 @@ def _build_reference_txin(
         signing_key_files=tx_files.signing_key_files,
         tx_name=temp_template,
     )
-    cluster.g_transaction.submit_tx(tx_file=tx_signed, txins=tx_output.txins)
-
-    out_utxos = cluster.g_query.get_utxo(tx_raw_output=tx_output)
-    utxo_ix_offset = clusterlib_utils.get_utxo_ix_offset(utxos=out_utxos, txouts=tx_output.txouts)
-
-    reference_txin = clusterlib.filter_utxos(utxos=out_utxos, utxo_ix=utxo_ix_offset)
-    assert reference_txin, "UTxO not created"
-
-    return reference_txin
+    out_utxos = submit_utils.submit_tx_with_output(
+        cluster_obj=cluster, tx_file=tx_signed, tx_raw_output=tx_output
+    )
+    reference_txins = clusterlib.filter_utxos(
+        utxos=out_utxos, address=txout.address, amount=txout.amount, coin=txout.coin
+    )
+    assert reference_txins, "Reference output not found"
+    return reference_txins[:1]

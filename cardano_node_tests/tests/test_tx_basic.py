@@ -366,16 +366,15 @@ class TestBasicTransactions:
             tx_body_file=tx_output.out_file
         ) == cluster.g_transaction.get_txid(tx_file=tx_signed), "Signing changed the transaction ID"
 
-        submit_utils.submit_tx(
+        out_utxos = submit_utils.submit_tx_with_output(
             submit_method=submit_method,
             cluster_obj=cluster,
             tx_file=tx_signed,
-            txins=tx_output.txins,
+            tx_raw_output=tx_output,
         )
 
         clusterlib_utils.check_txins_spent(cluster_obj=cluster, txins=tx_output.txins)
 
-        out_utxos = cluster.g_query.get_utxo(tx_raw_output=tx_output)
         assert not clusterlib.filter_utxos(utxos=out_utxos, address=src_address), (
             f"Unexpected change UTxO created on source address `{src_address}`"
         )
@@ -441,14 +440,13 @@ class TestBasicTransactions:
             "Signing changed the transaction ID"
         )
 
-        submit_utils.submit_tx(
+        out_utxos = submit_utils.submit_tx_with_output(
             submit_method=submit_method,
             cluster_obj=cluster,
             tx_file=out_file_signed,
-            txins=tx_raw_output.txins,
+            tx_raw_output=tx_raw_output,
         )
 
-        out_utxos = cluster.g_query.get_utxo(tx_raw_output=tx_raw_output)
         assert not clusterlib.filter_utxos(utxos=out_utxos, address=src_address), (
             f"Incorrect balance for source address `{src_address}`"
         )
@@ -778,14 +776,13 @@ class TestBasicTransactions:
         ) == cluster.g_transaction.get_txid(tx_file=tx_signed), "Signing changed the transaction ID"
 
         # It should be possible to submit a transaction with extra signing key
-        submit_utils.submit_tx(
+        out_utxos = submit_utils.submit_tx_with_output(
             submit_method=submit_method,
             cluster_obj=cluster,
             tx_file=tx_signed,
-            txins=tx_raw_output.txins,
+            tx_raw_output=tx_raw_output,
         )
 
-        out_utxos = cluster.g_query.get_utxo(tx_raw_output=tx_raw_output)
         assert (
             clusterlib.filter_utxos(utxos=out_utxos, address=src_address)[0].amount
             == clusterlib.calculate_utxos_balance(tx_raw_output.txins) - tx_raw_output.fee - amount
@@ -852,14 +849,13 @@ class TestBasicTransactions:
         ) == cluster.g_transaction.get_txid(tx_file=tx_signed), "Signing changed the transaction ID"
 
         # It should be possible to submit a transaction with duplicate signing key
-        submit_utils.submit_tx(
+        out_utxos = submit_utils.submit_tx_with_output(
             submit_method=submit_method,
             cluster_obj=cluster,
             tx_file=tx_signed,
-            txins=tx_raw_output.txins,
+            tx_raw_output=tx_raw_output,
         )
 
-        out_utxos = cluster.g_query.get_utxo(tx_raw_output=tx_raw_output)
         assert (
             clusterlib.filter_utxos(utxos=out_utxos, address=src_address)[0].amount
             == clusterlib.calculate_utxos_balance(tx_raw_output.txins) - tx_raw_output.fee - amount
@@ -1092,14 +1088,13 @@ class TestBasicTransactions:
             signing_key_files=[payment_addrs[0].skey_file],
         )
 
-        submit_utils.submit_tx(
+        out_utxos = submit_utils.submit_tx_with_output(
             submit_method=submit_method,
             cluster_obj=cluster,
             tx_file=tx_signed_file,
-            txins=tx_raw_output.txins,
+            tx_raw_output=tx_raw_output,
         )
 
-        out_utxos = cluster.g_query.get_utxo(tx_raw_output=tx_raw_output)
         assert (
             clusterlib.filter_utxos(utxos=out_utxos, address=src_address)[0].amount
             == clusterlib.calculate_utxos_balance(tx_raw_output.txins) - tx_raw_output.fee
@@ -1167,14 +1162,13 @@ class TestBasicTransactions:
             signing_key_files=[payment_addrs[0].skey_file],
         )
 
-        submit_utils.submit_tx(
+        out_utxos = submit_utils.submit_tx_with_output(
             submit_method=submit_method,
             cluster_obj=cluster,
             tx_file=tx_signed_file,
-            txins=tx_raw_output.txins,
+            tx_raw_output=tx_raw_output,
         )
 
-        out_utxos = cluster.g_query.get_utxo(tx_raw_output=tx_raw_output)
         assert (
             clusterlib.filter_utxos(utxos=out_utxos, address=src_address)[0].amount
             == clusterlib.calculate_utxos_balance(tx_raw_output.txins) - tx_raw_output.fee
@@ -1587,6 +1581,7 @@ class TestMultiInOut:
             build_method=build_method,
             txouts=fund_dst,
             tx_files=fund_tx_files,
+            confirm_outputs=True,
         )
 
         for i, r in enumerate(from_addr_recs):
@@ -1615,6 +1610,7 @@ class TestMultiInOut:
             txins=txins,
             txouts=txouts,
             tx_files=tx_files,
+            confirm_outputs=True,
         )
 
         # Check balances
@@ -1977,14 +1973,13 @@ class TestIncrementalSigning:
             tx_name=f"{temp_template}_from_final",
         )
 
-        submit_utils.submit_tx(
+        out_utxos = submit_utils.submit_tx_with_output(
             submit_method=submit_method,
             cluster_obj=cluster,
             tx_file=tx_signed,
-            txins=tx_output.txins,
+            tx_raw_output=tx_output,
         )
 
-        out_utxos = cluster.g_query.get_utxo(tx_raw_output=tx_output)
         assert (
             clusterlib.filter_utxos(utxos=out_utxos, address=src_addr.address)[0].amount
             == clusterlib.calculate_utxos_balance(tx_output.txins) - tx_output.fee - amount

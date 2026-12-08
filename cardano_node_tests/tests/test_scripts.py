@@ -56,8 +56,12 @@ def multisig_tx(
     invalid_before: int | None = None,
     submit_method: str = submit_utils.SubmitMethods.CLI,
     build_method: str = clusterlib_utils.BuildMethods.BUILD_RAW,
+    confirm_outputs: bool = True,
 ) -> clusterlib.TxRawOutput:
-    """Build and submit multisig transaction."""
+    """Build and submit a multisig transaction.
+
+    Set `confirm_outputs=False` when testing a submission rejection.
+    """
     if bool(multisig_script) != bool(script_utxos):
         err = "Both `multisig_script` and `script_utxos` must be provided"
         raise ValueError(err)
@@ -152,15 +156,23 @@ def multisig_tx(
     )
 
     # Submit signed TX
-    submit_utils.submit_tx(
-        submit_method=submit_method,
-        cluster_obj=cluster_obj,
-        tx_file=tx_witnessed_file,
-        txins=tx_output.txins or script_utxos,
-    )
+    if confirm_outputs:
+        out_utxos = submit_utils.submit_tx_with_output(
+            submit_method=submit_method,
+            cluster_obj=cluster_obj,
+            tx_file=tx_witnessed_file,
+            tx_raw_output=tx_output,
+        )
+    else:
+        submit_utils.submit_tx(
+            submit_method=submit_method,
+            cluster_obj=cluster_obj,
+            tx_file=tx_witnessed_file,
+            txins=tx_output.txins or script_utxos,
+        )
+        out_utxos = cluster_obj.g_query.get_utxo(tx_raw_output=tx_output)
 
     # Check final balances
-    out_utxos = cluster_obj.g_query.get_utxo(tx_raw_output=tx_output)
     src_out_utxos = clusterlib.filter_utxos(utxos=out_utxos, address=payment_address)
     dst_out_utxos = clusterlib.filter_utxos(utxos=out_utxos, address=dst_address)
     assert (
@@ -948,6 +960,7 @@ class TestNegative:
                 payment_skey_files=payment_skey_files[:-1],
                 multisig_script=multisig_script,
                 script_utxos=script_utxos,
+                confirm_outputs=False,
             )
         exc_value = str(excinfo.value)
         with common.allow_unstable_error_messages():
@@ -1006,6 +1019,7 @@ class TestNegative:
                 payment_skey_files=[payment_skey_files[0], payment_skey_files[-1]],
                 multisig_script=multisig_script,
                 script_utxos=script_utxos,
+                confirm_outputs=False,
             )
         exc_value = str(excinfo.value)
         with common.allow_unstable_error_messages():
@@ -1072,6 +1086,7 @@ class TestNegative:
                     ],
                     multisig_script=multisig_script,
                     script_utxos=script_utxos,
+                    confirm_outputs=False,
                 )
             exc_value = str(excinfo.value)
             with common.allow_unstable_error_messages():
@@ -1467,6 +1482,7 @@ class TestTimeLocking:
                 invalid_before=None,  # missing required validity interval for "after"
                 invalid_hereafter=None,  # missing required validity interval for "before"
                 build_method=build_method,
+                confirm_outputs=False,
             )
         exc_value = str(excinfo.value)
         with common.allow_unstable_error_messages():
@@ -1528,6 +1544,7 @@ class TestTimeLocking:
                 invalid_before=-2,
                 invalid_hereafter=-1,
                 build_method=build_method,
+                confirm_outputs=False,
             )
         exc_value = str(excinfo.value)
 
@@ -1602,6 +1619,7 @@ class TestTimeLocking:
                 invalid_before=1,
                 invalid_hereafter=before_slot - slot_no,
                 build_method=build_method,
+                confirm_outputs=False,
             )
         exc_value = str(excinfo.value)
         with common.allow_unstable_error_messages():
@@ -1621,6 +1639,7 @@ class TestTimeLocking:
                 invalid_before=1,
                 invalid_hereafter=before_slot + slot_no,
                 build_method=build_method,
+                confirm_outputs=False,
             )
         exc_value = str(excinfo.value)
         with common.allow_unstable_error_messages():
@@ -1679,6 +1698,7 @@ class TestTimeLocking:
                 invalid_before=1,
                 invalid_hereafter=before_slot + slot_no,
                 build_method=build_method,
+                confirm_outputs=False,
             )
         exc_value = str(excinfo.value)
         with common.allow_unstable_error_messages():
@@ -1739,6 +1759,7 @@ class TestTimeLocking:
                 invalid_before=after_slot + slot_no,
                 invalid_hereafter=after_slot + slot_no + 100,
                 build_method=build_method,
+                confirm_outputs=False,
             )
         exc_value = str(excinfo.value)
         with common.allow_unstable_error_messages():
@@ -1758,6 +1779,7 @@ class TestTimeLocking:
                 invalid_before=slot_no,
                 invalid_hereafter=after_slot,
                 build_method=build_method,
+                confirm_outputs=False,
             )
         exc_value = str(excinfo.value)
         with common.allow_unstable_error_messages():
@@ -1819,6 +1841,7 @@ class TestTimeLocking:
                 invalid_before=1,
                 invalid_hereafter=after_slot - slot_no,
                 build_method=build_method,
+                confirm_outputs=False,
             )
         exc_value = str(excinfo.value)
         with common.allow_unstable_error_messages():
@@ -2254,15 +2277,14 @@ class TestIncrementalSigning:
                 )
 
         assert tx_signed is not None  # For type checking
-        submit_utils.submit_tx(
+        out_utxos = submit_utils.submit_tx_with_output(
             submit_method=submit_method,
             cluster_obj=cluster,
             tx_file=tx_signed,
-            txins=tx_out_from.txins,
+            tx_raw_output=tx_out_from,
         )
 
         # Check final balances
-        out_utxos = cluster.g_query.get_utxo(tx_raw_output=tx_out_from)
         src_out_utxos = clusterlib.filter_utxos(utxos=out_utxos, address=src_addr.address)
         dst_out_utxos = clusterlib.filter_utxos(utxos=out_utxos, address=dst_addr.address)
         assert (
@@ -3129,6 +3151,7 @@ class TestNested:
                 invalid_hereafter=invalid_hereafter,
                 submit_method=submit_method,
                 build_method=build_method,
+                confirm_outputs=False,
             )
         exc_value = str(excinfo.value)
         with common.allow_unstable_error_messages():
@@ -3218,6 +3241,7 @@ class TestCompatibility:
                 invalid_before=100,
                 invalid_hereafter=150,
                 submit_method=submit_method,
+                confirm_outputs=False,
             )
         exc_value = str(excinfo.value)
         with common.allow_unstable_error_messages():

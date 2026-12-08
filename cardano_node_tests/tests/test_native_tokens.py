@@ -692,14 +692,14 @@ class TestMinting:
         )
 
         # Submit signed transaction
-        submit_utils.submit_tx(
+        out_utxos = submit_utils.submit_tx_with_output(
             submit_method=submit_method,
             cluster_obj=cluster,
             tx_file=out_file_signed,
-            txins=tx_output.txins,
+            tx_raw_output=tx_output,
         )
 
-        token_utxo = cluster.g_query.get_utxo(tx_raw_output=tx_output, coins=[token])
+        token_utxo = clusterlib.filter_utxos(utxos=out_utxos, coin=token)
         assert token_utxo and token_utxo[0].amount == 1, "The token was not minted"
 
         # Check expected fees
