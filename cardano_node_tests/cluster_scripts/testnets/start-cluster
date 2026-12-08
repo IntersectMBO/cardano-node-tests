@@ -98,10 +98,56 @@ tn_setup_state_cluster() {
     '.hasEKG = ($ekg|tonumber) | .hasPrometheus[1] = ($prometheus|tonumber)' \
     "${TESTNET_CONF_DIR}/config-relay1.json" > "${STATE_CLUSTER}/config-relay1.json"
   chmod u+w "${STATE_CLUSTER}"/config-*.json
-
-  # Copy node database
-  cp -r "${TESTNET_DIR}/relay1-db" "${STATE_CLUSTER}/db-relay1"
 }
+
+tn_setup_dbsync() (
+  if [ -z "${DBSYNC_SCHEMA_DIR:-}" ]; then
+    return 0
+  fi
+
+  local dump="${TESTNET_DIR}/dbsync.dump"
+  local pgpass="${TESTNET_DIR}/pgpass"
+  local database="dbsync${INSTANCE_NUM}"
+  local port="${PGPORT:-5432}"
+  local prefix="localhost:${port}:${database}:postgres:"
+  local entry=""
+
+  if ! command -v cardano-db-sync >/dev/null || ! type -P createdb dropdb pg_restore psql >/dev/null; then
+    echo "Error: public-testnet db-sync requires cardano-db-sync, createdb, dropdb, pg_restore, and psql on PATH." >&2
+    exit 1
+  fi
+  if [ ! -s "$dump" ] || [ ! -s "$pgpass" ]; then
+    echo "Error: '$TESTNET_DIR' must contain dbsync.dump and pgpass. See testnets_bootstrap_template/README.md." >&2
+    exit 1
+  fi
+
+  # db-sync takes its connection settings from the first line of pgpass.
+  install -m 0600 "$pgpass" "$STATE_CLUSTER/pgpass"
+  IFS= read -r entry < "$STATE_CLUSTER/pgpass" || :
+  if [[ "$entry" != "$prefix"* || "${entry#"$prefix"}" == *:* ]]; then
+    echo "Error: the first line of '$pgpass' must specify localhost, port $port, database $database, and user postgres." >&2
+    exit 1
+  fi
+  cp "${TESTNET_CONF_DIR}/dbsync-config.yaml" "$STATE_CLUSTER"
+  cp -r "${TESTNET_DIR}/db-sync" "$STATE_CLUSTER/db-sync"
+  cp "${SCRIPT_DIR}/run-cardano-dbsync" "$STATE_CLUSTER"
+
+  # Use the runner's private Unix socket for database replacement, including
+  # on a cluster startup retry. Never run these commands against a TCP server.
+  unset PGHOSTADDR PGSERVICE
+  export PGHOST=localhost PGPORT="$port" PGUSER=postgres PGCONNECT_TIMEOUT=5
+  local -a admin_args=(--host="${STATE_CLUSTER%/*}/postgres" --no-password)
+  echo "Restoring $database from '$dump'"
+  dropdb "${admin_args[@]}" --maintenance-db=postgres --if-exists "$database"
+  createdb "${admin_args[@]}" --maintenance-db=postgres --template=template0 --encoding=UTF8 "$database"
+  pg_restore "${admin_args[@]}" --exit-on-error --no-owner --no-acl --no-tablespaces --dbname="$database" "$dump"
+
+  # Check the restored database over the same connection used by db-sync.
+  if ! "${SCRIPT_DIR}/dbsync_block_no.sh" >/dev/null; then
+    echo "Error: cannot query the restored db-sync database at localhost:$port/$database." >&2
+    exit 1
+  fi
+)
 
 tn_configure_supervisor() {
   cat > "${STATE_CLUSTER}/supervisor.conf" <<EoF
@@ -120,13 +166,6 @@ EoF
 
   # Enable db-sync service
   if [ -n "${DBSYNC_SCHEMA_DIR:-}" ]; then
-    command -v cardano-db-sync > /dev/null 2>&1 || \
-      { echo "The \`cardano-db-sync\` binary not found, line $LINENO in ${BASH_SOURCE[0]}" >&2; exit 1; }
-
-    cp "${TESTNET_CONF_DIR}/dbsync-config.yaml" "$STATE_CLUSTER"
-    cp -r "${TESTNET_DIR}/db-sync" "${STATE_CLUSTER}/db-sync"
-    cp "${SCRIPT_DIR}/run-cardano-dbsync" "$STATE_CLUSTER"
-
     cat >> "${STATE_CLUSTER}/supervisor.conf" <<EoF
 
 [program:dbsync]
@@ -253,6 +292,8 @@ tn_log_faucet_balance() {
 main() {
   tn_initialize_globals "$@"
   tn_setup_state_cluster
+  tn_setup_dbsync
+  cp -r "${TESTNET_DIR}/relay1-db" "${STATE_CLUSTER}/db-relay1"
   tn_configure_supervisor
   create_cluster_scripts
   tn_start_node

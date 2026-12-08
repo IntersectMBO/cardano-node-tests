@@ -1,8 +1,18 @@
 #!/bin/bash
 
 stop_postgres() {
-  stop_postgres_instance "$WORKDIR/postgres" || return 1
-  rm -f "$WORKDIR/postgres/postgres.pid"
+  local pg_dir="${WORKDIR:?}/postgres"
+  stop_postgres_instance "$pg_dir" || return 1
+  rm -f "$pg_dir/postgres.pid" || return 1
+
+  # Discard the public-testnet copy so a container run leaves no data owned
+  # by its PostgreSQL user in the bind-mounted workdir.
+  if [ "${1:-}" = "--discard" ] && [ -d "$pg_dir" ]; then
+    if [ -f "$pg_dir/postgres.log" ]; then
+      mv "$pg_dir/postgres.log" "$WORKDIR/postgres.log" || return 1
+    fi
+    rm -rf "$pg_dir"
+  fi
 }
 
 _dbsync_tarball_is_available() {
@@ -184,25 +194,19 @@ dbsync_setup() {
 _setup_postgres_user() {
   # In containers the runner runs as root, but PostgreSQL requires an unprivileged user.
   if ! id -u postgres >/dev/null 2>&1; then
-    useradd -m -s /bin/sh postgres || return 1
+    useradd -M -U postgres || return 1
   fi
 
   mkdir -p "$WORKDIR/postgres" || return 1
-  chown postgres:postgres "$WORKDIR/postgres" || return 1
+  chown postgres: "$WORKDIR/postgres" || return 1
 }
 
 _dbsync_start_postgres_nix() {
   if [ "$UID" -eq 0 ]; then
     _setup_postgres_user || return 1
-    # Use `env` because REPODIR may be readonly in the caller.
-    # shellcheck disable=SC2016
-    env REPODIR="$REPODIR" WORKDIR="$WORKDIR" SU="$(command -v su)" nix develop \
-      --accept-flake-config .#postgres -i -k PGHOST -k PGPORT -k PGUSER -k REPODIR -k WORKDIR -k SU --command bash -c '
-      "$SU" postgres -c "PATH=\"$PATH\" \"$REPODIR/scripts/postgres-start.sh\" \"$WORKDIR/postgres\" -k"
-    ' || {
-      echo "Failed to start postgres as postgres user" >&2
-      return 1
-    }
+    nix develop --accept-flake-config .#postgres -i -k PGHOST -k PGPORT -k PGUSER -k PG_INITDB_LOCALE -c \
+      "$(type -P setpriv)" --reuid=postgres --regid="$(id -g postgres)" --init-groups \
+      "$REPODIR/scripts/postgres-start.sh" "$WORKDIR/postgres" -k
   else
     ./scripts/postgres-start-nix.sh "$WORKDIR/postgres" -k
   fi
@@ -214,8 +218,6 @@ _dbsync_start_postgres_system() {
     return 1
   fi
 
-  # Use a UTF-8 locale available in minimal images without extra locale data.
-  local -x PG_INITDB_LOCALE=C.UTF-8
   if [ "$UID" -eq 0 ]; then
     _setup_postgres_user || return 1
     runuser -u postgres -- env "PATH=$PATH" ./scripts/postgres-start.sh "$WORKDIR/postgres" -k
@@ -228,7 +230,13 @@ _dbsync_start_postgres_system() {
 start_postgres() {
   : "${WORKDIR:?"WORKDIR must be set to a writable directory"}"
   : "${REPODIR:?"REPODIR must be set to the root of the cardano-node-tests repository"}"
-  export PGHOST=localhost PGUSER=postgres PGPORT=5432
+  export PGHOST=localhost PGUSER=postgres
+  if [ -n "${BOOTSTRAP_DIR:-}" ]; then
+    export PGPORT="${PGPORT:-5432}"
+    unset PGHOSTADDR PGSERVICE
+  else
+    export PGPORT=5432
+  fi
 
   (
     cd "$REPODIR" || return 1
