@@ -1,26 +1,8 @@
 #!/bin/bash
 
 stop_postgres() {
-  echo "Stopping postgres"
-
-  local psql_pid_file="$WORKDIR/postgres/postgres.pid"
-  if [ ! -f "$psql_pid_file" ]; then
-    return 0
-  fi
-
-  local psql_pid
-  psql_pid="$(<"$psql_pid_file")"
-  for _ in {1..5}; do
-    if ! kill "$psql_pid" 2>/dev/null; then
-      break
-    fi
-    sleep 1
-    if [ ! -f "$psql_pid_file" ]; then
-      break
-    fi
-  done
-
-  rm -f "$psql_pid_file"
+  stop_postgres_instance "$WORKDIR/postgres" || return 1
+  rm -f "$WORKDIR/postgres/postgres.pid"
 }
 
 _dbsync_tarball_is_available() {
@@ -199,6 +181,49 @@ dbsync_setup() {
   fi
 }
 
+_setup_postgres_user() {
+  # In containers the runner runs as root, but PostgreSQL requires an unprivileged user.
+  if ! id -u postgres >/dev/null 2>&1; then
+    useradd -m -s /bin/sh postgres || return 1
+  fi
+
+  mkdir -p "$WORKDIR/postgres" || return 1
+  chown postgres:postgres "$WORKDIR/postgres" || return 1
+}
+
+_dbsync_start_postgres_nix() {
+  if [ "$UID" -eq 0 ]; then
+    _setup_postgres_user || return 1
+    # Use `env` because REPODIR may be readonly in the caller.
+    # shellcheck disable=SC2016
+    env REPODIR="$REPODIR" WORKDIR="$WORKDIR" SU="$(command -v su)" nix develop \
+      --accept-flake-config .#postgres -i -k PGHOST -k PGPORT -k PGUSER -k REPODIR -k WORKDIR -k SU --command bash -c '
+      "$SU" postgres -c "PATH=\"$PATH\" \"$REPODIR/scripts/postgres-start.sh\" \"$WORKDIR/postgres\" -k"
+    ' || {
+      echo "Failed to start postgres as postgres user" >&2
+      return 1
+    }
+  else
+    ./scripts/postgres-start-nix.sh "$WORKDIR/postgres" -k
+  fi
+}
+
+_dbsync_start_postgres_system() {
+  if ! type -P initdb postgres psql >/dev/null; then
+    echo "PostgreSQL server and client tools (initdb, postgres, psql) must be on PATH when Nix is unavailable." >&2
+    return 1
+  fi
+
+  # Use a UTF-8 locale available in minimal images without extra locale data.
+  local -x PG_INITDB_LOCALE=C.UTF-8
+  if [ "$UID" -eq 0 ]; then
+    _setup_postgres_user || return 1
+    runuser -u postgres -- env "PATH=$PATH" ./scripts/postgres-start.sh "$WORKDIR/postgres" -k
+  else
+    ./scripts/postgres-start.sh "$WORKDIR/postgres" -k
+  fi
+}
+
 # Export the connection settings for the runner and start its PostgreSQL instance.
 start_postgres() {
   : "${WORKDIR:?"WORKDIR must be set to a writable directory"}"
@@ -207,25 +232,15 @@ start_postgres() {
 
   (
     cd "$REPODIR" || return 1
-    if [ "$UID" -eq 0 ]; then
-      # In containers the runner runs as root, but PostgreSQL requires an unprivileged user.
-      if ! id -u postgres >/dev/null 2>&1; then
-        useradd -m -s /bin/sh postgres || return 1
-      fi
-
-      mkdir -p "$WORKDIR/postgres" || return 1
-      chown postgres:postgres "$WORKDIR/postgres" || return 1
-      # Use `env` because REPODIR may be readonly in the caller.
-      # shellcheck disable=SC2016
-      env REPODIR="$REPODIR" WORKDIR="$WORKDIR" SU="$(command -v su)" nix develop \
-        --accept-flake-config .#postgres -i -k PGHOST -k PGPORT -k PGUSER -k REPODIR -k WORKDIR -k SU --command bash -c '
-        "$SU" postgres -c "PATH=\"$PATH\" \"$REPODIR/scripts/postgres-start.sh\" \"$WORKDIR/postgres\" -k"
-      ' || {
-        echo "Failed to start postgres as postgres user" >&2
-        return 1
-      }
+    # Close the inherited lock FD so PostgreSQL cannot keep the lock held.
+    if [ -n "${lock_fd:-}" ]; then
+      exec {lock_fd}>&-
+    fi
+    # Look for the executable: the regression runner defines a fallback nix function.
+    if type -P nix >/dev/null; then
+      _dbsync_start_postgres_nix
     else
-      ./scripts/postgres-start-nix.sh "$WORKDIR/postgres" -k
+      _dbsync_start_postgres_system
     fi
   )
 }

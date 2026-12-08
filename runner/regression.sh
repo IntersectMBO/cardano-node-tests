@@ -34,7 +34,7 @@ else
   # required binary has not been supplied.
   nix() {
     echo "Error: 'nix $1' was requested, but Nix is not on PATH." >&2
-    echo "Install Nix or supply prebuilt binaries via NODE_TAR_URL or .bin." >&2
+    echo "Install Nix or supply prebuilt binaries via .bin, NODE_TAR_URL or DBSYNC_TAR_URL." >&2
     return 127
   }
 fi
@@ -130,10 +130,6 @@ fi
 unset _bin_usable _bin_ignored _bin_dangerous _f
 
 if ! "$use_nix"; then
-  if [ -n "${DBSYNC_REV:-}" ] && [ "$DBSYNC_REV" != none ]; then
-    echo "Error: the PostgreSQL setup for DBSYNC_REV requires Nix on PATH." >&2
-    exit 3
-  fi
   assert_cmds_available curl jq python3 uv xz || exit 3
 fi
 
@@ -144,9 +140,12 @@ acquire_workdir_lock "$WORKDIR" lock_fd || exit 1
 
 # shellcheck disable=SC1091
 . runner/stop_cluster_instances.sh
+# shellcheck disable=SC1091
+. runner/source_dbsync.sh
 
-# stop all running cluster instances
+# Stop services left over from an interrupted run before removing their state.
 stop_instances "$WORKDIR"
+stop_postgres || exit 1
 
 # create clean workdir
 rm -rf "${WORKDIR:?}"
@@ -331,11 +330,12 @@ case "${DBSYNC_REV:-}" in
     unset DBSYNC_REV
     ;;
   * )
-    # shellcheck disable=SC1091
-    . runner/source_dbsync.sh
     export TEST_THREADS="${TEST_THREADS:-15}" CLUSTERS_COUNT="${CLUSTERS_COUNT:-4}"
     dbsync_setup
-    start_postgres
+    # Public testnets reuse the PostgreSQL instance prepared during bootstrap.
+    if [ -z "${BOOTSTRAP_DIR:-}" ]; then
+      start_postgres
+    fi
     ;;
 esac
 
@@ -351,9 +351,7 @@ _cleanup() {
   stop_instances "$WORKDIR"
 
   # stop postgres if running
-  if command -v stop_postgres >/dev/null 2>&1; then
-    stop_postgres || :
-  fi
+  stop_postgres || :
 }
 
 # shellcheck disable=SC2329

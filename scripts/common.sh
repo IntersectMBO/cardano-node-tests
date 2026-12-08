@@ -128,6 +128,72 @@ acquire_workdir_lock() {
   fi
 }
 
+# Namespace inode numbers can repeat across boots or hosts.
+postgres_pid_namespace() {
+  local boot_id pid_namespace
+  IFS= read -r boot_id < /proc/sys/kernel/random/boot_id || return 1
+  pid_namespace="$(readlink /proc/self/ns/pid)" || return 1
+  printf '%s %s\n' "$boot_id" "$pid_namespace"
+}
+
+# A missing or reused PID only tells us it is safe to clean up in the
+# namespace where PostgreSQL started.
+check_postgres_pid_namespace() {
+  local pg_dir="$1" current_namespace saved_namespace
+  [ -f "$pg_dir/data/postmaster.pid" ] || return 0
+
+  if ! current_namespace="$(postgres_pid_namespace)" ||
+      ! saved_namespace="$(cat "$pg_dir/pid-namespace" 2>/dev/null)" ||
+      [ "$current_namespace" != "$saved_namespace" ]; then
+    echo "Error: cannot verify the PID namespace for PostgreSQL in '$pg_dir/data'." >&2
+    echo "Stop PostgreSQL in its original environment before retrying." >&2
+    return 1
+  fi
+}
+
+# Stop only a server whose PID namespace, postmaster PID and command line match.
+stop_postgres_instance() {
+  local pg_dir data_dir pid_file pid cmdline
+  pg_dir="$(readlink -m "$1")" || return 1
+  data_dir="$pg_dir/data"
+  pid_file="$data_dir/postmaster.pid"
+  [ -f "$pid_file" ] || return 0
+  check_postgres_pid_namespace "$pg_dir" || return 1
+
+  if ! IFS= read -r pid < "$pid_file" || [[ ! "$pid" =~ ^[1-9][0-9]*$ ]]; then
+    echo "Error: could not read a valid PostgreSQL PID from '$pid_file'." >&2
+    return 1
+  fi
+  if ! cmdline="$(ps -ww -o args= -p "$pid")"; then
+    kill -0 "$pid" 2>/dev/null || return 0
+    echo "Error: could not inspect process $pid from '$pid_file'." >&2
+    return 1
+  fi
+  case "${cmdline%% *}" in
+    postgres|*/postgres) ;;
+    *) return 0 ;; # The PID was reused by another process.
+  esac
+  case "${cmdline#* }" in
+    "-D $data_dir"|"-D $data_dir -k $pg_dir") ;;
+    *)
+      echo "Error: PostgreSQL PID $pid does not match '$data_dir'; refusing to stop it." >&2
+      return 1
+      ;;
+  esac
+
+  echo "Stopping PostgreSQL in '$data_dir'"
+  # PostgreSQL treats SIGINT as a fast, clean shutdown.
+  kill -INT "$pid" || return 1
+  for _ in {1..10}; do
+    if [ ! -f "$pid_file" ] || ! kill -0 "$pid" 2>/dev/null; then
+      return 0
+    fi
+    sleep 1
+  done
+  echo "Error: PostgreSQL PID $pid did not stop; leaving '$data_dir' intact." >&2
+  return 1
+}
+
 # Verify that VIRTUAL_ENV is activated and points to .venv inside the given top dir.
 # Compares canonicalized paths to tolerate symlinks and trailing slashes.
 # Usage: assert_correct_venv <top_dir>
