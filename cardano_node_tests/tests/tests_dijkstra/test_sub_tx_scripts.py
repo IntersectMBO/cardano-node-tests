@@ -561,7 +561,7 @@ class TestSubTransactionScriptSupply:
 
 
 class TestSubTransactionNewOutputScripts:
-    """Distinguish newly attached scripts from confirmed reference-script sources."""
+    """Resolve reference scripts from outputs created by the batch."""
 
     @allure.link(helpers.get_vcs_link())
     @pytest.mark.testnets
@@ -579,32 +579,32 @@ class TestSubTransactionNewOutputScripts:
         source_level: str,
         script_kind: str,
     ):
-        """Reject new-output-only script supply, then use the confirmed source.
+        """Settle a spending child using a script from a new parent or sibling output.
 
-        Remove script witness bytes from a signed child's spending action.
-        Attach its native/V4 program only to a new parent or sibling output,
-        without an existing reference input. Current Dijkstra script collection
-        rejects this batch without effects. Confirm the source separately,
-        then settle the exact unchanged signed spender using that now-existing
-        reference output. This records current behavior, not CIP-172 acceptance.
+        Supply the native or V4 script only through the new output, without a
+        script witness or a reference input. Confirm that the batch spends its
+        inputs, creates the expected parent and child outputs, and leaves
+        collateral untouched.
         """
         temp_template = common.get_test_id(cluster)
         owner, sponsor, sibling_owner, recipient, collateral = payment_addrs
         is_plutus = script_kind == "v4"
         script_file = plutus_common.ALWAYS_SUCCEEDS_PLUTUS_V4 if is_plutus else native_script
         script_key = 8 if is_plutus else 1
+        payment_lovelace = 1_500_000
+        fee_lovelace = 500_000
         script_address = cluster.g_address.gen_payment_addr(
             addr_name=f"{temp_template}_script", payment_script_file=script_file
         )
 
-        # Lock an original input, but keep the only proposed script source unconfirmed.
+        # Confirm the locked input without attaching a reference script.
         funding = cluster.g_transaction.send_tx(
             src_address=owner.address,
             tx_name=f"{temp_template}_lock",
             txouts=[
                 clusterlib.TxOut(
                     address=script_address,
-                    amount=1_500_000,
+                    amount=payment_lovelace,
                     inline_datum_value="42" if is_plutus else "",
                 )
             ],
@@ -613,43 +613,16 @@ class TestSubTransactionNewOutputScripts:
         script_inputs = clusterlib.filter_utxos(
             cluster.g_query.get_utxo(tx_raw_output=funding), address=script_address
         )
+        assert len(script_inputs) == 1
         sponsor_inputs = cluster.g_query.get_utxo(address=sponsor.address)
-        sibling_inputs = cluster.g_query.get_utxo(address=sibling_owner.address)
         collateral_inputs = (
             cluster.g_query.get_utxo(address=collateral.address) if is_plutus else []
         )
-        sponsor_lovelace = clusterlib.calculate_utxos_balance(sponsor_inputs)
-        source_child = sub_tx_utils.build_child(
-            cluster=cluster,
-            name=f"{temp_template}_source_child",
-            txins=sibling_inputs,
-            txouts=[
-                clusterlib.TxOut(
-                    address=sibling_owner.address,
-                    amount=clusterlib.calculate_utxos_balance(sibling_inputs),
-                    reference_script_file=script_file,
-                )
-            ],
-            signing_keys=[sibling_owner.skey_file],
-        )
-        parent_outputs = [
-            clusterlib.TxOut(
-                address=sponsor.address,
-                amount=sponsor_lovelace - 500_000 - (1_500_000 if source_level == "parent" else 0),
-            )
-        ]
-        if source_level == "parent":
-            parent_outputs.append(
-                clusterlib.TxOut(
-                    address=recipient.address, amount=1_500_000, reference_script_file=script_file
-                )
-            )
-        source_children = [source_child] if source_level == "sibling" else []
 
         # Strip only script bytes before signing; leave local redeemers and integrity data intact.
         spender_output = cluster.g_sub_transaction.build_raw_tx_bare(
             out_file=f"{temp_template}_spender_seed.body",
-            txouts=[clusterlib.TxOut(address=recipient.address, amount=1_500_000)],
+            txouts=[clusterlib.TxOut(address=recipient.address, amount=payment_lovelace)],
             script_txins=[
                 clusterlib.ScriptTxIn(
                     txins=script_inputs,
@@ -679,83 +652,74 @@ class TestSubTransactionNewOutputScripts:
             signed_file=spender_signed,
             txid=cluster.g_sub_transaction.get_txid(signed_sub_tx_file=spender_signed),
         )
-        spender_bytes = spender_signed.read_bytes()
-        before = cluster.g_query.get_utxo(address=[a.address for a in payment_addrs])
-        rejected, rejected_signed = sub_tx_utils.build_parent(
+
+        # Supply the script as a new output in the batch, including from a later sibling.
+        sponsor_change = clusterlib.calculate_utxos_balance(sponsor_inputs) - fee_lovelace
+        source_child = None
+        sibling_inputs: list[clusterlib.UTXOData] = []
+        if source_level == "parent":
+            parent_outputs = [
+                clusterlib.TxOut(address=sponsor.address, amount=sponsor_change - payment_lovelace),
+                clusterlib.TxOut(
+                    address=recipient.address,
+                    amount=payment_lovelace,
+                    reference_script_file=script_file,
+                ),
+            ]
+        else:
+            sibling_inputs = cluster.g_query.get_utxo(address=sibling_owner.address)
+            source_child = sub_tx_utils.build_child(
+                cluster=cluster,
+                name=f"{temp_template}_source_child",
+                txins=sibling_inputs,
+                txouts=[
+                    clusterlib.TxOut(
+                        # Keep the script out of inputs reused by the cached funding fixture.
+                        address=recipient.address,
+                        amount=clusterlib.calculate_utxos_balance(sibling_inputs),
+                        reference_script_file=script_file,
+                    )
+                ],
+                signing_keys=[sibling_owner.skey_file],
+            )
+            parent_outputs = [clusterlib.TxOut(address=sponsor.address, amount=sponsor_change)]
+
+        batch_inputs = [*script_inputs, *sponsor_inputs, *sibling_inputs]
+        assert not any(u.reference_script for u in batch_inputs)
+
+        parent_keys = (
+            [sponsor.skey_file, collateral.skey_file] if is_plutus else [sponsor.skey_file]
+        )
+        output, signed = sub_tx_utils.build_parent(
             cluster=cluster,
             name=f"{temp_template}_new_source",
             sponsor=sponsor,
             txins=sponsor_inputs,
             txouts=parent_outputs,
-            children=[spender, *source_children],
+            children=[spender, source_child] if source_child else [spender],
+            fee_lovelace=fee_lovelace,
             collateral_inputs=collateral_inputs,
-            signing_keys=[sponsor.skey_file, collateral.skey_file]
-            if is_plutus
-            else [sponsor.skey_file],
+            signing_keys=parent_keys,
         )
-        with pytest.raises(clusterlib.CLIError) as excinfo:
-            cluster.g_transaction.submit_tx_bare(tx_file=rejected_signed)
-        exc_value = str(excinfo.value)
-        with common.allow_unstable_error_messages():
-            assert "MissingScriptWitnessesUTXOW" in exc_value, exc_value
+        cluster.g_transaction.submit_tx(tx_file=signed, txins=sponsor_inputs)
 
-        assert cluster.g_query.get_utxo(address=[a.address for a in payment_addrs]) == before
-        assert cluster.g_query.get_utxo(utxo=script_inputs) == script_inputs
-        assert not cluster.g_query.get_utxo(tx_raw_output=rejected)
-        assert not cluster.g_query.get_utxo(txin=[f"{spender.txid}#0", f"{source_child.txid}#0"])
-
-        # Confirm just the source, making it an ordinary original-UTxO reference.
-        source, source_signed = sub_tx_utils.build_parent(
-            cluster=cluster,
-            name=f"{temp_template}_confirm_source",
-            sponsor=sponsor,
-            txins=sponsor_inputs,
-            txouts=parent_outputs,
-            children=source_children,
-        )
-        cluster.g_transaction.submit_tx(tx_file=source_signed, txins=sponsor_inputs)
-        node_consistency.check_tx_on_all_nodes(cluster_obj=cluster, tx_raw_output=source)
-        dbsync_utils.check_tx(cluster_obj=cluster, tx_raw_output=source)
-        source_utxos = (
-            cluster.g_query.get_utxo(txin=f"{source_child.txid}#0")
-            if source_children
-            else cluster.g_query.get_utxo(tx_raw_output=source)
-        )
-        references = [u for u in source_utxos if u.reference_script]
-        assert len(references) == 1
-        fee_inputs = clusterlib.filter_utxos(
-            cluster.g_query.get_utxo(tx_raw_output=source), address=sponsor.address
-        )
-        control, control_signed = sub_tx_utils.build_parent(
-            cluster=cluster,
-            name=f"{temp_template}_existing_source",
-            sponsor=sponsor,
-            txins=fee_inputs,
-            txouts=[
-                clusterlib.TxOut(
-                    address=sponsor.address,
-                    amount=clusterlib.calculate_utxos_balance(fee_inputs) - 500_000,
-                )
-            ],
-            children=[spender],
-            reference_inputs=references,
-            collateral_inputs=collateral_inputs,
-            signing_keys=[sponsor.skey_file, collateral.skey_file]
-            if is_plutus
-            else [sponsor.skey_file],
-        )
-        cluster.g_transaction.submit_tx(tx_file=control_signed, txins=fee_inputs)
+        # Check settlement and the location of the reference script on chain.
         sub_tx_utils.check_child_outputs(cluster=cluster, child=spender)
-        assert not cluster.g_query.get_utxo(utxo=[*script_inputs, *fee_inputs])
-        assert cluster.g_query.get_utxo(utxo=references) == references
+        assert not cluster.g_query.get_utxo(utxo=batch_inputs)
         if collateral_inputs:
             assert cluster.g_query.get_utxo(utxo=collateral_inputs) == collateral_inputs
-        assert spender_signed.read_bytes() == spender_bytes
-        assert [u.amount for u in cluster.g_query.get_utxo(tx_raw_output=control)] == [
-            clusterlib.calculate_utxos_balance(fee_inputs) - control.fee
-        ]
-        node_consistency.check_tx_on_all_nodes(cluster_obj=cluster, tx_raw_output=control)
-        dbsync_utils.check_tx(cluster_obj=cluster, tx_raw_output=control)
+        assert sorted(
+            (u.address, u.amount, u.coin, bool(u.reference_script))
+            for u in cluster.g_query.get_utxo(tx_raw_output=output)
+        ) == sorted(
+            (o.address, o.amount, o.coin, bool(o.reference_script_file)) for o in parent_outputs
+        )
+        if source_child:
+            sub_tx_utils.check_child_outputs(cluster=cluster, child=source_child)
+            [reference_utxo] = cluster.g_query.get_utxo(txin=f"{source_child.txid}#0")
+            assert reference_utxo.reference_script
+        node_consistency.check_tx_on_all_nodes(cluster_obj=cluster, tx_raw_output=output)
+        dbsync_utils.check_tx(cluster_obj=cluster, tx_raw_output=output)
 
 
 class TestSubTransactionLegacyMode:
