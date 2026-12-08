@@ -196,11 +196,11 @@ class TestBuildMinting:
             tx_name=f"{temp_template}_step2",
         )
 
-        submit_utils.submit_tx(
+        out_utxos = submit_utils.submit_tx_with_output(
             submit_method=submit_method,
             cluster_obj=cluster,
             tx_file=tx_signed_step2,
-            txins=mint_utxos,
+            tx_raw_output=tx_output_step2,
         )
 
         assert (
@@ -208,7 +208,6 @@ class TestBuildMinting:
             == issuer_init_balance + minting_cost.collateral + lovelace_amount
         ), f"Incorrect balance for token issuer address `{issuer_addr.address}`"
 
-        out_utxos = cluster.g_query.get_utxo(tx_raw_output=tx_output_step2)
         token_utxo = clusterlib.filter_utxos(
             utxos=out_utxos, address=issuer_addr.address, coin=token
         )
@@ -319,11 +318,11 @@ class TestBuildMinting:
         )
 
         try:
-            submit_utils.submit_tx(
+            out_utxos = submit_utils.submit_tx_with_output(
                 submit_method=submit_method,
                 cluster_obj=cluster,
                 tx_file=tx_signed_step2,
-                txins=mint_utxos,
+                tx_raw_output=tx_output_step2,
             )
         except (clusterlib.CLIError, submit_api.SubmitApiError) as excp:
             if "due to overspending the budget" in str(excp):
@@ -335,7 +334,6 @@ class TestBuildMinting:
             == issuer_init_balance + minting_cost.collateral
         ), f"Incorrect balance for token issuer address `{issuer_addr.address}`"
 
-        out_utxos = cluster.g_query.get_utxo(tx_raw_output=tx_output_step2)
         # When token txout was not specified, the token will end up on change address
         token_utxo = clusterlib.filter_utxos(
             utxos=out_utxos, address=payment_addr.address, coin=token
@@ -465,11 +463,11 @@ class TestBuildMinting:
             tx_name=f"{temp_template}_step2",
         )
 
-        submit_utils.submit_tx(
+        out_utxos = submit_utils.submit_tx_with_output(
             submit_method=submit_method,
             cluster_obj=cluster,
             tx_file=tx_signed_step2,
-            txins=mint_utxos,
+            tx_raw_output=tx_output_step2,
         )
 
         assert (
@@ -477,7 +475,6 @@ class TestBuildMinting:
             == issuer_init_balance + minting_cost.collateral + lovelace_amount
         ), f"Incorrect balance for token issuer address `{issuer_addr.address}`"
 
-        out_utxos = cluster.g_query.get_utxo(tx_raw_output=tx_output_step2)
         token_utxo = clusterlib.filter_utxos(
             utxos=out_utxos, address=issuer_addr.address, coin=token
         )
@@ -618,14 +615,12 @@ class TestBuildMinting:
             tx_name=f"{temp_template}_step1",
         )
 
-        submit_utils.submit_tx(
+        out_utxos_step1 = submit_utils.submit_tx_with_output(
             submit_method=submit_method,
             cluster_obj=cluster,
             tx_file=tx_signed_step1,
-            txins=tx_output_step1.txins,
+            tx_raw_output=tx_output_step1,
         )
-
-        out_utxos_step1 = cluster.g_query.get_utxo(tx_raw_output=tx_output_step1)
 
         issuer_utxos_step1 = clusterlib.filter_utxos(
             utxos=out_utxos_step1, address=issuer_addr.address
@@ -725,14 +720,12 @@ class TestBuildMinting:
             tx_name=f"{temp_template}_step2",
         )
 
-        submit_utils.submit_tx(
+        out_utxos_step2 = submit_utils.submit_tx_with_output(
             submit_method=submit_method,
             cluster_obj=cluster,
             tx_file=tx_signed_step2,
-            txins=mint_utxos,
+            tx_raw_output=tx_output_step2,
         )
-
-        out_utxos_step2 = cluster.g_query.get_utxo(tx_raw_output=tx_output_step2)
 
         issuer_utxos_step2 = clusterlib.filter_utxos(
             utxos=out_utxos_step2, address=issuer_addr.address
@@ -908,11 +901,11 @@ class TestBuildMinting:
         )
 
         try:
-            submit_utils.submit_tx(
+            out_utxos = submit_utils.submit_tx_with_output(
                 submit_method=submit_method,
                 cluster_obj=cluster,
                 tx_file=tx_signed_step2_inc,
-                txins=mint_utxos,
+                tx_raw_output=tx_output_step2,
             )
         except submit_api.SubmitApiError as exc:
             # cardano-submit-api has no Dijkstra decoder, and the Conway one cannot
@@ -929,7 +922,6 @@ class TestBuildMinting:
             == issuer_init_balance + minting_cost.collateral + lovelace_amount
         ), f"Incorrect balance for token issuer address `{issuer_addr.address}`"
 
-        out_utxos = cluster.g_query.get_utxo(tx_raw_output=tx_output_step2)
         token_utxo = clusterlib.filter_utxos(
             utxos=out_utxos, address=issuer_addr.address, coin=token
         )

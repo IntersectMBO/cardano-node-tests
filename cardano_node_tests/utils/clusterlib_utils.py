@@ -117,6 +117,7 @@ def build_and_submit_tx(
     join_txouts: bool = True,
     destination_dir: cl_types.FileType = ".",
     cli_asset_balancing: bool | None = None,
+    confirm_outputs: bool = False,
 ) -> clusterlib.TxRawOutput:
     """
     Build and submit a transaction.
@@ -128,6 +129,7 @@ def build_and_submit_tx(
         * build_raw
         * build_estimate
 
+    Set `confirm_outputs` when the transaction must create regular outputs on chain.
     """
     tx_files = tx_files or clusterlib.TxFiles()
     submit_method = submit_method or submit_utils.SubmitMethods.CLI
@@ -297,12 +299,20 @@ def build_and_submit_tx(
         tx_name=name_template,
     )
 
-    submit_utils.submit_tx(
-        submit_method=submit_method,
-        cluster_obj=cluster_obj,
-        tx_file=tx_signed,
-        txins=tx_output.txins,
-    )
+    if confirm_outputs:
+        submit_utils.submit_tx_with_output(
+            submit_method=submit_method,
+            cluster_obj=cluster_obj,
+            tx_file=tx_signed,
+            tx_raw_output=tx_output,
+        )
+    else:
+        submit_utils.submit_tx(
+            submit_method=submit_method,
+            cluster_obj=cluster_obj,
+            tx_file=tx_signed,
+            txins=tx_output.txins,
+        )
 
     return tx_output
 

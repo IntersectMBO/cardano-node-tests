@@ -52,11 +52,11 @@ def _fund_issuer(
         tx_name=f"{temp_template}_fund_issuer",
     )
 
-    submit_utils.submit_tx(
+    out_utxos = submit_utils.submit_tx_with_output(
         submit_method=submit_method,
         cluster_obj=cluster_obj,
         tx_file=tx_signed,
-        txins=tx_output.txins,
+        tx_raw_output=tx_output,
     )
 
     issuer_balance = cluster_obj.g_query.get_address_balance(issuer_addr.address)
@@ -64,7 +64,6 @@ def _fund_issuer(
         f"Incorrect balance for token issuer address `{issuer_addr.address}`"
     )
 
-    out_utxos = cluster_obj.g_query.get_utxo(tx_raw_output=tx_output)
     utxo_ix_offset = clusterlib_utils.get_utxo_ix_offset(utxos=out_utxos, txouts=tx_output.txouts)
 
     mint_utxos = clusterlib.filter_utxos(utxos=out_utxos, utxo_ix=utxo_ix_offset)
