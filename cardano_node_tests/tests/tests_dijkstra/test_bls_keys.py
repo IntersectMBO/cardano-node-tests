@@ -177,8 +177,9 @@ class TestBlsKeys:
             f"The certificate BLS key `{cert_bls_key.hex()}` doesn't match the generated "
             f"verification key `{vkey.hex()}`"
         )
-        assert len(cert_bls_pop) == bls.POP_LEN, (
-            f"Unexpected proof of possession length: {len(cert_bls_pop)}"
+        key_proof_lengths = (len(cert_bls_key), len(cert_bls_pop))
+        assert key_proof_lengths in bls.KEY_PROOF_LENGTHS, (
+            f"Unexpected BLS key and proof of possession lengths: {key_proof_lengths}"
         )
 
 
@@ -411,8 +412,12 @@ def gen_pool_registration_with_mismatched_pop(
 
     own_vkey, own_pop = own_cert[common.POOL_REG_CERT_BLS_IX]
     __, other_pop = other_cert[common.POOL_REG_CERT_BLS_IX]
+    # Both proofs must use the encoding expected for the key in the modified certificate.
     for name, pop in (("own", own_pop), ("other", other_pop)):
-        assert len(pop) == bls.POP_LEN, f"Unexpected {name} proof length: {len(pop)}"
+        key_proof_lengths = (len(own_vkey), len(pop))
+        assert key_proof_lengths in bls.KEY_PROOF_LENGTHS, (
+            f"Unexpected BLS key and {name} proof of possession lengths: {key_proof_lengths}"
+        )
     assert other_pop != own_pop, "The two certificates carry the same proof of possession"
 
     # Re-encoding has to be faithful, otherwise the submitted certificate would differ
