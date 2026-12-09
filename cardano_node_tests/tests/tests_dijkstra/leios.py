@@ -24,6 +24,7 @@ import typing as tp
 import pytest
 from cardano_clusterlib import clusterlib
 
+from cardano_node_tests.tests.tests_dijkstra import bls
 from cardano_node_tests.utils import configuration
 from cardano_node_tests.utils import helpers
 from cardano_node_tests.utils import logfiles
@@ -237,15 +238,15 @@ def _get_blst() -> ctypes.CDLL:
 
 
 def _get_seat_vkey_hex(seat_vkey: str | None) -> str | None:
-    """Return standard 96-byte public key hex, decoding Haskell debug keys if needed.
+    """Return public key hex in the encoding used by the pool's key state.
 
-    Newer queries already return compressed hex or null. Older ones quote the native
-    288-byte blst_p2 structure, not a serialized key. Validate its size and subgroup
-    before compressing it. A keyless seat cannot be mapped to a pool from its key.
+    Queries can return 96-byte compressed hex, 192-byte uncompressed hex, or null.
+    Older queries quote the native 288-byte blst_p2 structure. Validate its size and
+    subgroup before compressing it to match the older pool key encoding.
     """
     if seat_vkey is None or seat_vkey == "Nothing":
         return None
-    if re.fullmatch(r"[0-9a-f]{192}", seat_vkey):
+    if re.fullmatch(r"(?:[0-9a-f]{192}|[0-9a-f]{384})", seat_vkey):
         return seat_vkey
     match = re.fullmatch(r'Just \(VerKeyBLS12381 "([0-9a-f]+)"\)', seat_vkey)
     assert match, f"Unexpected Leios seat voting key: {seat_vkey}"
@@ -279,9 +280,11 @@ def _resolve_committee_pools(
     pools_by_key: dict[str, list[tuple[str, dict]]] = {}
     for pool_id, pool in pools.items():
         key_state = pool.get("blsKey")
-        if key_state:
-            public_key = key_state["bksKey"]["blsPubKey"]
-            pools_by_key.setdefault(public_key, []).append((pool_id, key_state))
+        if not key_state:
+            continue
+        public_key = bls.get_bls_pub_key(bls_key_state=key_state)
+        assert public_key, f"No BLS public key in the set snapshot key state for pool {pool_id}"
+        pools_by_key.setdefault(public_key, []).append((pool_id, key_state))
 
     resolved: list[dict] = []
     for seat in committee:

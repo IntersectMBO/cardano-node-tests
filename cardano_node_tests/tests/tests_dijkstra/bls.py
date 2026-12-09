@@ -4,9 +4,9 @@ Holds what the key files look like, what the ledger reports for a registered key
 the two facts that follow from the key being registered on chain - how long it stays
 honoured, and when the Leios committee starts holding it.
 
-The scheme is BLS12-381 in its minimal signature size variant, so the verification key is
-96 bytes in G2 and a signature is 48 bytes in G1. CIP-0164 fixes the on-chain encodings
-in Appendix B::
+The scheme is BLS12-381 in its minimal signature size variant. Verification keys in G2
+are 96 bytes compressed or 192 bytes uncompressed. CIP-0164 Appendix B describes the
+compressed on-chain encodings::
 
     leios_bls_verification_key = bytes .size 96
     leios_bls_signature        = bytes .size 48
@@ -46,21 +46,21 @@ class KeySpec:
     envelope_type: str
     envelope_desc: str
     bech32_prefix: str
-    # Size of the raw key material, in bytes
-    key_len: int
+    # Supported sizes of the raw key material, in bytes
+    key_lengths: tuple[int, ...]
 
 
 VKEY_SPEC = KeySpec(
     envelope_type="BlsVerificationKey_bls12-381-BLS-Signature-Minimal-Signature-Size",
     envelope_desc="BLS12-381 verification key",
     bech32_prefix="bls_vk1",
-    key_len=96,
+    key_lengths=(96, 192),
 )
 SKEY_SPEC = KeySpec(
     envelope_type="BlsSigningKey_bls12-381-BLS-Signature-Minimal-Signature-Size",
     envelope_desc="BLS12-381 signing key",
     bech32_prefix="bls_sk1",
-    key_len=32,
+    key_lengths=(32,),
 )
 
 
@@ -91,7 +91,7 @@ def check_envelope_key(*, key_file: pl.Path, spec: KeySpec) -> bytes:
     assert envelope["description"] == expected_spec.envelope_desc, envelope
 
     key: bytes = clusterlib_utils.decode_envelope_cbor(envelope=envelope)
-    assert len(key) == expected_spec.key_len, f"Unexpected key length: {len(key)}"
+    assert len(key) in expected_spec.key_lengths, f"Unexpected key length: {len(key)}"
 
     return key
 
@@ -110,7 +110,7 @@ def check_bech32_key(*, key_file: pl.Path, spec: KeySpec) -> bytes:
     assert key_bech32.startswith(spec.bech32_prefix), key_bech32
 
     key = bytes.fromhex(helpers.decode_bech32(bech32=key_bech32))
-    assert len(key) == spec.key_len, f"Unexpected key length: {len(key)}"
+    assert len(key) in spec.key_lengths, f"Unexpected key length: {len(key)}"
 
     return key
 
@@ -119,8 +119,8 @@ def get_vkey_hex(*, vkey_file: pl.Path) -> str:
     """Return the raw BLS verification key of a key file, hex encoded.
 
     The ledger reports a registered key as hex, while the key file stores it CBOR-wrapped
-    inside a text envelope. The envelope is checked on the way, so that a signing key
-    passed here by mistake is reported as such instead of as a key mismatch.
+    inside a text envelope. Keep the key's compressed or uncompressed encoding. Check
+    the envelope so that a signing key passed here by mistake is rejected.
 
     Args:
         vkey_file: A path to the BLS verification key file.
@@ -136,7 +136,8 @@ def get_bls_pub_key(*, bls_key_state: dict | None) -> str | None:
 
     Both the ``spsBlsKey`` of a pool and the ``key`` of a Leios committee seat are a key
     with its registration epoch, and either can be missing - a pool doesn't have to have
-    a BLS key.
+    a BLS key. The ledger reports ``bksKey`` as hex directly or as a record containing
+    ``blsPubKey`` on older branches.
 
     Args:
         bls_key_state: A BLS key state record, or `None` when there is none.
@@ -144,7 +145,10 @@ def get_bls_pub_key(*, bls_key_state: dict | None) -> str | None:
     Returns:
         str | None: The hex encoded verification key, or `None` when there is no key.
     """
-    return ((bls_key_state or {}).get("bksKey") or {}).get("blsPubKey")
+    key = (bls_key_state or {}).get("bksKey")
+    if isinstance(key, str):
+        return key
+    return (key or {}).get("blsPubKey")
 
 
 def get_registered_bls_key(*, cluster_obj: clusterlib.ClusterLib, pool_id: str) -> dict:
