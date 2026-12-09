@@ -27,10 +27,9 @@ from cardano_node_tests.utils import clusterlib_utils
 from cardano_node_tests.utils import helpers
 from cardano_node_tests.utils import node_consistency
 
-# Size of the proof of possession that accompanies the BLS key in a pool registration
-# certificate. It is mandatory: BLS aggregate signatures are otherwise open to rogue-key
-# attacks, so only a key with a valid proof of possession may occupy a committee seat.
-POP_LEN = 48
+# Verification key and proof of possession sizes in pool registration certificates,
+# in bytes. cardano-base #708 switched both from compressed to uncompressed encoding.
+KEY_PROOF_LENGTHS = ((96, 48), (192, 96))
 
 # Number of epoch boundaries between the transaction that registers a BLS key and the
 # epoch in which the Leios committee holds it. The first boundary applies the pool
