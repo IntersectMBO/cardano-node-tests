@@ -219,21 +219,21 @@ hash -r
 export PGHOST=localhost PGUSER=postgres
 
 # Enable SMASH server when db-sync is configured (DBSYNC_SCHEMA_DIR is set) and
-# cardano-smash-server is available on PATH. A SMASH set by this script is unset otherwise,
+# cardano-smash-server is available on PATH. A HAS_SMASH set by this script is unset otherwise,
 # so that re-sourcing after a config change doesn't keep a stale value. The value set here
 # is remembered in `_smash_owned_cnt`, which - unlike the other internal variables - has to
-# survive until the next sourcing. A SMASH that the user set (e.g. in .env.sh) or changed
+# survive until the next sourcing. A HAS_SMASH that the user set (e.g. in .env.sh) or changed
 # between sourcings differs from the remembered value and is never clobbered.
 if [ -n "${DBSYNC_SCHEMA_DIR:-}" ] && command -v cardano-smash-server >/dev/null 2>&1; then
-  export SMASH=true
-  _smash_owned_cnt="$SMASH"
+  export HAS_SMASH=true
+  _smash_owned_cnt="$HAS_SMASH"
 else
   if [ -n "${DBSYNC_SCHEMA_DIR:-}" ]; then
     echo "Note: DBSYNC_SCHEMA_DIR is set but cardano-smash-server was not found on PATH, SMASH not enabled." >&2
   fi
   if [ -n "${_smash_owned_cnt:-}" ]; then
-    if [ "${SMASH:-}" = "$_smash_owned_cnt" ]; then
-      unset SMASH
+    if [ "${HAS_SMASH:-}" = "$_smash_owned_cnt" ]; then
+      unset HAS_SMASH
     fi
     unset _smash_owned_cnt
   fi
