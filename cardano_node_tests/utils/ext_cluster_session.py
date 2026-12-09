@@ -1,10 +1,10 @@
-"""Exclusive use of a dev cluster by a single pytest invocation.
+"""Exclusive use of an external cluster by a single pytest invocation.
 
-With `DEV_CLUSTER_RUNNING`, multiple concurrent pytest invocations (possibly from different
-git worktrees) can target the same dev cluster instance. The cluster management locks live
-under the invocation-specific pytest temp dir, so they cannot coordinate across invocations.
-Instead, each invocation records its identity in a claim file next to the dev cluster state
-dir, and refuses to run when the cluster is already claimed by another live invocation.
+With `USE_EXTERNAL_CLUSTER`, multiple concurrent pytest invocations (possibly from
+different git worktrees) can target the same cluster instance. The cluster management locks
+live under the invocation-specific pytest temp dir, so they cannot coordinate across invocations.
+Instead, each invocation records its identity in a claim file next to the cluster state dir
+and refuses to run when the cluster is already claimed by another live invocation.
 """
 
 import json
@@ -23,25 +23,25 @@ LOCK_TIMEOUT = 30
 
 
 def _get_state_dir() -> pl.Path:
-    """Return path to the state dir of the dev cluster."""
+    """Return path to the state dir of the external cluster."""
     return configuration.STARTUP_CARDANO_NODE_SOCKET_PATH.parent
 
 
 def _get_session_file() -> pl.Path:
-    """Return path to the file that records the pytest invocation using the dev cluster.
+    """Return path to the file that records the pytest invocation using the external cluster.
 
     The file cannot live in the cluster state dir, as the state dir is recreated when
-    the devnet is started. It cannot live under the pytest temp dir (invocation-specific)
-    or `TMPDIR` (worktree-specific) either. Use the parent of the state dir (the dev
-    cluster work dir) instead - it is shared by all pytest invocations that target the
-    same dev cluster instance and it survives devnet restarts.
+    the cluster is started. It cannot live under the pytest temp dir (invocation-specific)
+    or `TMPDIR` (worktree-specific) either. Use the cluster work dir (the parent of the
+    state dir), which is shared by pytest invocations targeting the same cluster instance
+    and survives cluster restarts.
     """
     state_dir = _get_state_dir()
     return state_dir.parent / f"{SESSION_PREFIX}_{state_dir.name}"
 
 
 def _get_session_id() -> dict:
-    """Return identity of this pytest invocation recorded in the dev session file."""
+    """Return identity of this pytest invocation recorded in the session file."""
     return {
         "root_tmp": str(temptools.get_pytest_root_tmp()),
         # All xdist workers of a single pytest invocation are children of the same
@@ -72,7 +72,7 @@ def _get_recorded_pid(session_data: dict) -> int:
 
 
 def _load_session_data(session_file: pl.Path) -> dict:
-    """Load recorded dev session data, treating a corrupt file as empty."""
+    """Load recorded session data, treating a corrupt file as empty."""
     try:
         session_data = json.loads(session_file.read_text())
     # OSError e.g. when the file was deleted after the `exists()` check, ValueError covers
@@ -81,17 +81,17 @@ def _load_session_data(session_file: pl.Path) -> dict:
         session_data = None
 
     if not isinstance(session_data, dict):
-        LOGGER.warning(f"Corrupt dev cluster session file '{session_file}'.")
+        LOGGER.warning(f"Corrupt external cluster session file '{session_file}'.")
         return {}
 
     return session_data
 
 
 def claim_session() -> None:
-    """Claim exclusive use of the dev cluster for this pytest invocation.
+    """Claim exclusive use of the external cluster for this pytest invocation.
 
     Raises:
-        RuntimeError: When the dev cluster is already used by another live pytest invocation,
+        RuntimeError: When the external cluster is already used by another live pytest invocation,
             or when the session lock cannot be acquired.
     """
     session_file = _get_session_file()
@@ -118,7 +118,7 @@ def claim_session() -> None:
                 # fields.
                 if other_pid != session_id["pid"] and _is_pid_running(pid=other_pid):
                     msg = (
-                        f"The dev cluster in '{_get_state_dir()}' is already used by another "
+                        f"The external cluster in '{_get_state_dir()}' is already used by another "
                         f"pytest invocation (PID {other_pid}, temp dir '{other_root_tmp}'). "
                         f"Wait for it to finish first, or delete '{session_file}' "
                         f"if the record is stale."
@@ -133,20 +133,20 @@ def claim_session() -> None:
                     reason = "no valid PID recorded"
 
                 LOGGER.warning(
-                    f"Ignoring stale dev cluster session file '{session_file}' ({reason})."
+                    f"Ignoring stale external cluster session file '{session_file}' ({reason})."
                 )
 
             session_file.write_text(json.dumps(session_id))
     except locking.Timeout as excp:
         msg = (
-            f"Could not acquire the dev cluster session lock '{lock_file}' "
+            f"Could not acquire the external cluster session lock '{lock_file}' "
             f"in {LOCK_TIMEOUT}s - another pytest invocation may be stuck."
         )
         raise RuntimeError(msg) from excp
 
 
 def release_session() -> None:
-    """Release the dev cluster claimed by this pytest invocation.
+    """Release the external cluster claimed by this pytest invocation.
 
     Best-effort - failures are logged but never raised, so a failed release cannot mask
     cleanup errors in the session teardown.
@@ -167,4 +167,4 @@ def release_session() -> None:
             ):
                 session_file.unlink(missing_ok=True)
     except Exception:
-        LOGGER.exception(f"Failed to release dev cluster session file '{session_file}'.")
+        LOGGER.exception(f"Failed to release external cluster session file '{session_file}'.")

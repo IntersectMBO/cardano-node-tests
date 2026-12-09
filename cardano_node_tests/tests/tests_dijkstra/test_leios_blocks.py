@@ -1976,7 +1976,7 @@ class TestLeiosCommitteeRank:
     @pytest.mark.order(5)
     @pytest.mark.xdist_split(markers.XdSplits.heavy)
     @pytest.mark.skipif(
-        configuration.DEV_CLUSTER_RUNNING or configuration.FORBID_RESPIN,
+        configuration.USE_EXTERNAL_CLUSTER or configuration.FORBID_RESPIN,
         reason="Committee transitions need a framework-managed disposable cluster",
     )
     @pytest.mark.skipif(

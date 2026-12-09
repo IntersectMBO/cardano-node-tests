@@ -41,8 +41,8 @@ from cardano_node_tests.utils import types as ttypes
 
 LOGGER = logging.getLogger(__name__)
 
-if configuration.CLUSTERS_COUNT > 1 and configuration.DEV_CLUSTER_RUNNING:
-    msg = "Cannot run multiple cluster instances when 'DEV_CLUSTER_RUNNING' is set."
+if configuration.CLUSTERS_COUNT > 1 and configuration.USE_EXTERNAL_CLUSTER:
+    msg = "Cannot run multiple cluster instances when 'USE_EXTERNAL_CLUSTER' is set."
     raise RuntimeError(msg)
 
 
@@ -155,9 +155,9 @@ class ClusterManager:
         """Save artifacts of all cluster instances."""
         self.log("called `save_all_clusters_artifacts`")
 
-        if configuration.DEV_CLUSTER_RUNNING:
+        if configuration.USE_EXTERNAL_CLUSTER:
             LOGGER.warning(
-                "Ignoring request to save all clusters artifacts as 'DEV_CLUSTER_RUNNING' is set."
+                "Ignoring request to save all cluster artifacts: 'USE_EXTERNAL_CLUSTER' is set."
             )
             return
 
@@ -181,8 +181,8 @@ class ClusterManager:
         self.log("called `stop_all_clusters`")
 
         # Don't stop cluster if it was started outside of test framework
-        if configuration.DEV_CLUSTER_RUNNING:
-            LOGGER.warning("Ignoring request to stop clusters as 'DEV_CLUSTER_RUNNING' is set.")
+        if configuration.USE_EXTERNAL_CLUSTER:
+            LOGGER.warning("Ignoring request to stop clusters as 'USE_EXTERNAL_CLUSTER' is set.")
             return
 
         work_dir = cluster_nodes.get_cluster_env().work_dir

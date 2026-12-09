@@ -58,13 +58,13 @@ MAX_TESTS_PER_CLUSTER = helpers.get_env_int("MAX_TESTS_PER_CLUSTER", 8)
 CLUSTERS_COUNT = helpers.get_env_int("CLUSTERS_COUNT", 0)
 CLUSTERS_COUNT = CLUSTERS_COUNT or min(XDIST_WORKERS_COUNT, DEFAULT_MAX_CLUSTERS) or 1
 
-DEV_CLUSTER_RUNNING = helpers.is_truthy_env_var("DEV_CLUSTER_RUNNING")
+# Use a running cluster that was started outside the test framework.
+USE_EXTERNAL_CLUSTER = helpers.is_truthy_env_var("USE_EXTERNAL_CLUSTER")
 FORBID_RESPIN = helpers.is_truthy_env_var("FORBID_RESPIN")
 
-# Save cluster artifacts also when running on a dev cluster (has effect only together
-# with DEV_CLUSTER_RUNNING). By default the artifacts are not saved there, as a dev
-# cluster serves many pytest invocations and saving the artifacts (all the cluster logs
-# and configs) on each one is expensive. Set e.g. during node upgrade testing.
+# Save cluster artifacts when USE_EXTERNAL_CLUSTER is set. Saving logs and configs
+# on every pytest invocation is expensive when reusing a dev cluster, so this is off
+# by default. Enable it e.g. during node upgrade testing.
 FORCE_SAVE_CLUSTER_ARTIFACTS = helpers.is_truthy_env_var("FORCE_SAVE_CLUSTER_ARTIFACTS")
 
 BOOTSTRAP_DIR = helpers.get_env_path("BOOTSTRAP_DIR")

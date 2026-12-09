@@ -1178,7 +1178,7 @@ def test_get_cluster_instance_raises_prio_removed(monkeypatch: pytest.MonkeyPatc
 
     monkeypatch.setattr(getter, "_try_instances", _raising_try_instances)
     # Make the test independent of the environment it runs in
-    monkeypatch.setattr(configuration, "DEV_CLUSTER_RUNNING", False)
+    monkeypatch.setattr(configuration, "USE_EXTERNAL_CLUSTER", False)
     monkeypatch.setattr(configuration, "FORBID_RESPIN", False)
 
     with pytest.raises(RuntimeError, match="unexpected failure"):
@@ -1199,7 +1199,7 @@ def test_get_cluster_instance_respin_raises(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(getter, "_respin", _raising_respin)
     monkeypatch.setattr(cluster_getter.cluster_nodes, "set_cluster_env", lambda **_kwargs: None)
     # Make the test independent of the environment it runs in
-    monkeypatch.setattr(configuration, "DEV_CLUSTER_RUNNING", False)
+    monkeypatch.setattr(configuration, "USE_EXTERNAL_CLUSTER", False)
     monkeypatch.setattr(configuration, "FORBID_RESPIN", False)
 
     with pytest.raises(RuntimeError, match="cannot prepare startup scripts"):
@@ -1637,7 +1637,7 @@ def test_get_cluster_instance_respin_cycle(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(getter, "_is_healthy", lambda _instance_num: True)
     monkeypatch.setattr(cluster_getter.cluster_nodes, "set_cluster_env", lambda **_kwargs: None)
     # Make the test independent of the environment it runs in
-    monkeypatch.setattr(configuration, "DEV_CLUSTER_RUNNING", False)
+    monkeypatch.setattr(configuration, "USE_EXTERNAL_CLUSTER", False)
     monkeypatch.setattr(configuration, "FORBID_RESPIN", False)
 
     instance_num = getter.get_cluster_instance()
@@ -1670,7 +1670,7 @@ def test_get_cluster_instance_marked_respin_locks_resources(monkeypatch: pytest.
     monkeypatch.setattr(getter, "_is_healthy", lambda _instance_num: True)
     monkeypatch.setattr(cluster_getter.cluster_nodes, "set_cluster_env", lambda **_kwargs: None)
     # Make the test independent of the environment it runs in
-    monkeypatch.setattr(configuration, "DEV_CLUSTER_RUNNING", False)
+    monkeypatch.setattr(configuration, "USE_EXTERNAL_CLUSTER", False)
     monkeypatch.setattr(configuration, "FORBID_RESPIN", False)
 
     instance_num = getter.get_cluster_instance(

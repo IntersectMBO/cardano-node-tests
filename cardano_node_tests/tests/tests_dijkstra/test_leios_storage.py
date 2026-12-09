@@ -57,11 +57,11 @@ def cluster_leios_storage(
 ) -> clusterlib.ClusterLib:
     """Start a fresh singleton cluster with the SQLite LeiosDB backend.
 
-    Custom startup scripts are ignored on externally managed development clusters,
+    Custom startup scripts are ignored on externally managed clusters,
     so reject those before requesting an instance. This fixture deliberately needs
     Leios block timing instead of the usual local_fast custom-cluster restriction.
     """
-    if configuration.DEV_CLUSTER_RUNNING or configuration.FORBID_RESPIN:
+    if configuration.USE_EXTERNAL_CLUSTER or configuration.FORBID_RESPIN:
         pytest.skip("LeiosDB storage tests need a framework-managed disposable cluster")
     if configuration.ENABLE_TX_FIREHOSE and not any(
         variant in configuration.TESTNET_VARIANT for variant in ("leios_fast", "mainnet_fast")

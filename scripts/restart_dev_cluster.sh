@@ -6,8 +6,8 @@ top_dir="$(cd "$(dirname "$0")/.." && pwd)" || { echo "Cannot determine top dir,
 # shellcheck disable=SC1091
 . "$top_dir/scripts/common.sh"
 
-if ! is_truthy "${DEV_CLUSTER_RUNNING:-}"; then
-  echo "The 'DEV_CLUSTER_RUNNING' is not set. It is needed when running dev cluster, exiting." >&2
+if ! is_truthy "${USE_EXTERNAL_CLUSTER:-}"; then
+  echo "The 'USE_EXTERNAL_CLUSTER' is not set. It is needed when running dev cluster, exiting." >&2
   exit 1
 fi
 
