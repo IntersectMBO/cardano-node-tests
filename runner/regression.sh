@@ -503,7 +503,7 @@ run_in_testenv '
   _req_cmds=( cardano-node cardano-cli cardano-submit-api bech32 )
   if is_truthy "${ENABLE_TX_GENERATOR:-}"; then _req_cmds+=( tx-generator ); fi
   if [ -n "${DBSYNC_REV:-}" ]; then _req_cmds+=( cardano-db-sync ); fi
-  if is_truthy "${SMASH:-}"; then _req_cmds+=( cardano-smash-server ); fi
+  if is_truthy "${HAS_SMASH:-}"; then _req_cmds+=( cardano-smash-server ); fi
   # Word splitting is intended, ENABLED_TX_TOOLS is a space-separated list.
   # shellcheck disable=SC2206
   if [ -n "${ENABLED_TX_TOOLS:-}" ]; then _req_cmds+=( ${ENABLED_TX_TOOLS} ); fi

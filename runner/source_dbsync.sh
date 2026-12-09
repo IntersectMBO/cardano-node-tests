@@ -133,7 +133,7 @@ dbsync_setup() {
     fi
     _dbsync_build "$dbsync_from_bin_dir" || return 1
 
-    if is_truthy "${SMASH:-}"; then
+    if is_truthy "${HAS_SMASH:-}"; then
       # Decide whether to use the override after the db-sync build finishes.
       if [ -n "${BIN_DIR:-}" ] && is_usable_binary "${BIN_DIR}/cardano-smash-server"; then
         echo "Skipping build of 'cardano-smash-server'"
@@ -157,7 +157,7 @@ dbsync_setup() {
     echo "The 'cardano-db-sync' binary was not found" >&2
     return 1
   fi
-  if is_truthy "${SMASH:-}" && [ "$smash_from_bin_dir" -eq 0 ] \
+  if is_truthy "${HAS_SMASH:-}" && [ "$smash_from_bin_dir" -eq 0 ] \
       && [ ! -e "${WORKDIR}/smash-server/bin/cardano-smash-server" ]; then
     echo "The 'cardano-smash-server' binary was not found" >&2
     return 1

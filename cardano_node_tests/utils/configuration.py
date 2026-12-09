@@ -89,7 +89,7 @@ elif NUM_POOLS < 3:
     raise RuntimeError(__msg)
 
 HAS_DBSYNC = bool(os.environ.get("DBSYNC_SCHEMA_DIR"))
-HAS_SMASH = HAS_DBSYNC and helpers.is_truthy_env_var("SMASH")
+HAS_SMASH = HAS_DBSYNC and helpers.is_truthy_env_var("HAS_SMASH")
 
 DONT_OVERWRITE_OUTFILES = helpers.is_truthy_env_var("DONT_OVERWRITE_OUTFILES")
 
