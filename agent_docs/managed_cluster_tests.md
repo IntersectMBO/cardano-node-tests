@@ -59,7 +59,7 @@ The subshell keeps environment overrides out of the user's interactive shell:
   printf 'Run directory: %s\n' "$RUN"
   mkdir -p "$RUN/cluster" "$RUN/tmp"
 
-  unset DEV_CLUSTER_RUNNING FORBID_RESPIN BOOTSTRAP_DIR KEEP_CLUSTERS_RUNNING
+  unset USE_EXTERNAL_CLUSTER FORBID_RESPIN BOOTSTRAP_DIR KEEP_CLUSTERS_RUNNING
   unset DBSYNC_SCHEMA_DIR SMASH PYTEST_ADDOPTS
   unset BLOCK_PRODUCTION_DB SCHEDULING_LOG
   unset ENABLE_TX_GENERATOR ENABLE_TX_FIREHOSE ENABLE_TX_CENTRIFUGE
@@ -82,7 +82,7 @@ The subshell keeps environment overrides out of the user's interactive shell:
 
 - Create `$HOME/tmp/opencode` first if it does not exist. Keep the printed run path for
   inspecting results or cleaning up an interrupted run; `RUN` is local to the subshell.
-- Clearing `DEV_CLUSTER_RUNNING` enables managed startup; clearing `FORBID_RESPIN`
+- Clearing `USE_EXTERNAL_CLUSTER` enables managed startup; clearing `FORBID_RESPIN`
   permits respins and custom scripts. Neither is safe without the isolated paths/ports.
 - Replace the file and `-k` expression with your selection, or use a full pytest node ID.
   This invokes pytest directly, so launcher options such as `PYTEST_ARGS`, `CI_ARGS`,

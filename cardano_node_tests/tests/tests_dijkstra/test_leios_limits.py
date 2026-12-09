@@ -61,7 +61,7 @@ def cluster_leios_limits(
     Suppress generators only in this instance's startup process, leaving the
     worker's environment unchanged. Cleanup forces a respin before other tests.
     """
-    if configuration.DEV_CLUSTER_RUNNING or configuration.FORBID_RESPIN:
+    if configuration.USE_EXTERNAL_CLUSTER or configuration.FORBID_RESPIN:
         pytest.skip("EB limit tests need a framework-managed disposable cluster")
     cap = request.param
     assert cap in ("references", "closure", "execution"), cap

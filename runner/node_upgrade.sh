@@ -87,7 +87,7 @@ mkdir -p "$COVERAGE_DIR"
 export SCHEDULING_LOG="${WORKDIR}/scheduling.log"
 : > "$SCHEDULING_LOG"
 
-export DEV_CLUSTER_RUNNING=true FORBID_RESPIN=true CLUSTERS_COUNT=1 TEST_THREADS=10 NUM_POOLS="${NUM_POOLS:-4}"
+export USE_EXTERNAL_CLUSTER=true FORBID_RESPIN=true CLUSTERS_COUNT=1 TEST_THREADS=10 NUM_POOLS="${NUM_POOLS:-4}"
 
 # A local run has no CI run id. Give all its steps one id, so the tcache
 # stores them as one testrun.

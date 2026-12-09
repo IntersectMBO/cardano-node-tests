@@ -325,10 +325,12 @@ class ClusterGetter:
         cluster_running = status_db.is_cluster_running(instance_num=self.cluster_instance_num)
 
         # Don't respin cluster if it was started outside of test framework
-        if configuration.DEV_CLUSTER_RUNNING:
-            self.log(f"c{self.cluster_instance_num}: ignoring respin, dev cluster is running")
+        if configuration.USE_EXTERNAL_CLUSTER:
+            self.log(f"c{self.cluster_instance_num}: ignoring respin, external cluster is running")
             if cluster_running:
-                LOGGER.warning("Ignoring requested cluster respin as 'DEV_CLUSTER_RUNNING' is set.")
+                LOGGER.warning(
+                    "Ignoring requested cluster respin as 'USE_EXTERNAL_CLUSTER' is set."
+                )
             else:
                 status_db.set_cluster_running(instance_num=self.cluster_instance_num)
             return True
@@ -511,7 +513,7 @@ class ClusterGetter:
         return True
 
     def _is_dev_cluster_ready(self) -> bool:
-        """Check if development cluster instance is ready to be used."""
+        """Check if the external cluster instance is ready to be used."""
         state_dir = cluster_nodes.get_cluster_env().state_dir
         return (state_dir / cluster_nodes.ADDRS_DATA).exists()
 
@@ -521,7 +523,7 @@ class ClusterGetter:
         if (cluster_env.state_dir / cluster_nodes.ADDRS_DATA).exists():
             return
 
-        self.log(f"c{cluster_env.instance_num}: setting up dev cluster")
+        self.log(f"c{cluster_env.instance_num}: setting up external cluster")
 
         # Setup faucet addresses
         addr_data_dir = cluster_env.state_dir / common.ADDRS_DATA_DIRNAME
@@ -1389,15 +1391,14 @@ class ClusterGetter:
         # iteration lives.
         lock_resources = list(lock_resources)
 
-        if configuration.DEV_CLUSTER_RUNNING:
+        if configuration.USE_EXTERNAL_CLUSTER:
             if scriptsdir:
                 LOGGER.warning(
                     f"Ignoring the '{scriptsdir}' custom cluster scripts as "
-                    "'DEV_CLUSTER_RUNNING' is set."
+                    "'USE_EXTERNAL_CLUSTER' is set."
                 )
 
-            # Check if the development cluster instance is ready by now so we don't need to obtain
-            # cluster lock when it is not necessary
+            # Only acquire the cluster lock if the external cluster still needs setup.
             if not self._is_dev_cluster_ready():
                 with locking.FileLockIfXdist(self.cluster_lock):
                     self._setup_dev_cluster()

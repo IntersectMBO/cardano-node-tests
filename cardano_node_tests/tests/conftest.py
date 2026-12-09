@@ -22,7 +22,7 @@ from cardano_node_tests.utils import cluster_nodes
 from cardano_node_tests.utils import configuration
 from cardano_node_tests.utils import dbsync_conn
 from cardano_node_tests.utils import dbsync_queries
-from cardano_node_tests.utils import dev_session
+from cardano_node_tests.utils import ext_cluster_session
 from cardano_node_tests.utils import governance_setup
 from cardano_node_tests.utils import governance_utils
 from cardano_node_tests.utils import helpers
@@ -313,9 +313,9 @@ def testenv_setup_teardown(worker_id: str, request: FixtureRequest) -> tp.Genera
     session_basetemp = temptools.get_basetemp()
     running_session_glob = ".running_session"
 
-    # Make sure the dev cluster is not used by multiple pytest invocations at the same time
-    if configuration.DEV_CLUSTER_RUNNING:
-        dev_session.claim_session()
+    # Make sure the external cluster is not used by multiple pytest invocations at the same time
+    if configuration.USE_EXTERNAL_CLUSTER:
+        ext_cluster_session.claim_session()
 
     with locking.FileLockIfXdist(f"{pytest_root_tmp}/{cluster_management.CLUSTER_LOCK}"):
         # Save environment info for Allure
@@ -343,7 +343,7 @@ def testenv_setup_teardown(worker_id: str, request: FixtureRequest) -> tp.Genera
 
             last_worker = not list(pytest_root_tmp.glob(f"{running_session_glob}_*"))
 
-            # Don't do any testnet / artifacts cleanup on keyboard interrupt (the dev
+            # Don't do any testnet / artifacts cleanup on keyboard interrupt (the external
             # cluster session is still released in the `finally` block)
             if (session_basetemp / INTERRUPTED_NAME).exists():
                 return None
@@ -353,7 +353,7 @@ def testenv_setup_teardown(worker_id: str, request: FixtureRequest) -> tp.Genera
                 # Perform testnet cleanup
                 _testnet_cleanup(pytest_root_tmp=pytest_root_tmp, pytest_config=request.config)
 
-                if configuration.DEV_CLUSTER_RUNNING:
+                if configuration.USE_EXTERNAL_CLUSTER:
                     # Save cluster artifacts only when requested - it is not desirable to
                     # save them on every pytest invocation on a dev cluster
                     if configuration.FORCE_SAVE_CLUSTER_ARTIFACTS:
@@ -362,7 +362,7 @@ def testenv_setup_teardown(worker_id: str, request: FixtureRequest) -> tp.Genera
                             save_dir=pytest_root_tmp, state_dir=state_dir
                         )
                     else:
-                        LOGGER.info("Not saving cluster artifacts of the dev cluster.")
+                        LOGGER.info("Not saving cluster artifacts of the external cluster.")
                 elif configuration.KEEP_CLUSTERS_RUNNING:
                     # Keep cluster instances running. Stopping them would need to be
                     # handled manually.
@@ -371,16 +371,16 @@ def testenv_setup_teardown(worker_id: str, request: FixtureRequest) -> tp.Genera
                     _save_all_cluster_instances_artifacts(cluster_manager_obj=cluster_manager_obj)
                     _stop_all_cluster_instances(cluster_manager_obj=cluster_manager_obj)
         finally:
-            # Release the dev cluster only after all cleanup is done (this pytest invocation
+            # Release the external cluster only after all cleanup is done (this pytest invocation
             # is still using the cluster while saving its artifacts). Runs also on graceful
             # interrupt (the `return` above) and when the teardown fails. If the process dies
-            # without reaching teardown, the stale-PID check in `dev_session.claim_session`
-            # unblocks the cluster. The "last worker" state is checked here and not reused
-            # from the `try` block, as the block may fail before computing it.
-            if configuration.DEV_CLUSTER_RUNNING and not list(
+            # without reaching teardown, `ext_cluster_session.claim_session` checks for
+            # a stale PID and unblocks the cluster. Recheck whether this is the last worker
+            # here, since the `try` block may have failed before computing it.
+            if configuration.USE_EXTERNAL_CLUSTER and not list(
                 pytest_root_tmp.glob(f"{running_session_glob}_*")
             ):
-                dev_session.release_session()
+                ext_cluster_session.release_session()
 
 
 @pytest.fixture(scope="session", autouse=True)

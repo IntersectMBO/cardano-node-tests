@@ -53,7 +53,7 @@ has_supervisord="$([ -n "$(command -v supervisord)" ]; process_result)" || exit_
 has_supervisorctl="$([ -n "$(command -v supervisorctl)" ]; process_result)" || exit_code=1
 
 in_root_dir="$([ -d "cardano_node_tests" ]; process_result)" || exit_code=1
-dev_cluster="$(is_truthy "${DEV_CLUSTER_RUNNING:-}"; process_result)" || exit_code=1
+dev_cluster="$(is_truthy "${USE_EXTERNAL_CLUSTER:-}"; process_result)" || exit_code=1
 socket_path_set="$([ -n "${CARDANO_NODE_SOCKET_PATH:-}" ]; process_result)" || exit_code=1
 use_dbsync="$([ -n "${DBSYNC_SCHEMA_DIR:-}" ]; process_result "optional")" || exit_code=1
 
