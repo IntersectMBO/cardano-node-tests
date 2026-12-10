@@ -85,7 +85,6 @@ DIJKSTRA_PROTOCOL_PARAM_KEYS = frozenset(
         "perasQuorumThresholdSafetyMargin",
         "perasTargetCommitteeSize",
         "refInputsCostPerDatumByte",
-        "refInputsCostPerMultiAssetPolicy",
         "refScriptCostMultiplier",
         "refScriptCostStride",
     )
@@ -168,17 +167,25 @@ class TestProtocol:
           utxoCostPerByte, and other protocol parameters
         * In Dijkstra+ eras, check that output contains also the new Dijkstra protocol parameter
           keys, e.g. the Leios, Peras, reference input cost, and reference script cost ones
+        * Require exactly one of the current and legacy multi-asset reference input cost keys
+          in Dijkstra+
         * Verify no extra or missing keys in protocol parameters output
         """
         common.get_test_id(cluster)
         protocol_params = cluster.g_query.get_protocol_params()
+        actual_keys = set(protocol_params)
 
-        # The base set is the Conway set, Dijkstra only adds new params.
-        union_with: frozenset[str] = (
-            DIJKSTRA_PROTOCOL_PARAM_KEYS
-            if VERSIONS.cluster_era >= VERSIONS.DIJKSTRA_FIRST
-            else frozenset()
-        )
-        rem: frozenset[str] = frozenset()
+        expected_keys = PROTOCOL_PARAM_KEYS
+        if VERSIONS.cluster_era >= VERSIONS.DIJKSTRA_FIRST:
+            # Ledger PR #6263 replaced the per-policy parameter with a per-byte one.
+            multi_asset_cost_keys = actual_keys & {
+                "refInputsCostPerMultiAssetByte",
+                "refInputsCostPerMultiAssetPolicy",
+            }
+            assert len(multi_asset_cost_keys) == 1, (
+                "Expected one multi-asset reference input cost key, "
+                f"found {sorted(multi_asset_cost_keys)}"
+            )
+            expected_keys = expected_keys.union(DIJKSTRA_PROTOCOL_PARAM_KEYS, multi_asset_cost_keys)
 
-        assert set(protocol_params) == PROTOCOL_PARAM_KEYS.union(union_with).difference(rem)
+        assert actual_keys == expected_keys
