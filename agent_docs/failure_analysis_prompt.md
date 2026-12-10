@@ -12,6 +12,7 @@ Inputs available under `{RUN_DIR}/` (use only what exists):
 - `{RUN_DIR}/errors_all.log` — output of `runner/grep_errors.sh`: case-insensitive grep for `:error:|failed|failure` in `*.stdout`/`*.stderr` files under `testing_artifacts/`, with paths relative to that dir. Rotated logs (`*.stdout.<n>`, `*.stderr.<n>`) are **not** grepped, so a thin or empty `errors_all.log` doesn't prove there were no errors - grep the rotated logs directly when an early crash is suspected
 - `{RUN_DIR}/scheduling.log` — cluster instance manager log
 - `{RUN_DIR}/testrun-report.xml` — junit XML
+- `{RUN_DIR}/failure_history.txt` — failed/broken tests of the earlier failed runs of the same nightly job, newest run first (present only in nightly CI runs)
 - `{RUN_DIR}/monitor.log` - resource snapshots at the configured interval (60 seconds by default
   in current regression runs; older runs used 10 minutes), including host usage, node thread
   scheduling counters, visible cgroup CPU throttling, and available node GC/CPU metrics
@@ -35,6 +36,7 @@ Steps:
 3. For each group: list affected tests (truncate to ~10 with a "+N more" tail), give the most informative 1–3 lines of error context, and classify as one of `node-bug | test-bug | infra-flake | env-issue | unknown` with a short justification.
 4. Skim `{RUN_DIR}/errors_all.log` and `{RUN_DIR}/monitor.log` for anything corroborating (OOM, disk pressure, repeated tracebacks).
 5. When failures look cluster-management related (dead cluster instances, tests stuck waiting for resources), query the `overview` view of the status database — leftover records show which tests were running, which resources were locked and which flags (e.g. `cluster_dead`, `respin_needed`) were set when the run ended.
+6. When `{RUN_DIR}/failure_history.txt` exists, add `recurring` or `new` to each group, next to its classification. A group is `recurring` when at least one of its tests failed in an earlier run with the same error; name those runs. History lines come from the junit XML, so they differ in form from the `count_test_results.py` lines: test names carry the module and class prefix, messages are shorter and worded differently, and `failed`/`broken` can differ. `new` means only "not in the listed runs", and a run that ends with a `+N more` line lists only part of its failures.
 
 Known patterns:
 

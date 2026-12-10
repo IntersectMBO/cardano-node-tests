@@ -74,7 +74,7 @@ on:
         type: string
         default: ""
       history_name:
-        description: "Tcache history name for failed nightly reports, independent of the /results import"
+        description: "Tcache history name: a failed run stores its report under it and reads the earlier reports for its failure analysis; independent of the /results import"
         required: false
         type: string
         default: ""
@@ -188,6 +188,17 @@ jobs:
             mkdir -p run_workdir
             mv deselected_tests.txt run_workdir/
           fi
+      - name: Get failure history
+        if: (success() || failure()) && steps.testing-step.outcome != 'success' && env.HAS_COPILOT_TOKEN == 'true' && inputs.history_name
+        env:
+          TCACHE_BASIC_AUTH: ${{ secrets.TCACHE_BASIC_AUTH }}
+          TCACHE_URL: ${{ secrets.TCACHE_URL }}
+          HISTORY_NAME: ${{ inputs.history_name }}
+        # Best effort, the analysis must run without the history too.
+        continue-on-error: true
+        timeout-minutes: 10
+        run: |
+          runner/get_failure_history.sh "$HISTORY_NAME" run_workdir || :
       - name: Load failure-analysis prompt
         id: load-analysis-prompt
         if: (success() || failure()) && steps.testing-step.outcome != 'success' && env.HAS_COPILOT_TOKEN == 'true'
@@ -343,6 +354,7 @@ jobs:
             run_workdir/deselected_tests.txt
             run_workdir/requirements_coverage.json
             run_workdir/monitor.log
+            run_workdir/failure_history.txt
             run_workdir/failure_analysis.md
             run_workdir/copilot-execution-output.log
             run_workdir/copilot-logs/
