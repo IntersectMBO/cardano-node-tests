@@ -325,36 +325,22 @@ class TestNegativeBlsKeys:
     @allure.link(helpers.get_vcs_link())
     @pytest.mark.testnets
     @pytest.mark.smoke
-    def test_bls_skey_not_accepted_as_ed25519(
+    def test_bls_vkey_not_accepted_as_payment_key(
         self,
         cluster: clusterlib.ClusterLib,
     ):
-        """Try to derive a verification key from a BLS signing key using `key verification-key`.
-
-        The BLS signing key is not an ed25519 key, so it is not accepted by the generic
-        `cardano-cli key verification-key` command.
-
-        Expect failure.
-        """
+        """Reject a BLS verification key when building a payment address."""
         temp_template = common.get_test_id(cluster)
-
         bls_key_pair = cluster.g_node.gen_bls_key_pair(node_name=temp_template)
 
         with pytest.raises(clusterlib.CLIError) as excinfo:
-            cluster.cli(
-                [
-                    "key",
-                    "verification-key",
-                    "--signing-key-file",
-                    str(bls_key_pair.skey_file),
-                    "--verification-key-file",
-                    f"{temp_template}_derived.vkey",
-                ]
+            cluster.g_address.gen_payment_addr(
+                addr_name=temp_template,
+                payment_vkey_file=bls_key_pair.vkey_file,
             )
-        exc_value = str(excinfo.value).replace("Mininimal", "Minimal")
+        exc_value = str(excinfo.value)
         with common.allow_unstable_error_messages():
-            assert "TextEnvelope type error" in exc_value, exc_value
-            assert bls.SKEY_SPEC.envelope_type in exc_value, exc_value
+            assert "Invalid key." in exc_value, exc_value
 
 
 def gen_pool_registration_with_mismatched_pop(
