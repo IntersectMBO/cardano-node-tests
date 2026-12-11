@@ -26,11 +26,12 @@ from cardano_node_tests.utils import node_consistency
 from cardano_node_tests.utils import submit_utils
 from cardano_node_tests.utils import tx_view
 from cardano_node_tests.utils.versions import VERSIONS
+from cardano_node_tests.utils.versions import EraName
 
 pytestmark = [markers.SKIPIF_PLUTUS_UNUSABLE, pytest.mark.plutus]
 
 _CONWAY_ONLY = pytest.mark.skipif(
-    VERSIONS.transaction_era != VERSIONS.CONWAY or VERSIONS.cluster_era != VERSIONS.CONWAY,
+    not (VERSIONS.transaction_era_name == VERSIONS.cluster_era_name == EraName.CONWAY),
     reason="create-script-context supports Conway transactions and UTxOs",
 )
 _REQUIRES_CONTEXT_QUERIES = pytest.mark.skipif(
