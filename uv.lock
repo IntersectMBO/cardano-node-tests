@@ -162,11 +162,13 @@ wheels = [
 
 [[package]]
 name = "cardano-n2n-submit"
-version = "0.1.0"
+version = "0.1.1"
 source = { registry = "https://pypi.org/simple" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/88/89/c81ebb5937ddeef514523e3f38a1cddb6a0a0eca1ec737b7a7237d2d9ebb/cardano_n2n_submit-0.1.0-py3-none-manylinux_2_28_aarch64.whl", hash = "sha256:66d7b2efd1ae6180e8923245b6cbda825ae5c0c2b035981b02b00aea427769e5", size = 704144, upload-time = "2026-12-11T08:26:14.749Z" },
-    { url = "https://files.pythonhosted.org/packages/bf/f9/08e8e1c9a071c9e648a97c39d8e652db583ab7b98dbcea8a2e88e6ed39fb/cardano_n2n_submit-0.1.0-py3-none-manylinux_2_28_x86_64.whl", hash = "sha256:e5f911cf8c47a40d92c8b32f61a967cdff3331734c1fb46133b7244949556e58", size = 730633, upload-time = "2026-12-11T08:26:16.476Z" },
+    { url = "https://files.pythonhosted.org/packages/d3/43/e62ee83e54edde66d2df697112031583c70b67d9a7a8b550cdf3aee62c5a/cardano_n2n_submit-0.1.1-py3-none-manylinux_2_28_aarch64.whl", hash = "sha256:c421dc27c708098c747bc3f0010e85a1570f0d6d6dc016ce7f76a984321b5690", size = 704245, upload-time = "2026-12-11T09:38:46.222Z" },
+    { url = "https://files.pythonhosted.org/packages/8c/91/cee7eaf8e23c213f7fed38c42078495688d18c11767caf68ddbe575723f4/cardano_n2n_submit-0.1.1-py3-none-manylinux_2_28_x86_64.whl", hash = "sha256:a9f07b2c4bc7029beafe25529d6ee5d539bb9ac8380899a671e685639e51f1f4", size = 729469, upload-time = "2026-12-11T09:38:47.907Z" },
+    { url = "https://files.pythonhosted.org/packages/61/8d/d37ffdc581bc07d9b5c87dfd741ed5667ee20dd7a2ee579540794eae9dba/cardano_n2n_submit-0.1.1-py3-none-musllinux_1_2_aarch64.whl", hash = "sha256:10d569216a4481349aa6dbbe9e106483ddac3c11d9d884a51a06da8f0603d258", size = 738855, upload-time = "2026-12-11T09:38:49.281Z" },
+    { url = "https://files.pythonhosted.org/packages/f1/5d/774dafc98f97cd51ba204323c4d7cca3a173df9a956e49b7b2c33f8bb55b/cardano_n2n_submit-0.1.1-py3-none-musllinux_1_2_x86_64.whl", hash = "sha256:8074603b3dfb51f09e96d62eb7ff1883998ef18cc7c2923191a3b6eda2ebb215", size = 760406, upload-time = "2026-12-11T09:38:50.836Z" },
 ]
 
 [[package]]
@@ -221,7 +223,7 @@ docs = [
 requires-dist = [
     { name = "allure-pytest", specifier = ">=2.16.0,<3.0.0" },
     { name = "cardano-clusterlib", specifier = ">=0.10.9rc3,<0.11.0" },
-    { name = "cardano-n2n-submit", marker = "(platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux' and extra == 'n2n-submit'", specifier = "==0.1.0" },
+    { name = "cardano-n2n-submit", marker = "(platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux' and extra == 'n2n-submit'", specifier = "==0.1.1" },
     { name = "cardonnay", specifier = ">=0.4.12rc6,<0.5.0" },
     { name = "cbor2", specifier = ">=6.1.4,<7.0.0" },
     { name = "filelock", specifier = ">=4.2.1,<5.0.0" },

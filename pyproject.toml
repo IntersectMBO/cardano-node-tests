@@ -46,7 +46,7 @@ dependencies = [
 
 [project.optional-dependencies]
 n2n-submit = [
-    "cardano-n2n-submit==0.1.0; sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')",
+    "cardano-n2n-submit==0.1.1; sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')",
 ]
 
 [project.urls]
