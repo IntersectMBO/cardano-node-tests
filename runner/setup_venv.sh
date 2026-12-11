@@ -27,7 +27,7 @@ filter_out_nix
 . "$_VENV_DIR/bin/activate"
 
 if [ -z "$_reqs_installed" ]; then
-  sync_test_venv --active --no-dev
+  sync_test_venv --active --no-dev || return 1
 fi
 
 unset _VENV_DIR _reqs_installed _top_dir

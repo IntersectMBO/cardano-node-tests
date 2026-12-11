@@ -2,10 +2,6 @@
 
 import itertools
 import json
-import os
-import pathlib as pl
-import shutil
-import sysconfig
 
 import allure
 import pytest
@@ -28,35 +24,12 @@ from cardano_node_tests.utils import tx_view
 from cardano_node_tests.utils.versions import VERSIONS
 
 
-def _n2n_submit_command() -> list[str]:
-    """Resolve the submitter command and skip if the executable is missing."""
-    tool = "cardano-n2n-submit"
-    if not (exe := shutil.which(tool)):
-        pytest.skip(f"{tool} is not available on PATH")
-    if not (nix_bintools := os.environ.get("NIX_BINTOOLS")):
-        return [exe]
-
-    # Alpine and NixOS may lack the standard interpreter path used by manylinux wheels.
-    # Only use the Nix loader for the venv binary; PATH overrides manage their own linkage.
-    loader_file = pl.Path(nix_bintools) / "nix-support" / "dynamic-linker"
-    venv_exe = pl.Path(sysconfig.get_path("scripts")) / tool
-    if pl.Path(exe).resolve() != venv_exe.resolve() or not loader_file.is_file():
-        return [exe]
-
-    loader = pl.Path(loader_file.read_text(encoding="utf-8").strip())
-    return [str(loader), "--library-path", str(loader.parent), exe]
-
-
 @pytest.fixture
 def cluster_collateral(
     cluster_manager: cluster_management.ClusterManager,
 ) -> tuple[clusterlib.ClusterLib, list[str]]:
     """Check the submitter before reserving Plutus and an available pool."""
-    submit_cmd = _n2n_submit_command()
-    try:
-        helpers.run_command([*submit_cmd, "--help"])
-    except RuntimeError as exc:
-        pytest.skip(f"Cannot run cardano-n2n-submit: {exc}")
+    submit_cmd = common.require_test_app("cardano-n2n-submit")
 
     pools = cluster_management.Resources.ALL_POOLS
     cluster = cluster_manager.get(
