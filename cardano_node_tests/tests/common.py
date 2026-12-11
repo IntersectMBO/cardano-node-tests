@@ -1,8 +1,11 @@
 import contextlib
 import logging
 import math
+import os
 import pathlib as pl
+import shutil
 import string
+import sysconfig
 import time
 import typing as tp
 
@@ -103,6 +106,36 @@ EPOCH_STOP_BUFFER_BLOCKS = 12
 # Number of mean block intervals in the interval for getting ledger state info, and in the
 # margin after the point where the reward update must be completed
 EPOCH_LEDGER_STATE_BLOCKS = 3
+
+
+def require_test_app(tool: str) -> list[str]:
+    """Return a runnable command for a test app or skip if it is unavailable."""
+    if not (exe := shutil.which(tool)):
+        pytest.skip(f"{tool} is not available on PATH")
+
+    try:
+        helpers.run_command([exe, "--help"])
+    except RuntimeError as exc:
+        # A manylinux wheel's loader may be missing on NixOS. PATH overrides
+        # manage their own linkage, so only try the Nix loader for venv binaries.
+        nix_bintools = os.environ.get("NIX_BINTOOLS")
+        venv_exe = pl.Path(sysconfig.get_path("scripts")) / tool
+        if not nix_bintools or pl.Path(exe).resolve() != venv_exe.resolve():
+            pytest.skip(f"Cannot run {tool}: {exc}")
+
+        loader_file = pl.Path(nix_bintools) / "nix-support" / "dynamic-linker"
+        if not loader_file.is_file():
+            pytest.skip(f"Cannot run {tool}: {exc}")
+
+        try:
+            loader = pl.Path(loader_file.read_text(encoding="utf-8").strip())
+            command = [str(loader), "--library-path", str(loader.parent), exe]
+            helpers.run_command([*command, "--help"])
+        except (OSError, RuntimeError) as loader_exc:
+            pytest.skip(f"Cannot run {tool}: {loader_exc}")
+        return command
+
+    return [exe]
 
 
 def hypothesis_settings(max_examples: int = 100) -> tp.Any:

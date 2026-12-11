@@ -227,14 +227,18 @@ filter_out_nix(){
 
 sync_test_venv() {
   local glibc_version
+  local -a extras=(--extra n2n-submit --extra create-script-context)
   # uv selects the manylinux or musllinux wheel. Older glibc cannot use either.
   if glibc_version="$(getconf GNU_LIBC_VERSION 2>/dev/null)" &&
-     [[ "$glibc_version" =~ ^glibc\ ([0-9]+)\.([0-9]+)$ ]] &&
-     (( BASH_REMATCH[1] < 2 || (BASH_REMATCH[1] == 2 && BASH_REMATCH[2] < 28) )); then
-    uv sync "$@"
-  else
-    uv sync "$@" --extra n2n-submit
+     [[ "$glibc_version" =~ ^glibc\ ([0-9]+)\.([0-9]+)$ ]]; then
+    if (( BASH_REMATCH[1] < 2 || ( BASH_REMATCH[1] == 2 && BASH_REMATCH[2] < 28 ) )); then
+      extras=()
+    elif [ "$(uname -m)" = aarch64 ]; then
+      # create-script-context 0.1.0 has an ARM64 musllinux wheel but no ARM64 manylinux wheel.
+      extras=(--extra n2n-submit)
+    fi
   fi
+  uv sync "$@" "${extras[@]}"
 }
 
 get_node_version() {

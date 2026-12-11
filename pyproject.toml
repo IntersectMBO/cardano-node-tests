@@ -45,6 +45,9 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+create-script-context = [
+    "create-script-context==0.1.0; sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')",
+]
 n2n-submit = [
     "cardano-n2n-submit==0.1.2; sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')",
 ]
