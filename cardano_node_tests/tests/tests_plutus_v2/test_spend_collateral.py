@@ -29,18 +29,19 @@ from cardano_node_tests.utils.versions import VERSIONS
 
 
 def _n2n_submit_command() -> list[str]:
-    """Run the wheel binary with the Nix loader when using the Nix test environment."""
+    """Resolve the submitter command and skip if the executable is missing."""
     tool = "cardano-n2n-submit"
+    if not (exe := shutil.which(tool)):
+        pytest.skip(f"{tool} is not available on PATH")
     if not (nix_bintools := os.environ.get("NIX_BINTOOLS")):
-        return [tool]
+        return [exe]
 
     # Alpine and NixOS may lack the standard interpreter path used by manylinux wheels.
     # Only use the Nix loader for the venv binary; PATH overrides manage their own linkage.
     loader_file = pl.Path(nix_bintools) / "nix-support" / "dynamic-linker"
     venv_exe = pl.Path(sysconfig.get_path("scripts")) / tool
-    exe = shutil.which(tool)
-    if not exe or pl.Path(exe).resolve() != venv_exe.resolve() or not loader_file.is_file():
-        return [tool]
+    if pl.Path(exe).resolve() != venv_exe.resolve() or not loader_file.is_file():
+        return [exe]
 
     loader = pl.Path(loader_file.read_text(encoding="utf-8").strip())
     return [str(loader), "--library-path", str(loader.parent), exe]
@@ -49,8 +50,14 @@ def _n2n_submit_command() -> list[str]:
 @pytest.fixture
 def cluster_collateral(
     cluster_manager: cluster_management.ClusterManager,
-) -> tuple[clusterlib.ClusterLib, str]:
-    """Reserve Plutus and any available pool, and return the cluster and peer address."""
+) -> tuple[clusterlib.ClusterLib, list[str]]:
+    """Check the submitter before reserving Plutus and an available pool."""
+    submit_cmd = _n2n_submit_command()
+    try:
+        helpers.run_command([*submit_cmd, "--help"])
+    except RuntimeError as exc:
+        pytest.skip(f"Cannot run cardano-n2n-submit: {exc}")
+
     pools = cluster_management.Resources.ALL_POOLS
     cluster = cluster_manager.get(
         use_resources=[
@@ -63,7 +70,7 @@ def cluster_collateral(
     ports = cluster_nodes.get_cluster_type().cluster_scripts.get_instance_ports(
         instance_num=cluster_manager.cluster_instance_num
     )
-    return cluster, f"127.0.0.1:{ports.node_ports[pool_num].node}"
+    return cluster, [*submit_cmd, "--peer", f"127.0.0.1:{ports.node_ports[pool_num].node}"]
 
 
 def _mint_collateral_token(
@@ -161,10 +168,6 @@ class TestSpendCollateral:
     @markers.SKIPIF_ON_TESTNET
     @markers.SKIPIF_PLUTUS_UNUSABLE
     @pytest.mark.skipif(
-        shutil.which("cardano-n2n-submit") is None,
-        reason="cardano-n2n-submit is not available on PATH",
-    )
-    @pytest.mark.skipif(
         VERSIONS.cluster_era < VERSIONS.CONWAY_FIRST
         or VERSIONS.transaction_era != VERSIONS.cluster_era,
         reason="node-to-node submission needs matching Conway or Dijkstra cluster and CLI eras",
@@ -173,7 +176,7 @@ class TestSpendCollateral:
     @pytest.mark.dbsync
     def test_spend_collateral(
         self,
-        cluster_collateral: tuple[clusterlib.ClusterLib, str],
+        cluster_collateral: tuple[clusterlib.ClusterLib, list[str]],
         cluster_manager: cluster_management.ClusterManager,
         subtests: pytest_subtests.SubTests,
     ):
@@ -182,7 +185,7 @@ class TestSpendCollateral:
         Check full collection for every supported Plutus version, the combinations of total
         and return collateral, and the return of native assets from token-bearing collateral.
         """
-        cluster, peer = cluster_collateral
+        cluster, submit_cmd = cluster_collateral
         temp_template = common.get_test_id(cluster)
 
         plutus_versions = ["v1", "v2", "v3"]
@@ -195,7 +198,7 @@ class TestSpendCollateral:
                     temp_template=f"{temp_template}_full_{plutus_version}",
                     cluster=cluster,
                     cluster_manager=cluster_manager,
-                    peer=peer,
+                    submit_cmd=submit_cmd,
                     plutus_version=plutus_version,
                 )
 
@@ -209,7 +212,7 @@ class TestSpendCollateral:
                     temp_template=f"{temp_template}_total{int(use_total)}_return{int(use_return)}",
                     cluster=cluster,
                     cluster_manager=cluster_manager,
-                    peer=peer,
+                    submit_cmd=submit_cmd,
                     plutus_version="v2",
                     use_total_collateral=use_total,
                     use_return_collateral=use_return,
@@ -220,7 +223,7 @@ class TestSpendCollateral:
                 temp_template=f"{temp_template}_tokens",
                 cluster=cluster,
                 cluster_manager=cluster_manager,
-                peer=peer,
+                submit_cmd=submit_cmd,
                 plutus_version="v2",
                 use_total_collateral=True,
                 use_return_collateral=True,
@@ -233,7 +236,7 @@ class TestSpendCollateral:
         temp_template: str,
         cluster: clusterlib.ClusterLib,
         cluster_manager: cluster_management.ClusterManager,
-        peer: str,
+        submit_cmd: list[str],
         plutus_version: str,
         use_total_collateral: bool = False,
         use_return_collateral: bool = False,
@@ -337,9 +340,7 @@ class TestSpendCollateral:
         response = json.loads(
             helpers.run_command(
                 [
-                    *_n2n_submit_command(),
-                    "--peer",
-                    peer,
+                    *submit_cmd,
                     "--network-magic",
                     cluster.network_magic,
                     "--tx-file",
