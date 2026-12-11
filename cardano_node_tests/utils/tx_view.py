@@ -7,6 +7,7 @@ import pathlib as pl
 import re
 import types
 import typing as tp
+from collections import Counter
 
 import yaml
 from cardano_clusterlib import clusterlib
@@ -218,9 +219,15 @@ def _check_return_collateral(tx_raw_output: clusterlib.TxRawOutput, tx_loaded: d
     )
 
     if tx_raw_output.return_collateral_txouts:
-        assert tx_raw_output.return_collateral_txouts[0].amount == return_collateral.get(
-            "amount", {}
-        ).get("lovelace"), "Return collateral amount mismatch"
+        expected_amounts: Counter[str] = Counter()
+        for txout in tx_raw_output.return_collateral_txouts:
+            expected_amounts[txout.coin] += txout.amount
+        view_amounts = {
+            coin: amount for amount, coin in _load_coins_data(return_collateral["amount"])
+        }
+        assert view_amounts == expected_amounts, (
+            f"Return collateral amounts mismatch: {view_amounts} != {dict(expected_amounts)}"
+        )
         return_collateral_address = tx_raw_output.return_collateral_txouts[0].address
     else:
         return_collateral_address = tx_raw_output.change_address
