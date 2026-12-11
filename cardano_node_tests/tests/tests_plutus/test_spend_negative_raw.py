@@ -22,6 +22,7 @@ from cardano_node_tests.tests import plutus_common
 from cardano_node_tests.tests.tests_plutus import spend_raw
 from cardano_node_tests.utils import clusterlib_utils
 from cardano_node_tests.utils import helpers
+from cardano_node_tests.utils import submit_utils
 
 LOGGER = logging.getLogger(__name__)
 
@@ -101,6 +102,7 @@ class TestNegative:
         ),
     )
     @markers.PARAM_PLUTUS_VERSION
+    @submit_utils.PARAM_SUBMIT_METHOD
     @pytest.mark.smoke
     def test_invalid_guessing_game(
         self,
@@ -108,6 +110,7 @@ class TestNegative:
         payment_addrs: list[clusterlib.AddressRecord],
         variant: str,
         plutus_version: str,
+        submit_method: str,
     ):
         """Test locking a Tx output with a Plutus script and spending the locked UTxO.
 
@@ -117,7 +120,7 @@ class TestNegative:
 
         * Create a Tx output with a datum hash at the script address
         * Check that the expected amount was locked at the script address
-        * Try to spend the locked UTxO
+        * Submit the spend via the CLI or Submit API
         * Check that the amount was not transferred and collateral UTxO was not spent
         """
         __: tp.Any  # mypy workaround
@@ -162,6 +165,7 @@ class TestNegative:
             plutus_op=plutus_op,
             amount=amount,
             expect_failure=True,
+            submit_method=submit_method,
         )
 
         assert err, "Expected failure did not happen"
