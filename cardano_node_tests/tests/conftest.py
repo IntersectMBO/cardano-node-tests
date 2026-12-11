@@ -101,6 +101,7 @@ def _set_metadata(config: tp.Any) -> None:
     metadata["cardano-cli exe"] = shutil.which("cardano-cli") or ""
     metadata["cardano-node exe"] = shutil.which("cardano-node") or ""
     metadata["cardano-submit-api exe"] = shutil.which("cardano-submit-api") or ""
+    metadata["cardano-n2n-submit exe"] = shutil.which("cardano-n2n-submit") or ""
 
     testrun_name = os.environ.get("TESTRUN_NAME")
     if testrun_name:

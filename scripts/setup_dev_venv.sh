@@ -37,9 +37,9 @@ fi
 filter_out_nix
 
 if is_venv_active; then
-  uv sync --active --group docs --group dev
+  sync_test_venv --active --group docs --group dev
 else
-  uv sync --group docs --group dev
+  sync_test_venv --group docs --group dev
   # shellcheck disable=SC2016
   echo 'Run `source .venv/bin/activate` to activate the virtual env.'
 fi

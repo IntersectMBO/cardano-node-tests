@@ -225,6 +225,19 @@ filter_out_nix(){
   fi
 }
 
+sync_test_venv() {
+  local glibc_version
+  local extras=()
+  # 0.1.0 ships manylinux_2_28 wheels only. Musl environments can still use
+  # a separately supplied submitter on PATH.
+  if glibc_version="$(getconf GNU_LIBC_VERSION 2>/dev/null)" &&
+     [[ "$glibc_version" =~ ^glibc\ ([0-9]+)\.([0-9]+)$ ]] &&
+     (( BASH_REMATCH[1] > 2 || (BASH_REMATCH[1] == 2 && BASH_REMATCH[2] >= 28) )); then
+    extras+=(--extra n2n-submit)
+  fi
+  uv sync "$@" "${extras[@]}"
+}
+
 get_node_version() {
   local version _
   read -r _ version _ < <(cardano-node --version 2>/dev/null)
