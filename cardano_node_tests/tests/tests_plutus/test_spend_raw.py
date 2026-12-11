@@ -21,6 +21,7 @@ from cardano_node_tests.utils import clusterlib_utils
 from cardano_node_tests.utils import dbsync_utils
 from cardano_node_tests.utils import helpers
 from cardano_node_tests.utils import log_errors
+from cardano_node_tests.utils import submit_utils
 from cardano_node_tests.utils import tx_view
 from cardano_node_tests.utils.versions import VERSIONS
 
@@ -517,12 +518,14 @@ class TestLocking:
 
     @allure.link(helpers.get_vcs_link())
     @markers.PARAM_PLUTUS4_VERSION
+    @submit_utils.PARAM_SUBMIT_METHOD
     @pytest.mark.smoke
     def test_always_fails(
         self,
         cluster: clusterlib.ClusterLib,
         payment_addrs: list[clusterlib.AddressRecord],
         plutus_version: str,
+        submit_method: str,
     ):
         """Test locking a Tx output with a Plutus script and spending the locked UTxO.
 
@@ -530,7 +533,7 @@ class TestLocking:
 
         * Create a Tx output with a datum hash at the script address
         * Check that the expected amount was locked at the script address
-        * Try to spend the locked UTxO
+        * Submit the spend via the CLI or Submit API
         * Check that the amount was not transferred, collateral UTxO was not spent
           and the expected error was raised
         """
@@ -572,6 +575,7 @@ class TestLocking:
             plutus_op=plutus_op,
             amount=amount,
             expect_failure=True,
+            submit_method=submit_method,
         )
         assert err, "The script spending was expected to fail."
         with common.allow_unstable_error_messages():

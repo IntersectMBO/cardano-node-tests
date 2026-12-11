@@ -9,6 +9,8 @@ from cardano_node_tests.tests import plutus_common
 from cardano_node_tests.utils import clusterlib_utils
 from cardano_node_tests.utils import dbsync_utils
 from cardano_node_tests.utils import helpers
+from cardano_node_tests.utils import submit_api
+from cardano_node_tests.utils import submit_utils
 from cardano_node_tests.utils import tx_view
 from cardano_node_tests.utils.versions import VERSIONS
 
@@ -141,8 +143,10 @@ def _spend_locked_txin(  # noqa: C901
     expect_failure: bool = False,
     script_valid: bool = True,
     submit_tx: bool = True,
+    *,
+    submit_method: str = submit_utils.SubmitMethods.CLI,
 ) -> tuple[str, clusterlib.TxRawOutput]:
-    """Spend the locked UTxO."""
+    """Spend the locked UTxO, using the selected submission method."""
     assert plutus_op.execution_cost
 
     if fee_txsize is None:
@@ -289,9 +293,12 @@ def _spend_locked_txin(  # noqa: C901
 
     dst_init_balance = cluster_obj.g_query.get_address_balance(dst_addr.address)
     script_utxos_lovelace = [u for u in script_utxos if u.coin == clusterlib.DEFAULT_COIN]
+    use_api = submit_method == submit_utils.SubmitMethods.API
+    submit_bare = submit_api.submit_tx_bare if use_api else cluster_obj.g_transaction.submit_tx_bare
+    submit_error = submit_api.SubmitApiError if use_api else clusterlib.CLIError
 
     if not script_valid:
-        cluster_obj.g_transaction.submit_tx_bare(tx_file=tx_signed)
+        submit_bare(tx_file=tx_signed)
 
         # Check that the collateral UTxO was spent
         try:
@@ -300,8 +307,8 @@ def _spend_locked_txin(  # noqa: C901
             issues.consensus_973.finish_test()
 
         try:
-            cluster_obj.g_transaction.submit_tx_bare(tx_file=tx_signed)
-        except clusterlib.CLIError as exc:
+            submit_bare(tx_file=tx_signed)
+        except submit_error as exc:
             # Check if resubmitting failed because an input UTxO was already spent
             if not helpers.is_inputs_spent_err(str(exc)):
                 raise
@@ -321,8 +328,8 @@ def _spend_locked_txin(  # noqa: C901
         return "", tx_raw_output
 
     if expect_failure:
-        with pytest.raises(clusterlib.CLIError) as excinfo:
-            cluster_obj.g_transaction.submit_tx_bare(tx_file=tx_signed)
+        with pytest.raises(submit_error) as excinfo:
+            submit_bare(tx_file=tx_signed)
         assert cluster_obj.g_query.get_address_balance(dst_addr.address) == dst_init_balance, (
             f"Collateral was spent from `{dst_addr.address}`"
         )
@@ -334,8 +341,12 @@ def _spend_locked_txin(  # noqa: C901
 
         return str(excinfo.value), tx_raw_output
 
-    cluster_obj.g_transaction.submit_tx(
-        tx_file=tx_signed, txins=[t.txins[0] for t in tx_raw_output.script_txins if t.txins]
+    submit_utils.submit_tx(
+        submit_method=submit_method,
+        cluster_obj=cluster_obj,
+        tx_file=tx_signed,
+        txins=[t.txins[0] for t in tx_raw_output.script_txins if t.txins],
+        wait_blocks=cluster_obj.confirm_blocks,
     )
 
     assert cluster_obj.g_query.get_address_balance(dst_addr.address) == dst_init_balance + amount, (
