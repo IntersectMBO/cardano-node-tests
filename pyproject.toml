@@ -44,6 +44,11 @@ dependencies = [
     "requests (>=2.34.2,<3.0.0)",
 ]
 
+[project.optional-dependencies]
+n2n-submit = [
+    "cardano-n2n-submit==0.1.2; sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')",
+]
+
 [project.urls]
 Homepage = "https://tests.cardano.intersectmbo.org/"
 Repository = "https://github.com/IntersectMBO/cardano-node-tests"

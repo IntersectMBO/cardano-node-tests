@@ -161,6 +161,17 @@ wheels = [
 ]
 
 [[package]]
+name = "cardano-n2n-submit"
+version = "0.1.2"
+source = { registry = "https://pypi.org/simple" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/cf/ce/17990fafd65ee9e1ba6b5d6d488203ffe2003b2ebc02ff482ff46c6a8336/cardano_n2n_submit-0.1.2-py3-none-manylinux_2_28_aarch64.whl", hash = "sha256:cdcde13496996da4ebf624b996f3643c2a15ac2ce660a3b9b2d7b1ad1947486f", size = 703835, upload-time = "2026-12-11T12:09:01.719Z" },
+    { url = "https://files.pythonhosted.org/packages/aa/54/26edf2a8282588a47e935ece1d237d3239c64c367bac3e4adc0fef92ad4a/cardano_n2n_submit-0.1.2-py3-none-manylinux_2_28_x86_64.whl", hash = "sha256:16461e1c004544d91f28412722ed290eccbc2a26bda67d6d10843843f9638e64", size = 727834, upload-time = "2026-12-11T11:53:12.576Z" },
+    { url = "https://files.pythonhosted.org/packages/5f/54/534f314baef70c50c890a0f1dec8caa02e1317ff2b7dfab115d44f9cb9db/cardano_n2n_submit-0.1.2-py3-none-musllinux_1_2_aarch64.whl", hash = "sha256:5e05bd1f0e7aa87e69919064080b51747c94b40c6508a9e2c245e59c68d6a361", size = 738462, upload-time = "2026-12-11T12:09:03.141Z" },
+    { url = "https://files.pythonhosted.org/packages/16/6a/e2729b340748485acbc53b3f14b6382b715757313bf29626a72b689b1a53/cardano_n2n_submit-0.1.2-py3-none-musllinux_1_2_x86_64.whl", hash = "sha256:c17eef02b3a9d977a58843274a94b9de12da0cca59df84d559e6570fd9c96297", size = 759720, upload-time = "2026-12-11T12:09:04.373Z" },
+]
+
+[[package]]
 name = "cardano-node-tests"
 version = "0.1.0"
 source = { editable = "." }
@@ -185,6 +196,11 @@ dependencies = [
     { name = "requests" },
 ]
 
+[package.optional-dependencies]
+n2n-submit = [
+    { name = "cardano-n2n-submit", marker = "(platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux'" },
+]
+
 [package.dev-dependencies]
 dev = [
     { name = "ipython" },
@@ -207,6 +223,7 @@ docs = [
 requires-dist = [
     { name = "allure-pytest", specifier = ">=2.16.0,<3.0.0" },
     { name = "cardano-clusterlib", specifier = ">=0.10.9rc3,<0.11.0" },
+    { name = "cardano-n2n-submit", marker = "(platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux' and extra == 'n2n-submit'", specifier = "==0.1.2" },
     { name = "cardonnay", specifier = ">=0.4.12rc6,<0.5.0" },
     { name = "cbor2", specifier = ">=6.1.4,<7.0.0" },
     { name = "filelock", specifier = ">=4.2.1,<5.0.0" },
@@ -224,6 +241,7 @@ requires-dist = [
     { name = "pyyaml", specifier = ">=6.0.3,<7.0.0" },
     { name = "requests", specifier = ">=2.34.2,<3.0.0" },
 ]
+provides-extras = ["n2n-submit"]
 
 [package.metadata.requires-dev]
 dev = [

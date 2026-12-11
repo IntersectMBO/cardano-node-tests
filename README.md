@@ -84,6 +84,10 @@ PostgreSQL is included in the container images; for a host run, put its server
 and client tools on `PATH`. Public-testnet db-sync runs with `BOOTSTRAP_DIR`
 reuse the PostgreSQL instance prepared during bootstrap.
 
+On compatible Linux environments, including Alpine, test setup installs
+`cardano-n2n-submit` from PyPI. With a manual `uv sync`, select it using
+`--extra n2n-submit`.
+
 To run the upgrade test suite directly (requires Nix):
 
 ```sh

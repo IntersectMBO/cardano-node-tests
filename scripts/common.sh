@@ -225,6 +225,18 @@ filter_out_nix(){
   fi
 }
 
+sync_test_venv() {
+  local glibc_version
+  # uv selects the manylinux or musllinux wheel. Older glibc cannot use either.
+  if glibc_version="$(getconf GNU_LIBC_VERSION 2>/dev/null)" &&
+     [[ "$glibc_version" =~ ^glibc\ ([0-9]+)\.([0-9]+)$ ]] &&
+     (( BASH_REMATCH[1] < 2 || (BASH_REMATCH[1] == 2 && BASH_REMATCH[2] < 28) )); then
+    uv sync "$@"
+  else
+    uv sync "$@" --extra n2n-submit
+  fi
+}
+
 get_node_version() {
   local version _
   read -r _ version _ < <(cardano-node --version 2>/dev/null)
