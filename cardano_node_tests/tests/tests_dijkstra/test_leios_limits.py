@@ -1,16 +1,21 @@
 """Isolated honest-producer EB packing limits and the node's wire-limit guard."""
 
+import concurrent.futures
+import contextlib
 import dataclasses
 import hashlib
 import json
 import math
 import pathlib as pl
 import re
+import sqlite3
 import subprocess
 import tempfile
+import threading
 import time
 
 import allure
+import cbor2
 import pytest
 import pytest_subtests
 from cardano_clusterlib import clusterlib
@@ -52,6 +57,8 @@ MEMORY_BUDGET = 100_000
 STEPS_BUDGET = 10_000_000
 SCRIPT = plutus_common.ALWAYS_SUCCEEDS["v2"]
 REF_SCRIPT_SIZE = clusterlib_utils.get_reference_script_size(script_file=SCRIPT.script_file)
+PACKING_FORGED_RE = rf'{leios.EB_FORGED_RE}|"kind"\s*:\s*"LeiosBlockForged"'
+EB_COLLECTION_INTERVAL_SEC = 1
 
 
 def _start_leios_limit_cluster(
@@ -326,6 +333,38 @@ def _prepare_batch(
     )
 
 
+def _read_forged_eb(*, logfile: pl.Path, line: str) -> tuple[int, dict[str, int]] | None:
+    """Return a forged EB's slot and references, or wait for its LeiosDB write."""
+    if match := re.search(leios.EB_FORGED_RE, line):
+        return int(match.group(1)), eb_tests._get_eb_tx_refs(match.group(2))
+
+    # The newer trace gives the EB's identity but omits the transaction references.
+    payload = line if line.startswith("{") else line.split(") ", 1)[1]
+    forged = json.loads(payload)["data"]
+    slot = forged["slot"]
+    eb_hash = bytes.fromhex(forged["hash"])
+    db_dir = logfile.with_name(f"db-{logfile.stem}")
+
+    # The forge trace can precede the database write. Check both partitions in case
+    # the EB has already been promoted by the time the test reads it.
+    for db_file in ("leios.vol.db", "leios.imm.db"):
+        db_uri = (db_dir / db_file).as_uri()
+        with contextlib.closing(sqlite3.connect(f"{db_uri}?mode=ro", uri=True)) as conn:
+            row = conn.execute(
+                "SELECT body FROM ebs WHERE ebSlot = ? AND ebHashBytes = ? AND length(body) > 0",
+                (slot, eb_hash),
+            ).fetchone()
+        if row is None:
+            continue
+        body = row[0]
+        assert hashlib.blake2b(body, digest_size=32).digest() == eb_hash, line
+        assert len(body) == forged["ebSize"], line
+        refs = cbor2.loads(body)
+        assert len(refs) == forged["numTxs"], line
+        return slot, {tx_hash.hex(): size for tx_hash, size in refs.items()}
+    return None
+
+
 def _check_forged_limits(
     *,
     lines: dict[pl.Path, list[str]],
@@ -333,19 +372,22 @@ def _check_forged_limits(
     cap: str,
     limits: dict[str, int],
 ) -> list[dict]:
-    """Check every nonempty forged EB and return full boundary EBs.
+    """Check newly forged EBs and keep lines whose bodies are not readable yet.
 
     These large transactions cost 37 bytes per reference. Consensus reserves the
     widest possible map header (5 bytes), even when the actual header is smaller.
     An EB must contain only known transactions, with their exact wire sizes.
     """
     boundary: list[dict] = []
+    next_cost = min(_get_costs(r)[cap] for r in records.values())
     for path, pool_lines in lines.items():
+        pending = []
         for line in pool_lines:
-            match = re.search(leios.EB_FORGED_RE, line)
-            if not match:
+            eb = _read_forged_eb(logfile=path, line=line)
+            if eb is None:
+                pending.append(line)
                 continue
-            refs = eb_tests._get_eb_tx_refs(match.group(2))
+            slot, refs = eb
             if not refs:
                 continue
             assert refs.keys() <= records.keys(), f"Unaccounted EB transaction: {line}"
@@ -355,19 +397,58 @@ def _check_forged_limits(
                 for dimension in limits
             }
             assert all(measures[d] <= limits[d] for d in limits), (measures, limits, line)
-            next_cost = min(_get_costs(r)[cap] for r in records.values())
             if len(refs) == 3 and measures[cap] + next_cost > limits[cap]:
                 boundary.append(
                     {
                         "pool": path.name,
-                        "slot": int(match.group(1)),
+                        "slot": slot,
                         "references": refs,
                         "measures": measures,
                         "next_candidate_cost": next_cost,
                         "limits": limits,
                     }
                 )
+        lines[path] = pending
     return boundary
+
+
+def _collect_forged_limits(
+    *,
+    searches: dict[pl.Path, logfiles.LogCursor],
+    records: dict[str, _Candidate],
+    cap: str,
+    limits: dict[str, int],
+    finish_collection: threading.Event,
+) -> list[dict]:
+    """Check forge events before pruning can remove their bodies from LeiosDB."""
+    pending_lines: dict[pl.Path, list[str]] = {path: [] for path in searches}
+    boundary: list[dict] = []
+    errors: dict[pl.Path, str] = {}
+    drain_deadline = None
+    while True:
+        # Scan again after the last UTxO query, allowing queued DB writes to land.
+        if finish_collection.is_set() and drain_deadline is None:
+            drain_deadline = time.monotonic() + leios.SEARCH_STEP_SEC
+        eb_tests._collect_lines(
+            searches=searches,
+            regex=PACKING_FORGED_RE,
+            log_errors=errors,
+            lines_per_log=pending_lines,
+        )
+        boundary.extend(
+            _check_forged_limits(lines=pending_lines, records=records, cap=cap, limits=limits)
+        )
+        if drain_deadline is None:
+            finish_collection.wait(EB_COLLECTION_INTERVAL_SEC)
+            continue
+
+        pending = {path.name: lines for path, lines in pending_lines.items() if lines}
+        if not pending:
+            assert not errors, errors
+            return boundary
+        remaining = drain_deadline - time.monotonic()
+        assert remaining > 0, f"Unread forged EB bodies: {pending}; log errors: {errors}"
+        time.sleep(min(EB_COLLECTION_INTERVAL_SEC, remaining))
 
 
 class TestLeiosLimits:
@@ -409,7 +490,9 @@ class TestLeiosLimits:
         transactions into an enlarged mempool.
         Verify that every other EB dimension could hold the entire batch, and that
         three candidates fit but any fourth would exceed only the selected cap.
-        Match every forged EB entry to the signed file's wire hash and size.
+        Match every forged EB entry to the signed file's wire hash and size. Collect
+        block bodies from LeiosDB independently of transaction submission and queries
+        so uncertified EBs can be checked before their bodies are pruned.
         Require a boundary EB and eventual outputs for every submitted transaction.
         Execution cases use known-valid Plutus V2 spends with fixed declared units.
         Reference-byte cases read one script UTxO per payment without executing it,
@@ -525,29 +608,35 @@ class TestLeiosLimits:
             )
             assert sum(measures) > pparams["maxBlockBodySize"], pparams
             searches = logfiles.init_searches(pool_logs)
-            lines: dict[pl.Path, list[str]] = {p: [] for p in pool_logs}
-            errors: dict[pl.Path, str] = {}
-            for record in records.values():
-                cluster.g_transaction.submit_tx_bare(tx_file=record.signed)
-
-            deadline = time.monotonic() + 2 * leios.MAX_SEARCH_SEC
             expected = {f"{r.tx_id}#0" for r in records.values()}
-            while True:
-                eb_tests._collect_lines(
+            finish_collection = threading.Event()
+            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
+                collection = executor.submit(
+                    _collect_forged_limits,
                     searches=searches,
-                    regex=leios.EB_FORGED_RE,
-                    log_errors=errors,
-                    lines_per_log=lines,
+                    records=records,
+                    cap=cap,
+                    limits=limits,
+                    finish_collection=finish_collection,
                 )
-                boundary = _check_forged_limits(
-                    lines=lines, records=records, cap=cap, limits=limits
-                )
-                outputs = cluster.g_query.get_utxo(txin=sorted(expected))
-                if len(outputs) == NUM_TXS:
-                    break
-                assert time.monotonic() < deadline, f"Payments did not settle: {errors}"
-                time.sleep(leios.SEARCH_STEP_SEC)
-            assert not errors, errors
+                try:
+                    for record in records.values():
+                        cluster.g_transaction.submit_tx_bare(tx_file=record.signed)
+
+                    deadline = time.monotonic() + 2 * leios.MAX_SEARCH_SEC
+                    while True:
+                        if collection.done():
+                            collection.result()
+                        outputs = cluster.g_query.get_utxo(txin=sorted(expected))
+                        if len(outputs) == NUM_TXS:
+                            break
+                        remaining = deadline - time.monotonic()
+                        assert remaining > 0, f"Only {len(outputs)}/{NUM_TXS} payments settled"
+                        time.sleep(min(leios.SEARCH_STEP_SEC, remaining))
+                finally:
+                    finish_collection.set()
+                boundary = collection.result()
+
             assert {f"{u.utxo_hash}#{u.utxo_ix}" for u in outputs} == expected, outputs
             assert all(
                 u.address == payment.address and u.amount == 5_000_000 - fee for u in outputs
