@@ -19,7 +19,7 @@ if [ "${RUNNER_NO_NIX:-0}" != 1 ]; then
 experimental-features = nix-command flakes
 allow-import-from-derivation = true
 substituters = https://cache.nixos.org https://cache.iog.io
-trusted-public-keys = hydra.iohk.io:f/Ea+s+dFdN+3Y/G+FDgSq+a5NEWhJGzdjvKNGv0/EQ= cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY=
+trusted-public-keys = cache.iog.io:WRJe6Seo/cztEAe2f1vTQw26eX+7A37tnps9jdUsgJA= cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY=
 EOF
 
   # Search the multi-user profile, then the legacy system and per-root profiles.
