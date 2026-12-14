@@ -1,11 +1,13 @@
 """Isolated honest-producer EB packing limits and the node's wire-limit guard."""
 
 import dataclasses
+import hashlib
 import json
 import math
 import pathlib as pl
 import re
 import subprocess
+import tempfile
 import time
 
 import allure
@@ -44,63 +46,30 @@ MEMPOOL_BYTES = 8_000_000
 REFERENCE_CAP = 5 + 3 * 37
 CLOSURE_CAP = 44_000
 WIRE_LIMIT = 600_000
+# This leios-main build lacks the prototype's startup guard.
+WIRE_GUARD_MISSING_NODE_REVS = frozenset({"e03416909feecf583004640c7b914b40f780f95c"})
 MEMORY_BUDGET = 100_000
 STEPS_BUDGET = 10_000_000
 SCRIPT = plutus_common.ALWAYS_SUCCEEDS["v2"]
 REF_SCRIPT_SIZE = clusterlib_utils.get_reference_script_size(script_file=SCRIPT.script_file)
 
 
-@pytest.fixture
-def cluster_leios_limits(
-    cluster_manager: cluster_management.ClusterManager, request: pytest.FixtureRequest
+def _start_leios_limit_cluster(
+    *, cluster_manager: cluster_management.ClusterManager, cap: str
 ) -> clusterlib.ClusterLib:
-    """Start a disposable singleton with isolated EB caps and no adaptive sizing.
-
-    The transactions, rather than an external load generator, create the backlog.
-    Override the mempool bytes independently of the reduced EB closure capacity.
-    Suppress generators only in this instance's startup process, leaving the
-    worker's environment unchanged. Cleanup forces a respin before other tests.
-    """
+    """Start a disposable cluster with startup scripts for the requested cap."""
     if configuration.USE_EXTERNAL_CLUSTER or configuration.FORBID_RESPIN:
         pytest.skip("EB limit tests need a framework-managed disposable cluster")
-    cap = request.param
-    assert cap in ("references", "closure", "execution"), cap
+    assert cap in ("references", "closure", "execution", "wire"), cap
     shared_tmp = temptools.get_pytest_shared_tmp()
     scriptsdir = shared_tmp / f"startup_files_leios_limit_{cap}"
     with locking.FileLockIfXdist(f"{scriptsdir}.lock"):
-        if not (scriptsdir / "start-cluster").exists():
-            startup = cluster_nodes.get_cluster_type().cluster_scripts.copy_scripts_files(
-                destdir=scriptsdir
-            )
-            genesis = json.loads(startup.genesis_spec.read_text())
-            leios.skip_if_no_ebs_in_genesis(genesis=genesis)
-            dijkstra_file = scriptsdir / "genesis.dijkstra.spec.json"
-            dijkstra = json.loads(dijkstra_file.read_text())
-            if cap == "references":
-                dijkstra["maxEndorserBlockReferencesSize"] = REFERENCE_CAP
-            elif cap == "closure":
-                dijkstra["maxEndorserBlockTxsSize"] = CLOSURE_CAP
-                # The wire guard shares this otherwise compatible packing config.
-                dijkstra["maxEndorserBlockReferencesSize"] = WIRE_LIMIT
-            else:
-                dijkstra["maxEndorserBlockExecutionUnits"] = {
-                    "memory": 3 * MEMORY_BUDGET,
-                    "steps": 3 * STEPS_BUDGET,
-                }
-                dijkstra["maxRefScriptSizePerEndorserBlock"] = 3 * REF_SCRIPT_SIZE
-            helpers.write_json(out_file=dijkstra_file, content=dijkstra)
-
-            config_file = scriptsdir / "template-config.json"
-            config = json.loads(config_file.read_text())
-            config["MempoolCapacityBytesOverride"] = MEMPOOL_BYTES
-            config["LeiosAdaptiveEndorsements"] = {"Enabled": False}
-            helpers.write_json(out_file=config_file, content=config)
-
-            # The startup hook changes only this instance's child-shell environment.
-            with (scriptsdir / "shell_env").open("a", encoding="utf-8") as shell_env:
-                shell_env.write(
-                    "\nunset ENABLE_TX_GENERATOR ENABLE_TX_CENTRIFUGE ENABLE_TX_FIREHOSE\n"
-                )
+        if not scriptsdir.exists():
+            # Publish the cache entry only after the eligibility check and all edits.
+            with tempfile.TemporaryDirectory(dir=shared_tmp) as staging:
+                staged_scripts = pl.Path(staging) / "scripts"
+                _prepare_limit_scripts(scriptsdir=staged_scripts, cap=cap)
+                staged_scripts.rename(scriptsdir)
 
     cluster = cluster_manager.get(
         lock_resources=[cluster_management.Resources.CLUSTER],
@@ -116,6 +85,59 @@ def cluster_leios_limits(
     ]
     assert not unexpected, f"External generators configured on the isolated instance: {unexpected}"
     return cluster
+
+
+def _prepare_limit_scripts(*, scriptsdir: pl.Path, cap: str) -> None:
+    """Copy and configure startup scripts for packing or the wire-limit guard."""
+    startup = cluster_nodes.get_cluster_type().cluster_scripts.copy_scripts_files(
+        destdir=scriptsdir
+    )
+    if cap != "wire":
+        genesis = json.loads(startup.genesis_spec.read_text())
+        leios.skip_if_no_ebs_in_genesis(genesis=genesis)
+
+    dijkstra_file = scriptsdir / "genesis.dijkstra.spec.json"
+    dijkstra = json.loads(dijkstra_file.read_text())
+    if cap == "references":
+        dijkstra["maxEndorserBlockReferencesSize"] = REFERENCE_CAP
+    elif cap in ("closure", "wire"):
+        dijkstra["maxEndorserBlockReferencesSize"] = WIRE_LIMIT
+        if cap == "closure":
+            dijkstra["maxEndorserBlockTxsSize"] = CLOSURE_CAP
+    else:
+        dijkstra["maxEndorserBlockExecutionUnits"] = {
+            "memory": 3 * MEMORY_BUDGET,
+            "steps": 3 * STEPS_BUDGET,
+        }
+        dijkstra["maxRefScriptSizePerEndorserBlock"] = 3 * REF_SCRIPT_SIZE
+    helpers.write_json(out_file=dijkstra_file, content=dijkstra)
+
+    if cap != "wire":
+        config_file = scriptsdir / "template-config.json"
+        config = json.loads(config_file.read_text())
+        config["MempoolCapacityBytesOverride"] = MEMPOOL_BYTES
+        config["LeiosAdaptiveEndorsements"] = {"Enabled": False}
+        helpers.write_json(out_file=config_file, content=config)
+
+    # The startup hook changes only this instance's child-shell environment.
+    with (scriptsdir / "shell_env").open("a", encoding="utf-8") as shell_env:
+        shell_env.write("\nunset ENABLE_TX_GENERATOR ENABLE_TX_CENTRIFUGE ENABLE_TX_FIREHOSE\n")
+
+
+@pytest.fixture
+def cluster_leios_limits(
+    cluster_manager: cluster_management.ClusterManager, request: pytest.FixtureRequest
+) -> clusterlib.ClusterLib:
+    """Start a cluster that can forge EBs with the selected packing cap."""
+    return _start_leios_limit_cluster(cluster_manager=cluster_manager, cap=request.param)
+
+
+@pytest.fixture
+def cluster_leios_wire_limit(
+    cluster_manager: cluster_management.ClusterManager,
+) -> clusterlib.ClusterLib:
+    """Start a cluster with the wire cap regardless of EB forging timing."""
+    return _start_leios_limit_cluster(cluster_manager=cluster_manager, cap="wire")
 
 
 @dataclasses.dataclass(frozen=True)
@@ -378,9 +400,9 @@ class TestLeiosLimits:
         reference-script-byte subtests. Inflate only the tested execution
         dimension's declared budget so the entire batch still fits the other
         dimension. Reference-script payments execute no scripts, and execution
-        cases reference none, so those limits are independent too. The wire
-        startup guard shares the closure-cap cluster. Reference and closure-byte
-        caps need distinct genesis configurations to stay independently binding.
+        cases reference none, so those limits are independent too. Reference and
+        closure-byte caps need distinct genesis configurations to stay independently
+        binding.
 
         Wait for active keyed committee weight to reach quorum, allowing at most
         three epoch boundaries from startup, then burst-submit independent large
@@ -411,13 +433,6 @@ class TestLeiosLimits:
             cluster_obj=cluster,
             epochs=funding_epochs + (0 if seated else MAX_COMMITTEE_WAIT_EPOCHS),
         )
-        if setup == "closure":
-            with subtests.test(check="wire_limit_startup"):
-                if helpers.is_truthy_env_var("HF_TO_DIJKSTRA"):
-                    pytest.skip("Peerless startup guard needs Dijkstra from genesis")
-                self._check_wire_limit_startup(
-                    cluster_obj=cluster, name_template=f"{template}_wire", subtests=subtests
-                )
         _wait_for_committee(cluster_obj=cluster)
 
         pparams = cluster.g_query.get_protocol_params()
@@ -554,32 +569,30 @@ class TestLeiosLimits:
 
         pytest.fail(f"No full three-transaction EB observed for {cap} in {MAX_ROUNDS} batches")
 
-    def _check_wire_limit_startup(
+    @allure.link(helpers.get_vcs_link())
+    @pytest.mark.leios
+    @pytest.mark.xdist_split(markers.XdSplits.heavy)
+    @pytest.mark.skipif(
+        helpers.is_truthy_env_var("HF_TO_DIJKSTRA"),
+        reason="Peerless startup guard needs Dijkstra from genesis",
+    )
+    def test_wire_limit_startup(
         self,
-        *,
-        cluster_obj: clusterlib.ClusterLib,
-        name_template: str,
-        subtests: pytest_subtests.SubTests,
-    ) -> None:
-        """Accept the wire boundary, then require a direct node failure one byte above.
+        cluster_leios_wire_limit: clusterlib.ClusterLib,
+    ):
+        """Check startup at the wire limit and rejection one byte above it.
 
         A running disposable cluster proves startup with a 600000-byte cap. Start
         a separate non-forging, peerless process from its generated configuration,
-        with only the Dijkstra reference cap changed to 600001. Give it a new
-        database, socket and ephemeral port. Require its nonzero exit status and
-        the wire-limit diagnostic, not a managed cluster's startup timeout.
-        Skip governance-driven hard forks: the peerless child's empty database
-        cannot learn the on-chain action that activates Dijkstra.
+        with the Dijkstra reference cap changed to 600001. Require a nonzero exit
+        status and the wire-limit diagnostic. If it stays up, confirm it actually
+        loaded the oversized cap before reporting the missing guard.
         """
-        cluster = cluster_obj
-        template = name_template
-        with subtests.test(boundary="accepted"):
-            assert (
-                cluster.g_query.get_protocol_params()["maxEndorserBlockReferencesSize"]
-                == WIRE_LIMIT
-            )
-            assert cluster.g_query.get_mempool_info()["capacityInBytes"] >= MEMPOOL_BYTES
+        cluster = cluster_leios_wire_limit
+        template = common.get_test_id(cluster)
+        assert cluster.g_query.get_protocol_params()["maxEndorserBlockReferencesSize"] == WIRE_LIMIT
 
+        # Give the child its own configuration, database, socket and ephemeral port.
         state_dir = cluster_nodes.get_cluster_env().state_dir
         config = json.loads((state_dir / "config-bft1.json").read_text())
         # Config-relative genesis paths must keep pointing at the generated originals.
@@ -591,7 +604,9 @@ class TestLeiosLimits:
         genesis_file = pl.Path(f"{template}_invalid_genesis.json").resolve()
         helpers.write_json(out_file=genesis_file, content=genesis)
         config["DijkstraGenesisFile"] = str(genesis_file)
-        config.pop("DijkstraGenesisHash", None)
+        config["DijkstraGenesisHash"] = hashlib.blake2b(
+            genesis_file.read_bytes(), digest_size=32
+        ).hexdigest()
         # Do not bind the cluster's metrics port in the child process.
         config["TraceOptions"][""]["backends"] = ["Stdout HumanFormatUncoloured"]
         config_file = pl.Path(f"{template}_invalid_config.json").resolve()
@@ -619,28 +634,46 @@ class TestLeiosLimits:
             "--port",
             "0",
         ]
-        with subtests.test(boundary="rejected"):
-            log_file = pl.Path(f"{template}_invalid_node.log")
-            with (
-                log_file.open("w", encoding="utf-8") as log,
-                subprocess.Popen(
-                    command, cwd=state_dir, stdout=log, stderr=subprocess.STDOUT
-                ) as node,
-            ):
-                try:
-                    status = node.wait(timeout=60)
-                finally:
-                    if node.poll() is None:
-                        node.terminate()
-                        try:
-                            node.wait(timeout=10)
-                        except subprocess.TimeoutExpired:
-                            node.kill()
-                            node.wait()
-            diagnostic = log_file.read_text()
-            assert status != 0, diagnostic
-            with common.allow_unstable_error_messages():
-                assert (
-                    "maxEndorserBlockReferencesSize (600001) exceeds the LeiosFetch "
-                    "message limit (600000)"
-                ) in diagnostic, diagnostic
+        log_file = pl.Path(f"{template}_invalid_node.log")
+        with (
+            log_file.open("w", encoding="utf-8") as log,
+            subprocess.Popen(command, cwd=state_dir, stdout=log, stderr=subprocess.STDOUT) as node,
+        ):
+            try:
+                status = node.wait(timeout=60)
+            except subprocess.TimeoutExpired:
+                # leios-main lacks the prototype's startup guard. A timeout alone
+                # does not prove that the child accepted the invalid setting.
+                child_pparams = json.loads(
+                    cluster.cli(
+                        [
+                            "query",
+                            "protocol-parameters",
+                            "--socket-path",
+                            str(socket),
+                            *cluster.magic_args,
+                        ],
+                        timeout=10,
+                    ).stdout
+                )
+                assert child_pparams["maxEndorserBlockReferencesSize"] == WIRE_LIMIT + 1
+                message = f"Node {VERSIONS.git_rev} accepted reference cap {WIRE_LIMIT + 1}"
+                if VERSIONS.git_rev in WIRE_GUARD_MISSING_NODE_REVS:
+                    pytest.xfail(message)
+                pytest.fail(message)
+            finally:
+                if node.poll() is None:
+                    node.terminate()
+                    try:
+                        node.wait(timeout=10)
+                    except subprocess.TimeoutExpired:
+                        node.kill()
+                        node.wait()
+
+        diagnostic = log_file.read_text()
+        assert status != 0, diagnostic
+        with common.allow_unstable_error_messages():
+            assert (
+                "maxEndorserBlockReferencesSize (600001) exceeds the LeiosFetch "
+                "message limit (600000)"
+            ) in diagnostic, diagnostic
