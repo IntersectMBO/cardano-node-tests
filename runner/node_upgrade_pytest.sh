@@ -73,6 +73,19 @@ get_dijkstra_genesis_hash() {
   echo "$genesis_hash"
 }
 
+# Run the update and verify the live model lengths even if the update is skipped.
+run_cost_model_setup() {
+  local reports_dir="${1:?}"
+  local pytest_stamp setup_retval=0
+  pytest_stamp="$(mktemp)" || return 1
+  pytest cardano_node_tests/tests/test_node_upgrade.py \
+    -n 0 -k "test_update_cost_models or test_verify_cost_models" \
+    --alluredir="$reports_dir" || setup_retval="$?"
+  ./runner/copy_artifacts.sh "$ARTIFACTS_DIR" "$pytest_stamp" || :
+  rm -f "$pytest_stamp"
+  return "$setup_retval"
+}
+
 #
 # STEP1 - start local cluster and run smoke tests for the first time
 #
@@ -277,8 +290,11 @@ elif [ "$1" = "step2" ]; then
   err_retval=0
   pytest cardano_node_tests/tests/test_node_upgrade.py -k test_ignore_log_errors || err_retval="$?"
 
-  # Update Plutus cost models.
-  pytest cardano_node_tests/tests/test_node_upgrade.py -k test_update_cost_models || exit 6
+  # Install any missing cost model parameters for the base protocol version.
+  if ! run_cost_model_setup "$reports_dir"; then
+    ./runner/create_results.sh "$reports_dir" "$WORKDIR" allure-results-step2 || :
+    exit 6
+  fi
 
   # generate ledger peer snapshot using old node version
   cardano-cli-step1 query ledger-peer-snapshot \
@@ -480,6 +496,12 @@ elif [ "$1" = "step3" ]; then
   if [ "$target_era" = "dijkstra" ]; then
     pytest cardano_node_tests/tests/test_node_upgrade.py -k test_register_pools_bls_keys \
       || exit 6
+  fi
+
+  # Install batch7 costing for the Plutus languages supported by the active protocol version.
+  if ! run_cost_model_setup "$reports_dir"; then
+    ./runner/create_results.sh "$reports_dir" "$WORKDIR" allure-results-step3 || :
+    exit 6
   fi
 
   # Run smoke tests

@@ -86,12 +86,12 @@ the same names and order as the PlutusV3 ones, and both languages use the same
 builtin semantics variant. The genesis from cardonnay gives PlutusV4 only 251
 parameters. Plutus sets the missing parameters to `maxBound`, so a PlutusV4
 policy that uses `multiIndexArray` exceeds any budget without this update.
-The shared setup proposes and checks both languages
-at PV12+, or V3 alone at PV10/PV11, once for all builtin groups in the same test.
-At PV10/PV11 the test installs all 369 V3 parameters, then requires batch7
-protocol rejection: updated costing must not activate the builtins. PV9 keeps
-its existing costing and still runs pre-activation rejection checks; the shared
-update helper's DRep votes are forbidden during Conway bootstrap.
+In regression runs, the shared setup checks both languages at PV12+, or V3 alone
+at PV10/PV11, and proposes only models that need more parameters. At PV10/PV11
+the test requires batch7 protocol rejection even with all 369 V3 parameters
+installed. PV9 keeps its existing costing and still runs pre-activation
+rejection checks; the shared update helper's DRep votes are forbidden during
+Conway bootstrap.
 
 The CLI must also decode PV12 scripts in `transaction policyid` and transaction
 witnesses. Some development builds accept `dijkstra` commands but still decode
@@ -116,9 +116,11 @@ TESTNET_VARIANT=local_fast PROTOCOL_VERSION=12 COMMAND_ERA=dijkstra pytest -v \
 
 Run the same updated-cost selection with `PROTOCOL_VERSION=11 COMMAND_ERA=conway`
 on a `local_fast` PV11 cluster for batch7 V3 pre-activation coverage. V4 groups
-skip because the ledger language itself is unavailable before PV12. If an
-upgrade step prevents the cost-model update, pre-activation groups still run
-with the existing model and must reject the scripts.
+skip because the ledger language itself is unavailable before PV12. In upgrade
+runs, the builtin tests use the models installed by upgrade setup. The runner
+checks the Conway models in step 2. In step 3 it requires batch7 parameters for
+V3 on PV11 and for V3/V4 on PV12. This preserves the batch7 rejection check
+with complete costing when there is no hard fork.
 
 For negative coverage without updating cost models, select
 `-k 'test_builtins_old and batch7'` instead. This covers multiIndexArray and Value
@@ -131,7 +133,8 @@ or `-k v4` with the old-state test selection to select a particular language.
 
 When a cost-model update is needed, the shared setup checks a worst-case wait of
 five epochs against the local 90-minute limit. Long-epoch variants such as
-`leios_fast` can therefore skip the updated-cost test. This guard does not apply
+`leios_fast` can therefore skip the update. In upgrade runs, the runner fails
+setup if the active models are still too short. The wait guard does not apply
 when the cost models are already current or to the old-state negative tests.
 
 Pytest discovers the shared test automatically; the existing `plutus` and `team_plutus`

@@ -1,8 +1,6 @@
 """Minting tests for builtin activation and costing across Plutus ledger languages."""
 
-import json
 import logging
-import pathlib as pl
 import typing as tp
 
 import allure
@@ -103,15 +101,6 @@ BUILTIN_GROUPS = (
     ),
 )
 
-# Install costing before builtin activation, but never propose a ledger language
-# before its own activation. The proposal is filtered to these language keys.
-# Start updates at PV10: the shared voting helper casts DRep votes, which are
-# forbidden for parameter changes during PV9 bootstrap. PV9 keeps its own model.
-COST_MODEL_UPDATES = (
-    (12, {"PlutusV3": 369, "PlutusV4": 369}, "cost_models_list_369_v3_v4.json"),
-    (10, {"PlutusV3": 369}, "cost_models_list_369_v3_v4.json"),
-)
-
 pytestmark = [markers.SKIPIF_PLUTUS_UNUSABLE, markers.SKIPIF_BUILD_UNUSABLE, pytest.mark.plutus]
 
 
@@ -151,40 +140,36 @@ def update_cost_model(
     cluster_manager: cluster_management.ClusterManager,
     temp_template: str,
     protocol_version: int,
-    cost_models: dict,
-) -> None:
-    """Install latest costing for active languages, even before builtin activation.
+    cost_models: dict[str, list[int]],
+) -> dict[str, list[int]]:
+    """Return active cost models, updating them for builtin coverage in regression runs.
 
     Propose V3 alone at PV10/PV11, then V3/V4 once both languages are available.
     Leave PV9 bootstrap costing unchanged because the voting helper needs DReps.
-    Preserve the restrictions on updates and respins in upgrade tests.
+    During upgrades the runner handles cost model updates separately.
     """
-    if UPGRADE_TESTS_STEP and UPGRADE_TESTS_STEP < 3:
+    if UPGRADE_TESTS_STEP:
         LOGGER.info("Skipping cost model update on upgrade step %s", UPGRADE_TESTS_STEP)
-        return
-
-    for proposal in COST_MODEL_UPDATES:
-        if protocol_version >= proposal[0]:
-            break
-    else:
+        return cost_models
+    if protocol_version < 10:
         LOGGER.info("No cost model update for protocol version %s", protocol_version)
-        return
+        return cost_models
 
-    _, required_models, proposal_file = proposal
-    if all(len(cost_models.get(lang, ())) >= size for lang, size in required_models.items()):
-        return
+    languages = (
+        ("PlutusV3", "PlutusV4") if protocol_version >= VERSIONS.DIJKSTRA_FIRST else ("PlutusV3",)
+    )
+    name_template = f"{temp_template}_cost_model_upd"
+    cost_proposal_file = conway_common.prepare_cost_model_update(
+        current_models=cost_models,
+        proposal_file=common.BUILTIN_COST_PROPOSAL_FILE,
+        name_template=name_template,
+        languages=languages,
+    )
+    if cost_proposal_file is None:
+        return cost_models
 
     # Include initial and delayed-ratification waits as well as enactment.
     common.skip_on_long_epochs(cluster_obj=cluster, epochs=5)
-    name_template = f"{temp_template}_cost_model_upd"
-    proposal_models = json.loads(
-        (plutus_common.DATA_DIR / proposal_file).read_text(encoding="utf-8")
-    )
-    cost_proposal_file = pl.Path(f"{name_template}.json")
-    cost_proposal_file.write_text(
-        json.dumps({lang: proposal_models[lang] for lang in required_models}, indent=4),
-        encoding="utf-8",
-    )
 
     pool_user = addrs_common.get_registered_pool_user(
         name_template=name_template, cluster_manager=cluster_manager, cluster_obj=cluster
@@ -193,20 +178,15 @@ def update_cost_model(
         cluster_manager=cluster_manager, cluster_obj=cluster
     )
 
-    # A failed submit/check can still leave an enacted update. Keep upgrade state intact.
-    if not UPGRADE_TESTS_STEP:
-        cluster_manager.set_needs_respin()
-    conway_common.update_cost_model(
+    # A failed submit or check can still leave an enacted update behind.
+    cluster_manager.set_needs_respin()
+    return conway_common.update_cost_model(
         cluster_obj=cluster,
         name_template=name_template,
         governance_data=governance_data,
         cost_proposal_file=cost_proposal_file,
         pool_user=pool_user,
     )
-    enacted_models = cluster.g_query.get_protocol_params()["costModels"]
-    assert all(
-        len(enacted_models.get(lang, ())) >= size for lang, size in required_models.items()
-    ), "Builtin cost models were not enacted"
 
 
 class TestPlutusBuiltins:
@@ -295,29 +275,26 @@ class TestPlutusBuiltins:
         cluster_plutus: clusterlib.ClusterLib,
         subtests: pytest_subtests.SubTests,
     ):
-        """Share one supported cost-model update across all applicable script groups.
+        """Check each script group with the active cost models and protocol version.
 
         Run each ledger/Core variant independently with its language-specific cost
         model and protocol requirements. Unsupported languages and known CLI gaps
         skip only their own groups. Reuse detailed batch7 minting/budget/db-sync
-        checks once fully enabled. Do not update before upgrade step3 or respin an
-        upgrade cluster. Newly supported groups also participate in upgrade tests.
-        Run batch7 V3 before PV12 with updated costing and require protocol
-        rejection. Still exercise that rejection if an upgrade step leaves the
-        old model in place; only activated groups require sufficient costing here.
+        checks once fully enabled. Share one cost model update in regression runs
+        and use the runner's cost models in upgrade runs. Require batch7 V3
+        rejection before PV12 whether or not its costing has been installed.
         """
         cluster = cluster_plutus
         temp_template = common.get_test_id(cluster)
         pparams = cluster.g_query.get_protocol_params()
         protocol_version = pparams["protocolVersion"]["major"]
-        update_cost_model(
+        cost_models = update_cost_model(
             cluster=cluster,
             cluster_manager=cluster_manager,
             temp_template=temp_template,
             protocol_version=protocol_version,
             cost_models=pparams["costModels"],
         )
-        cost_models = cluster.g_query.get_protocol_params()["costModels"]
 
         for original_group in BUILTIN_GROUPS:
             with subtests.test(group=original_group.name):
