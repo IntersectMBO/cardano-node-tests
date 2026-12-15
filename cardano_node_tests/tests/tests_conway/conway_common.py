@@ -540,6 +540,40 @@ def propose_pparams_update(
     )
 
 
+def get_cost_model_updates(
+    *,
+    current_models: dict[str, list[int]],
+    proposal_file: pl.Path,
+    languages: tuple[str, ...] = (),
+) -> dict[str, list[int]]:
+    """Return missing or shorter models for the selected languages, or for all if none are set."""
+    proposal_models = json.loads(proposal_file.read_text(encoding="utf-8"))
+    return {
+        lang: model
+        for lang, model in proposal_models.items()
+        if (not languages or lang in languages) and len(current_models.get(lang, ())) < len(model)
+    }
+
+
+def prepare_cost_model_update(
+    *,
+    current_models: dict[str, list[int]],
+    proposal_file: pl.Path,
+    name_template: str,
+    languages: tuple[str, ...] = (),
+) -> pl.Path | None:
+    """Write a proposal for missing or shorter models in the selected languages."""
+    updates = get_cost_model_updates(
+        current_models=current_models, proposal_file=proposal_file, languages=languages
+    )
+    if not updates:
+        return None
+
+    cost_proposal_file = pl.Path(f"{name_template}.json")
+    cost_proposal_file.write_text(json.dumps(updates, indent=4), encoding="utf-8")
+    return cost_proposal_file
+
+
 def update_cost_model(
     cluster_obj: clusterlib.ClusterLib,
     name_template: str,

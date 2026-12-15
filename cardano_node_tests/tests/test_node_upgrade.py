@@ -2,6 +2,7 @@
 
 import json
 import logging
+import pathlib as pl
 import shutil
 
 import allure
@@ -34,6 +35,16 @@ UPGRADE_TESTS_STEP = helpers.get_env_int("UPGRADE_TESTS_STEP", 0)
 pytestmark = [
     pytest.mark.skipif(not UPGRADE_TESTS_STEP, reason="not upgrade testing"),
 ]
+
+
+def _cost_model_proposal(protocol_version: int) -> tuple[pl.Path, tuple[str, ...]]:
+    """Select the proposal file and any language filter for the current upgrade step."""
+    if protocol_version >= VERSIONS.DIJKSTRA_FIRST:
+        return common.BUILTIN_COST_PROPOSAL_FILE, ()
+    if UPGRADE_TESTS_STEP == 3:
+        # Price batch7 to test that Conway rejects it even when its costs are configured.
+        return common.BUILTIN_COST_PROPOSAL_FILE, ("PlutusV3",)
+    return common.COST_PROPOSAL_FILE, ()
 
 
 @pytest.fixture
@@ -124,29 +135,44 @@ class TestSetup:
             )
 
     @allure.link(helpers.get_vcs_link())
-    @pytest.mark.skipif(UPGRADE_TESTS_STEP != 2, reason="runs only on step 2 of upgrade testing")
+    @pytest.mark.skipif(
+        UPGRADE_TESTS_STEP not in (2, 3), reason="runs only on upgrade steps 2 and 3"
+    )
     def test_update_cost_models(
         self,
         cluster_manager: cluster_management.ClusterManager,
         cluster_singleton: clusterlib.ClusterLib,
-        pool_user_singleton: clusterlib.PoolUser,
     ):
-        """Test cost model update.
+        """Install cost models for the active protocol when newer parameters are needed.
 
-        Test updating Plutus cost models after node upgrade. Runs only on step 2 of upgrade
-        testing sequence.
-
-        * Load cost model proposal from JSON file (PlutusV1, PlutusV2 and PlutusV3 models)
-        * Get default governance data (DReps, committee members, pools)
-        * Submit cost model update governance action
-        * Vote and ratify the cost model update
-        * Wait for enactment
-        * Verify updated cost models are active
+        Use the Conway V1-V3 models during the mixed-version step. In step 3, price
+        batch7 for V3 on Conway or V3 and V4 on Dijkstra. Propose only missing or
+        shorter models, then verify ratification and enactment.
         """
         cluster = cluster_singleton
         temp_template = common.get_test_id(cluster)
-        cost_proposal_file = common.COST_PROPOSAL_FILE
+        pparams = cluster.g_query.get_protocol_params()
+        protocol_version = pparams["protocolVersion"]["major"]
+        if protocol_version < 10:
+            pytest.skip(
+                f"Cost model update requires DRep voting at PV10+, got PV{protocol_version}"
+            )
 
+        proposal_file, languages = _cost_model_proposal(protocol_version)
+        cost_proposal_file = conway_common.prepare_cost_model_update(
+            current_models=pparams["costModels"],
+            proposal_file=proposal_file,
+            name_template=f"{temp_template}_pv{protocol_version}_cost_models",
+            languages=languages,
+        )
+        if cost_proposal_file is None:
+            pytest.skip(f"Cost models already have enough parameters at PV{protocol_version}")
+
+        common.skip_on_long_epochs(cluster_obj=cluster, epochs=5)
+
+        pool_user = addrs_common.get_registered_pool_user(
+            name_template=temp_template, cluster_manager=cluster_manager, cluster_obj=cluster
+        )
         governance_data = governance_setup.get_default_governance(
             cluster_manager=cluster_manager, cluster_obj=cluster
         )
@@ -155,7 +181,28 @@ class TestSetup:
             name_template=temp_template,
             governance_data=governance_data,
             cost_proposal_file=cost_proposal_file,
-            pool_user=pool_user_singleton,
+            pool_user=pool_user,
+        )
+
+    @allure.link(helpers.get_vcs_link())
+    @pytest.mark.skipif(
+        UPGRADE_TESTS_STEP not in (2, 3), reason="runs only on upgrade steps 2 and 3"
+    )
+    def test_verify_cost_models(self, cluster_singleton: clusterlib.ClusterLib):
+        """Require the active cost models to meet the upgrade step's parameter lengths."""
+        pparams = cluster_singleton.g_query.get_protocol_params()
+        protocol_version = pparams["protocolVersion"]["major"]
+        current_models = pparams["costModels"]
+        proposal_file, languages = _cost_model_proposal(protocol_version)
+        missing_models = conway_common.get_cost_model_updates(
+            current_models=current_models, proposal_file=proposal_file, languages=languages
+        )
+        short_models = {
+            lang: f"{len(current_models.get(lang, ()))} of {len(model)}"
+            for lang, model in missing_models.items()
+        }
+        assert not short_models, (
+            f"Insufficient cost model parameters at PV{protocol_version}: {short_models}"
         )
 
     @allure.link(helpers.get_vcs_link())

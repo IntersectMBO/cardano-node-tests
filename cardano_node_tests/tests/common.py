@@ -27,6 +27,7 @@ LOGGER = logging.getLogger(__name__)
 DATA_DIR = pl.Path(__file__).parent / "data"
 
 COST_PROPOSAL_FILE = DATA_DIR / "cost_models_list_332_350_v2_v3.json"
+BUILTIN_COST_PROPOSAL_FILE = DATA_DIR / "cost_models_list_369_v3_v4.json"
 
 # Layout of a stake pool registration certificate, which is a CBOR array. The Dijkstra
 # certificate has one item more than the Conway one - the BLS key with its proof of possession.
