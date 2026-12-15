@@ -32,10 +32,12 @@ import re
 import time
 import typing as tp
 from collections import Counter
+from collections import defaultdict
 
 import allure
 import pytest
 import pytest_subtests
+import yaml
 from cardano_clusterlib import clusterlib
 
 from cardano_node_tests.cluster_management import cluster_management
@@ -63,10 +65,51 @@ pytestmark = [
     pytest.mark.skipif(bool(leios.SKIP_REASON), reason=leios.SKIP_REASON),
 ]
 
-_ALL_POOLS_MSGS_SET = frozenset(leios.EB_MSGS_ALL_POOLS)
-_ANY_POOL_MSGS_SET = frozenset(leios.EB_MSGS_ANY_POOL)
 _VOTING_MSGS_SET = frozenset(leios.VOTING_MSGS)
 _PRE_VOTING_MSGS_SET = frozenset((*leios.VOTING_MSGS, leios.NOT_ON_COMMITTEE_MSG))
+
+EB_LOGS_PEER_VOTE_NAMESPACE = "Consensus.LeiosPeer.VoteAcquired"
+EB_LOGS_MACHINE_BACKEND = "Stdout MachineFormat"
+EB_LOGS_STDOUT_BACKENDS = {
+    EB_LOGS_MACHINE_BACKEND,
+    "Stdout HumanFormatColoured",
+    "Stdout HumanFormatUncoloured",
+}
+EB_LOGS_TRACE_LEVELS = {
+    "LeiosNotify.Remote.Receive.BlockAnnouncement": "Debug",
+    "Consensus.LeiosKernel.FetchBodyArrival": "Debug",
+    EB_LOGS_PEER_VOTE_NAMESPACE: "Debug",
+    "Consensus.LeiosKernel.Db.WriteJobDone": "Debug",
+    "Consensus.LeiosKernel.BlockAcquired": "Info",
+    "Consensus.LeiosKernel.BlockTxsAcquired": "Info",
+    "Consensus.LeiosKernel.Voted": "Info",
+    "Consensus.LeiosKernel.Certified": "Info",
+    "Consensus.LeiosKernel.BlockForged": "Info",
+    "Consensus.LeiosKernel.BlockAnnounced": "Info",
+    "Consensus.LeiosKernel.BlockCertified": "Info",
+}
+EB_LOGS_PER_POOL_KINDS = (
+    "LeiosBlockAcquired",
+    "LeiosBlockTxsAcquired",
+    "LeiosVoteAcquired",
+    "LeiosVoted",
+    "LeiosCertified",
+)
+EB_LOGS_FORGE_KINDS = ("LeiosBlockForged", "LeiosBlockAnnounced", "LeiosBlockCertified")
+EB_LOGS_STRUCTURED_RE = (
+    r'"kind"\s*:\s*"(?:'
+    + "|".join(
+        (
+            *EB_LOGS_PER_POOL_KINDS,
+            *EB_LOGS_FORGE_KINDS,
+            "LeiosDbWriteJobDone",
+            "LeiosFetchBodyArrival",
+            "MsgLeiosBlockAnnouncement",
+        )
+    )
+    + ')"'
+)
+EB_LOGS_TEXT_RE = "|".join((*leios.EB_MSGS_ALL_POOLS, *leios.EB_MSGS_ANY_POOL))
 
 # Max number of new blocks to wait for while the expected messages are showing up in
 # the logs. Certification of an EB needs a quorum of votes and an RB that announces it,
@@ -144,6 +187,126 @@ def _get_cluster_leios(
 def cluster_leios(cluster_manager: cluster_management.ClusterManager) -> clusterlib.ClusterLib:
     """Return a cluster instance that is able to produce Leios endorser blocks."""
     return _get_cluster_leios(cluster_manager=cluster_manager)
+
+
+def _has_leios_main_traces(*, tmp_path: pl.Path) -> bool:
+    """Detect the node's Leios trace API independently of its runtime config."""
+    # trace-documentation requires a config, but the available namespaces are built in.
+    config_file = tmp_path / "trace-probe.json"
+    helpers.write_json(out_file=config_file, content={"TraceOptions": {}})
+    namespaces_file = tmp_path / "trace-namespaces.txt"
+    helpers.run_command(
+        [
+            "cardano-node",
+            "trace-documentation",
+            "--config",
+            config_file,
+            "--output-file",
+            "/dev/null",
+            "--output-namespace-list",
+            namespaces_file,
+        ]
+    )
+    # The prototype logs acquired votes under LeiosKernel and needs no extra TraceOptions.
+    return EB_LOGS_PEER_VOTE_NAMESPACE in namespaces_file.read_text().splitlines()
+
+
+def _read_eb_trace_options(*, config_file: pl.Path) -> dict[str, dict]:
+    """Read trace options from a pool config or its referenced JSON or YAML files."""
+    config = yaml.safe_load(config_file.read_text())
+    if "Configuration" in config:
+        config = config["Configuration"].get("HermodTracing") or {}
+
+    # A node config envelope can refer to a trace file, which can itself redirect up
+    # to four times. Each relative reference is based on the file that contains it.
+    for _ in range(6):
+        tracing = config if isinstance(config, str) else config.get("HermodTracing", config)
+        if not isinstance(tracing, str):
+            tracing = tracing or {}
+            options: dict[str, dict] = config.get(
+                "TraceOptions", tracing.get("Options", tracing.get("TraceOptions", {}))
+            )
+            return options
+        config_file = config_file.parent / tracing
+        config = yaml.safe_load(config_file.read_text())
+    msg = f"Too many tracing config redirects at '{config_file}'."
+    raise ValueError(msg)
+
+
+def _skip_unless_eb_log_traces_enabled() -> None:
+    """Skip if an existing leios-main pool cannot log the required Leios events."""
+    state_dir = cluster_nodes.get_cluster_env().state_dir
+    pool_configs = [
+        state_dir / f"config-{logfile.stem}.json"
+        for logfile in sorted(state_dir.glob("pool*.stdout"))
+    ]
+    if not pool_configs or not all(config_file.is_file() for config_file in pool_configs):
+        pytest.skip(f"Cannot check Leios trace settings: pool configs missing in '{state_dir}'.")
+
+    missing = []
+    for config_file in pool_configs:
+        options = _read_eb_trace_options(config_file=config_file)
+        for namespace, level in EB_LOGS_TRACE_LEVELS.items():
+            # Trace options are inherited from the closest ancestor with that option.
+            parts = namespace.split(".")
+            parents = (".".join(parts[:depth]) for depth in range(1, len(parts) + 1))
+            effective: dict = {}
+            for prefix in ("", "_root_", *parents):
+                settings = options.get(prefix, {})
+                effective.update(
+                    (key, value) for key, value in settings.items() if value is not None
+                )
+            has_level = effective.get("severity") in {level, "Debug"}
+            backends = effective.get("backends", [EB_LOGS_MACHINE_BACKEND])
+            if level == "Debug":
+                has_stdout = EB_LOGS_MACHINE_BACKEND in backends
+                stdout = EB_LOGS_MACHINE_BACKEND
+            else:
+                has_stdout = bool(EB_LOGS_STDOUT_BACKENDS.intersection(backends))
+                stdout = "a stdout backend"
+            if not (has_level and has_stdout):
+                missing.append(f"{config_file.name}: {namespace} ({level}, {stdout})")
+    if missing:
+        pytest.skip(
+            "Enable the required Leios trace levels and stdout backends: " + "; ".join(missing)
+        )
+
+
+@pytest.fixture
+def cluster_leios_logs(
+    cluster_manager: cluster_management.ClusterManager, tmp_path: pl.Path
+) -> tuple[clusterlib.ClusterLib, bool]:
+    """Return a cluster with the required traces and whether it uses leios-main traces."""
+    structured = _has_leios_main_traces(tmp_path=tmp_path)
+    if configuration.USE_EXTERNAL_CLUSTER or configuration.FORBID_RESPIN:
+        cluster_obj = _get_cluster_leios(cluster_manager=cluster_manager)
+        if structured:
+            _skip_unless_eb_log_traces_enabled()
+        return cluster_obj, structured
+
+    scriptsdir = tmp_path / "leios_logs"
+    startup = cluster_nodes.get_cluster_type().cluster_scripts.copy_scripts_files(
+        destdir=scriptsdir
+    )
+    genesis = json.loads(startup.genesis_spec.read_text())
+    leios.skip_if_no_ebs_in_genesis(genesis=genesis)
+
+    if structured:
+        config_file = scriptsdir / "template-config.json"
+        config = json.loads(config_file.read_text())
+        trace_options = config["TraceOptions"]
+        for namespace, level in EB_LOGS_TRACE_LEVELS.items():
+            trace_options.setdefault(namespace, {}).update(
+                severity=level, backends=[EB_LOGS_MACHINE_BACKEND]
+            )
+        helpers.write_json(out_file=config_file, content=config)
+
+    cluster_obj = cluster_manager.get(
+        lock_resources=[cluster_management.Resources.CLUSTER],
+        cleanup=True,
+        scriptsdir=scriptsdir,
+    )
+    return cluster_obj, structured
 
 
 @pytest.fixture
@@ -285,31 +448,93 @@ def _get_missing_msgs_errors(*, found_per_pool: dict[pl.Path, set[str]]) -> list
     return errors
 
 
+def _read_eb_log_events(*, lines: list[str]) -> dict[str, list[dict]]:
+    """Group structured Leios events by kind, unwrapping received announcements."""
+    events: dict[str, list[dict]] = defaultdict(list)
+    for line in lines:
+        if not re.search(EB_LOGS_STRUCTURED_RE, line):
+            continue
+        # Human-format stdout can prefix the JSON with a colored header.
+        payload = line[line.index("{") :]
+        event = json.loads(payload)["data"]
+        if event["kind"] == "Recv" and event["msg"]["kind"] == "MsgLeiosBlockAnnouncement":
+            event = event["msg"]
+        events[event["kind"]].append(event)
+    return events
+
+
+def _get_eb_logs_errors(*, lines_per_pool: dict[pl.Path, list[str]], structured: bool) -> list[str]:
+    """Check equivalent Leios activity in prototype text or leios-main JSON traces."""
+    if not structured:
+        return _get_missing_msgs_errors(
+            found_per_pool={
+                path: {
+                    regex
+                    for regex in (*leios.EB_MSGS_ALL_POOLS, *leios.EB_MSGS_ANY_POOL)
+                    if any(re.search(regex, line) for line in lines)
+                }
+                for path, lines in lines_per_pool.items()
+            }
+        )
+
+    errors: list[str] = []
+    kinds: set[str] = set()
+    stored = False
+    certified_and_announced = False
+    for pool_log, lines in lines_per_pool.items():
+        events = _read_eb_log_events(lines=lines)
+        kinds.update(events)
+        errors.extend(
+            f"No {kind} in '{pool_log}'." for kind in EB_LOGS_PER_POOL_KINDS if not events.get(kind)
+        )
+        received = {
+            (msg["ebSlot"], msg["ebHash"])
+            for msg in events.get("MsgLeiosBlockAnnouncement", [])
+            if "ebHash" in msg
+        }
+        acquired = {
+            (event["ebSlot"], event["ebHash"]) for event in events.get("LeiosBlockAcquired", [])
+        }
+        fetched = {
+            (event["ebSlot"], event["ebHash"])
+            for event in events.get("LeiosFetchBodyArrival", [])
+            if event["goodBytes"] > 0
+        }
+        if not received:
+            errors.append(f"No incoming Leios block announcement in '{pool_log}'.")
+        elif not received & acquired & fetched:
+            errors.append(
+                f"No body fetched from a peer for an incoming announcement in '{pool_log}'."
+            )
+
+        stored |= any(
+            event["job"].startswith("WriteEbBody ")
+            for event in events.get("LeiosDbWriteJobDone", [])
+        )
+        announced_slots = {event["ebSlot"] for event in events.get("LeiosBlockAnnounced", [])}
+        certified_slots = {event["atSlot"] for event in events.get("LeiosBlockCertified", [])}
+        certified_and_announced |= bool(announced_slots & certified_slots)
+
+    errors.extend(
+        f"No {kind} in any pool log." for kind in EB_LOGS_FORGE_KINDS if kind not in kinds
+    )
+    if not stored:
+        errors.append("No completed LeiosDB endorser block body write in any pool log.")
+    if not certified_and_announced:
+        errors.append("No ranking block both certified and announced an EB in any pool log.")
+    return errors
+
+
 def _collect_eb_msgs(
-    *, cluster_obj: clusterlib.ClusterLib, pool_logs: list[pl.Path]
-) -> tuple[dict[pl.Path, set[str]], list[str]]:
-    """Wait for new blocks and collect the expected EB messages from the pool logs.
-
-    Each round searches only the part of a log that was appended since the previous
-    round, and only for the messages that are still missing there, so waiting for many
-    blocks doesn't mean reading the whole log over and over.
-
-    Args:
-        cluster_obj: An instance of `clusterlib.ClusterLib`.
-        pool_logs: Log files of the block producing nodes.
-
-    Returns:
-        The EB messages found in each pool log, and the problems that got in the way of
-        the search - a log file that could not be searched, or a stalled chain. They
-        explain a missing message, so they are reported only together with one.
-    """
+    *, cluster_obj: clusterlib.ClusterLib, pool_logs: list[pl.Path], structured: bool
+) -> list[str]:
+    """Wait for the expected EB activity and report missing traces and search errors."""
     searches = logfiles.init_searches(pool_logs)
+    regex = EB_LOGS_STRUCTURED_RE if structured else EB_LOGS_TEXT_RE
+    lines_per_pool: dict[pl.Path, list[str]] = {path: [] for path in pool_logs}
     stall_error = ""
     log_errors: dict[pl.Path, str] = {}
-
-    def _missing_msgs(search: logfiles.LogCursor) -> tp.Collection[str]:
-        found_any_pool = {m for s in searches.values() for m in s.found}
-        return (_ALL_POOLS_MSGS_SET - search.found) | (_ANY_POOL_MSGS_SET - found_any_pool)
+    errors: list[str] = []
 
     for __ in range(MAX_WAIT_BLOCKS // WAIT_BLOCKS_STEP):
         try:
@@ -319,17 +544,22 @@ def _collect_eb_msgs(
             # report what was still missing and not just the stall itself.
             stall_error = f"The chain stalled while waiting for new blocks: {err}"
 
-        logfiles.search_round(searches=searches, missing_msgs=_missing_msgs, log_errors=log_errors)
-
-        found_per_pool = {p: s.found for p, s in searches.items()}
-        if stall_error or not _get_missing_msgs_errors(found_per_pool=found_per_pool):
+        _collect_lines(
+            searches=searches,
+            regex=regex,
+            log_errors=log_errors,
+            lines_per_log=lines_per_pool,
+            join_rotated_lines=True,
+        )
+        errors = _get_eb_logs_errors(lines_per_pool=lines_per_pool, structured=structured)
+        if stall_error or not errors:
             break
 
-    problems = list(log_errors.values())
-    if stall_error:
-        problems.append(stall_error)
-
-    return {p: s.found for p, s in searches.items()}, problems
+    if errors:
+        errors.extend(log_errors.values())
+        if stall_error:
+            errors.append(stall_error)
+    return errors
 
 
 def _collect_pre_voting_msgs(
@@ -458,43 +688,44 @@ class TestLeios:
     """Tests for Leios endorser blocks."""
 
     @allure.link(helpers.get_vcs_link())
-    # Scheduled at the end of the testrun, so that the cluster instance is already past
-    # `leios.VOTING_START_EPOCH` and the wait for it is a no-op
-    @pytest.mark.order(-10)
     @pytest.mark.long
+    @pytest.mark.xdist_split(markers.XdSplits.heavy)
     def test_eb_logs(
         self,
-        cluster_leios: clusterlib.ClusterLib,
+        cluster_leios_logs: tuple[clusterlib.ClusterLib, bool],
     ):
         """Check that the nodes report the expected endorser block activity.
 
         * Wait for the epoch in which the voting committee becomes active
         * Record the current end of each pool log file
         * Wait for new blocks to be created
-        * Check that each pool reports EB announcements, votes and certificates
+        * Check that each pool reports EB announcements, body and transaction
+          acquisition, votes, and certificates. On leios-main, match the announcement
+          and body acquisition to a successful fetch from a peer
         * Check that at least one pool reports forging, announcing, storing and
           certifying an EB
         """
-        cluster = cluster_leios
+        cluster, structured = cluster_leios_logs
         # Waits for up to `leios.VOTING_START_EPOCH` epochs, and then up to
         # `MAX_WAIT_BLOCKS` blocks (an epoch on `leios_fast`)
-        common.skip_on_long_epochs(cluster_obj=cluster, epochs=leios.VOTING_START_EPOCH + 1)
+        voting_epoch = (
+            0
+            if leios.is_committee_seated_in_genesis(cluster_obj=cluster)
+            else leios.VOTING_START_EPOCH
+        )
+        common.skip_on_long_epochs(cluster_obj=cluster, epochs=voting_epoch + 1)
         common.get_test_id(cluster)
 
         # Votes and certificates cannot show up in the logs before the voting committee
         # is active, so searching for them earlier would always fail
-        cluster.wait_for_epoch(epoch_no=leios.VOTING_START_EPOCH, padding_seconds=5)
+        if voting_epoch:
+            cluster.wait_for_epoch(epoch_no=voting_epoch, padding_seconds=5)
 
         state_dir = cluster_nodes.get_cluster_env().state_dir
         pool_logs = sorted(state_dir.glob("pool*.stdout"))
         assert pool_logs, f"No pool log files found in '{state_dir}'"
 
-        found_per_pool, search_problems = _collect_eb_msgs(cluster_obj=cluster, pool_logs=pool_logs)
-
-        errors = _get_missing_msgs_errors(found_per_pool=found_per_pool)
-        if errors:
-            errors.extend(search_problems)
-
+        errors = _collect_eb_msgs(cluster_obj=cluster, pool_logs=pool_logs, structured=structured)
         assert not errors, "\n".join(errors)
 
     @allure.link(helpers.get_vcs_link())
@@ -2442,6 +2673,7 @@ def _collect_lines(
     regex: str,
     log_errors: dict[pl.Path, str],
     lines_per_log: dict[pl.Path, list[str]],
+    join_rotated_lines: bool = False,
 ) -> None:
     """Add the lines matching a regex that were appended since the previous search, in place.
 
@@ -2450,9 +2682,10 @@ def _collect_lines(
         regex: The regex to search for.
         log_errors: The log files that could not be searched.
         lines_per_log: The lines found so far in each log file.
+        join_rotated_lines: Reassemble complete lines split by log rotation.
     """
     for logfile, lines in logfiles.search_lines_round(
-        searches=searches, regex=regex, log_errors=log_errors
+        searches=searches, regex=regex, log_errors=log_errors, join_rotated_lines=join_rotated_lines
     ).items():
         lines_per_log[logfile].extend(lines)
 
