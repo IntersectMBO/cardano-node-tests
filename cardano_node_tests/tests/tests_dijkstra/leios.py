@@ -1,15 +1,14 @@
-"""Leios committee queries, trace messages and log search helpers.
+"""Leios committee queries, trace messages, and endorser block storage helpers.
 
-The Leios activity of a node is visible only in its trace messages, and the messages are
-emitted only in the Dijkstra era and only when there is enough Tx load for a block
-producer to have something to put into an endorser block (EB). Tests therefore search the
-node log files for the messages they expect, over the log content that got appended since
-they started looking.
+Tests search new trace messages for endorser block (EB) activity and read transaction
+references from LeiosDB when the forge trace omits them. EB activity requires the
+Dijkstra era and enough transaction load to fill the mempool.
 
 Committee queries vary between feature branches. Keep their temporary compatibility
 handling here, without adding the experimental query to clusterlib.
 """
 
+import contextlib
 import ctypes
 import ctypes.util
 import functools
@@ -18,9 +17,11 @@ import json
 import pathlib as pl
 import re
 import shutil
+import sqlite3
 import time
 import typing as tp
 
+import cbor2
 import pytest
 from cardano_clusterlib import clusterlib
 
@@ -455,6 +456,31 @@ def get_eb_tx_ref(*, tx_file: pl.Path) -> tuple[str, int]:
     )
     block_cbor = b"\x84" + tx_cbor[1:] + b"\xf5"
     return hashlib.blake2b(block_cbor, digest_size=32).hexdigest(), len(block_cbor)
+
+
+def read_eb_refs(
+    *, db_dir: pl.Path, slot: int, eb_hash: str, body_size: int, num_txs: int
+) -> dict[str, int] | None:
+    """Read an EB's wire transaction references and verify its forged body summary."""
+    digest = bytes.fromhex(eb_hash)
+    # Check volatile first so promotion between the two reads can still find the body.
+    for db_file in ("leios.vol.db", "leios.imm.db"):
+        db_uri = (db_dir / db_file).as_uri()
+        with contextlib.closing(sqlite3.connect(f"{db_uri}?mode=ro", uri=True)) as conn:
+            row = conn.execute(
+                "SELECT body FROM ebs WHERE ebSlot = ? AND ebHashBytes = ? AND length(body) > 0",
+                (slot, digest),
+            ).fetchone()
+        if row is None:
+            continue
+        body = row[0]
+        point = (slot, eb_hash)
+        assert hashlib.blake2b(body, digest_size=32).digest() == digest, (db_dir, point)
+        assert len(body) == body_size, (db_dir, point, len(body), body_size)
+        refs = cbor2.loads(body)
+        assert len(refs) == num_txs, (db_dir, point, len(refs), num_txs)
+        return {tx_hash.hex(): size for tx_hash, size in refs.items()}
+    return None
 
 
 def skip_if_no_ebs_in_genesis(*, genesis: dict) -> None:

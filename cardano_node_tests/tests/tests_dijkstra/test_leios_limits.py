@@ -1,21 +1,18 @@
 """Isolated honest-producer EB packing limits and the node's wire-limit guard."""
 
 import concurrent.futures
-import contextlib
 import dataclasses
 import hashlib
 import json
 import math
 import pathlib as pl
 import re
-import sqlite3
 import subprocess
 import tempfile
 import threading
 import time
 
 import allure
-import cbor2
 import pytest
 import pytest_subtests
 from cardano_clusterlib import clusterlib
@@ -342,27 +339,14 @@ def _read_forged_eb(*, logfile: pl.Path, line: str) -> tuple[int, dict[str, int]
     payload = line if line.startswith("{") else line.split(") ", 1)[1]
     forged = json.loads(payload)["data"]
     slot = forged["slot"]
-    eb_hash = bytes.fromhex(forged["hash"])
-    db_dir = logfile.with_name(f"db-{logfile.stem}")
-
-    # The forge trace can precede the database write. Check both partitions in case
-    # the EB has already been promoted by the time the test reads it.
-    for db_file in ("leios.vol.db", "leios.imm.db"):
-        db_uri = (db_dir / db_file).as_uri()
-        with contextlib.closing(sqlite3.connect(f"{db_uri}?mode=ro", uri=True)) as conn:
-            row = conn.execute(
-                "SELECT body FROM ebs WHERE ebSlot = ? AND ebHashBytes = ? AND length(body) > 0",
-                (slot, eb_hash),
-            ).fetchone()
-        if row is None:
-            continue
-        body = row[0]
-        assert hashlib.blake2b(body, digest_size=32).digest() == eb_hash, line
-        assert len(body) == forged["ebSize"], line
-        refs = cbor2.loads(body)
-        assert len(refs) == forged["numTxs"], line
-        return slot, {tx_hash.hex(): size for tx_hash, size in refs.items()}
-    return None
+    refs = leios.read_eb_refs(
+        db_dir=logfile.with_name(f"db-{logfile.stem}"),
+        slot=slot,
+        eb_hash=forged["hash"],
+        body_size=forged["ebSize"],
+        num_txs=forged["numTxs"],
+    )
+    return (slot, refs) if refs is not None else None
 
 
 def _check_forged_limits(

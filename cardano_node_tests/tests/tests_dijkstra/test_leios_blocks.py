@@ -110,6 +110,7 @@ EB_LOGS_STRUCTURED_RE = (
     + ')"'
 )
 EB_LOGS_TEXT_RE = "|".join((*leios.EB_MSGS_ALL_POOLS, *leios.EB_MSGS_ANY_POOL))
+EB_LIFECYCLE_STRUCTURED_RE = r'"kind"\s*:\s*"LeiosBlock(?:Forged|Announced|Certified)"'
 
 # Max number of new blocks to wait for while the expected messages are showing up in
 # the logs. Certification of an EB needs a quorum of votes and an RB that announces it,
@@ -2556,6 +2557,8 @@ class _PoolEbLines:
 
     # EB point -> test txs it holds, for the EBs the pool forged and announced
     test_ebs: dict[tuple[int, str], frozenset[str]] = dataclasses.field(default_factory=dict)
+    # EB point -> (body size, transaction count) for structured forge and announce traces
+    forged_ebs: dict[tuple[int, str], tuple[int, int]] = dataclasses.field(default_factory=dict)
     # Slot -> hash of the RB the pool forged and adopted, and when it adopted it
     adopted: dict[int, tuple[str, datetime.datetime]] = dataclasses.field(default_factory=dict)
     # Hashes of the blocks that became the tip of the pool's chain
@@ -2609,6 +2612,17 @@ def _parse_pool_eb_lines(
     parsed.test_ebs = {
         (slot, announced[slot]): t for slot, t in forged.items() if slot in announced
     }
+
+    events = _read_eb_log_events(lines=lines)
+    announced_points = {(e["ebSlot"], e["ebHash"]) for e in events.get("LeiosBlockAnnounced", [])}
+    parsed.forged_ebs = {
+        (e["slot"], e["hash"]): (e["ebSize"], e["numTxs"])
+        for e in events.get("LeiosBlockForged", [])
+        if (e["slot"], e["hash"]) in announced_points
+    }
+    parsed.certs.extend(
+        (e["atSlot"], e["ebSlot"], e["ebHash"]) for e in events.get("LeiosBlockCertified", [])
+    )
     return parsed, problems
 
 
@@ -2617,10 +2631,10 @@ def _find_certified_ebs(
 ) -> tuple[list[_CertifiedEb], list[str]]:
     """Find the certified EBs that hold any of the test txs.
 
-    An EB counts only when every link from the tx to the chain is in the logs:
+    An EB counts only when every link from the tx to the chain is established:
 
     * a pool forged the EB with the tx in it, and announced the EB in the RB of the same
-      slot
+      slot. The references come from the prototype forge trace or the certifier's LeiosDB
     * a pool forged an RB with a certificate for that EB, and adopted the RB
     * another pool took that RB onto its chain, so the certificate is not just on the
       chain of the pool that forged it
@@ -2642,16 +2656,40 @@ def _find_certified_ebs(
         problems.extend(pool_problems)
 
     test_ebs = {k: v for p in parsed.values() for k, v in p.test_ebs.items()}
+    forged_ebs = {k: v for p in parsed.values() for k, v in p.forged_ebs.items()}
 
     certified: list[_CertifiedEb] = []
     for logfile, pool_lines in parsed.items():
         for cert_slot, eb_slot, eb_hash in pool_lines.certs:
-            in_eb = test_ebs.get((eb_slot, eb_hash))
             adopted = pool_lines.adopted.get(cert_slot)
-            if not (in_eb and adopted):
+            if not adopted:
                 continue
             rb_hash, adopted_at = adopted
             if not any(rb_hash in p.tips for f, p in parsed.items() if f != logfile):
+                continue
+            point = (eb_slot, eb_hash)
+            if point not in test_ebs and (summary := forged_ebs.get(point)):
+                # The certifying pool had the EB body to forge this RB. A fork that
+                # dropped the certificate may have let its volatile body be pruned.
+                body_size, num_txs = summary
+                eb_refs = leios.read_eb_refs(
+                    db_dir=logfile.with_name(f"db-{logfile.stem}"),
+                    slot=eb_slot,
+                    eb_hash=eb_hash,
+                    body_size=body_size,
+                    num_txs=num_txs,
+                )
+                if eb_refs is not None:
+                    matching_refs = frozenset(eb_refs.keys() & tx_refs.keys())
+                    problems.extend(
+                        f"The test tx {h} is listed in EB {point} read from '{logfile.stem}' "
+                        f"with size {eb_refs[h]}, expected {tx_refs[h]}."
+                        for h in sorted(matching_refs)
+                        if eb_refs[h] != tx_refs[h]
+                    )
+                    test_ebs[point] = matching_refs
+            in_eb = test_ebs.get(point)
+            if not in_eb:
                 continue
             certified.append(
                 _CertifiedEb(
@@ -2726,15 +2764,17 @@ class TestLeiosEbTxs:
         self,
         cluster_manager: cluster_management.ClusterManager,
         cluster_leios_perf: clusterlib.ClusterLib,
+        tmp_path: pl.Path,
     ):
         """Check that txs that don't fit into an RB reach the ledger through a certified EB.
 
-        The oracle for "the tx came through an EB" are the node logs. An EB lists its txs by
-        the Blake2b-256 hash of the block-format tx, which the test computes from the signed
-        tx file by adding the trailing validity flag (`leios.get_eb_tx_ref`). The block
-        producer's `EB forged` message lists the hashes. The `EB announced` message of the
-        same slot gives the EB its hash. The `EB certified` message of a later block producer
-        names the certified EB. A certifying RB carries no txs of its own; the ledger applies
+        The test follows the EB through node traces and checks its exact transaction references.
+        An EB lists its txs by the Blake2b-256 hash of the block-format tx, computed from the signed
+        tx file by adding the trailing validity flag (`leios.get_eb_tx_ref`). On leios-main
+        the forge and announce traces identify the EB, and the test checks the references
+        in the certifying pool's LeiosDB. On the prototype the forge trace contains the
+        references and the announcement gives the EB hash. A later certification trace
+        names that same EB. A certifying RB carries no txs of its own; the ledger applies
         the txs of the certified EB in its place. The RB is checked to be adopted by its block
         producer and to become the tip of another pool's chain, so that it is not an RB that
         lost a slot battle.
@@ -2793,12 +2833,15 @@ class TestLeiosEbTxs:
         pparams = cluster.g_query.get_protocol_params()
         fee = pparams["txFeePerByte"] * pparams["maxTxSize"] + pparams["txFeeFixed"]
 
+        eb_patterns = (
+            (EB_LIFECYCLE_STRUCTURED_RE,)
+            if _has_leios_main_traces(tmp_path=tmp_path)
+            else (leios.EB_FORGED_RE, leios.EB_ANNOUNCED_RE, leios.EB_CERTIFIED_RE)
+        )
         lines_regex = "|".join(
             f"(?:{r})"
             for r in (
-                leios.EB_FORGED_RE,
-                leios.EB_ANNOUNCED_RE,
-                leios.EB_CERTIFIED_RE,
+                *eb_patterns,
                 leios.BLOCK_ADOPTED_RE,
                 leios.NEW_TIP_RE,
             )
@@ -2874,6 +2917,7 @@ class TestLeiosEbTxs:
                     regex=lines_regex,
                     log_errors=log_errors,
                     lines_per_log=lines_per_log,
+                    join_rotated_lines=True,
                 )
 
                 if len(cluster.g_query.get_utxo(txin=round_txins)) == len(round_txins):
@@ -2893,6 +2937,7 @@ class TestLeiosEbTxs:
                 regex=lines_regex,
                 log_errors=log_errors,
                 lines_per_log=lines_per_log,
+                join_rotated_lines=True,
             )
 
             certified, round_problems = _find_certified_ebs(
@@ -2946,6 +2991,7 @@ class TestLeiosEbTxs:
             regex=lines_regex,
             log_errors=log_errors,
             lines_per_log=lines_per_log,
+            join_rotated_lines=True,
         )
         # A fork switch can be relevant to more than one of the EBs, list it once
         fork_switches = list(
