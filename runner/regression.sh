@@ -332,10 +332,6 @@ case "${DBSYNC_REV:-}" in
   * )
     export TEST_THREADS="${TEST_THREADS:-15}" CLUSTERS_COUNT="${CLUSTERS_COUNT:-4}"
     dbsync_setup
-    # Public testnets reuse the PostgreSQL instance prepared during bootstrap.
-    if [ -z "${BOOTSTRAP_DIR:-}" ]; then
-      start_postgres
-    fi
     ;;
 esac
 
@@ -350,8 +346,11 @@ _cleanup() {
   # stop all running cluster instances
   stop_instances "$WORKDIR"
 
-  # stop postgres if running
-  stop_postgres || :
+  if [ -n "${BOOTSTRAP_DIR:-}" ] && [ -n "${DBSYNC_SCHEMA_DIR:-}" ]; then
+    stop_postgres --discard || :
+  else
+    stop_postgres || :
+  fi
 }
 
 # shellcheck disable=SC2329
@@ -415,6 +414,11 @@ _last_cleanup() {
 # last cleanup on error
 # shellcheck disable=SC2064
 trap "${_err_string}; _last_cleanup" ERR
+trap '_last_cleanup; exit 143' SIGTERM
+
+if [ -n "${DBSYNC_REV:-}" ] || { [ -n "${BOOTSTRAP_DIR:-}" ] && [ -n "${DBSYNC_SCHEMA_DIR:-}" ]; }; then
+  start_postgres
+fi
 
 echo "::endgroup::"  # end group for "Script setup"
 

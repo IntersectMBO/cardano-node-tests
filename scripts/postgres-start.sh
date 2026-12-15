@@ -99,7 +99,8 @@ fi
 # setup db
 if [ ! -e "$postgres_dir/data" ]; then
   mkdir -p "$postgres_dir/data"
-  initdb -D "$postgres_dir/data" --encoding=UTF8 --locale="${PG_INITDB_LOCALE:-en_US.UTF-8}" -A trust -U "$PGUSER"
+  # C.UTF-8 works in minimal images without extra locale data.
+  initdb -D "$postgres_dir/data" --encoding=UTF8 --locale="${PG_INITDB_LOCALE:-C.UTF-8}" -A trust -U "$PGUSER"
 fi
 
 # start postgres

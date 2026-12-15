@@ -80,9 +80,9 @@ Without Nix, put `jq`, Python 3.13 or later (with `venv`), `uv`, `curl` and `xz`
 Supply the Cardano binaries with `NODE_TAR_URL` or `.bin`.
 Source builds still require Nix. For db-sync without Nix, set `DBSYNC_REV` and
 use a release tarball (`DBSYNC_TAR_URL`) or prebuilt binaries in `.bin`.
-PostgreSQL is included in the container images; for a host run, put its server
-and client tools on `PATH`. Public-testnet db-sync runs with `BOOTSTRAP_DIR`
-reuse the PostgreSQL instance prepared during bootstrap.
+PostgreSQL is included in the container images; for a host run without Nix,
+put its server and client tools on `PATH`. For [public-testnet db-sync runs](testnets_bootstrap_template/README.md#running-tests),
+the runner starts PostgreSQL where the tests run and restores the dump from `BOOTSTRAP_DIR`.
 
 To run the upgrade test suite directly (requires Nix):
 
