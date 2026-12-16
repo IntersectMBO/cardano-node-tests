@@ -229,15 +229,16 @@ class TestSetup:
         * Vote on hardfork action (Constitutional Committee, DReps, SPOs)
         * Wait for ratification
         * Wait for enactment epoch
-        * Verify protocol version changed to target version
+        * Query governance state in the target era and verify the protocol version
         """
         cluster = cluster_singleton
         temp_template = common.get_test_id(cluster)
 
         prot_ver_init = clusterlib_utils.get_protocol_version(cluster_obj=cluster)
         prot_ver_target = prot_ver_init + 1
+        target_era = VERSIONS.MAP.get(prot_ver_target)
 
-        if VERSIONS.MAP.get(prot_ver_target) is None:
+        if target_era is None:
             pytest.skip(
                 "The target protocol version needs to be known. "
                 f"Current protocol version: {prot_ver_init}, "
@@ -355,7 +356,9 @@ class TestSetup:
 
         # Check enactment
         enact_epoch = cluster.wait_for_epoch(epoch_no=init_epoch + 2, padding_seconds=5)
-        enact_gov_state = cluster.g_query.get_gov_state()
+        # Governance queries must use the ledger era after the fork.
+        target_cluster = cluster_nodes.get_cluster_type().get_cluster_obj(command_era=target_era)
+        enact_gov_state = target_cluster.g_query.get_gov_state()
         conway_common.save_gov_state(
             gov_state=enact_gov_state, name_template=f"{temp_template}_enact_{enact_epoch}"
         )
