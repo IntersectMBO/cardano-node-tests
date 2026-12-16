@@ -44,16 +44,23 @@ MAX_SECURITY_PARAM = 20
 RECOVERY_TIMEOUT_SEC = 2 * leios.MAX_SEARCH_SEC
 DB_EXCEPTION_RE = (
     r"Consensus\.Leios(?:Kernel|Peer)\.DbException\]|"
+    r"LeiosFetch\.Server\.(?:BlockDbFailure|TxsDbFailure|OpenReaderDbFailure)\]|"
     r"Leios(?: peer)? DB exception:|LeiosDb(?:Write)?Exception"
 )
+VOTED_RE = rf"{leios.MSG_VOTED}|Leios\.Voting\.Voted\].*Voted for endorser block "
+CERTIFICATE_ASSEMBLED_RE = (
+    rf"{leios.MSG_CERTIFIED}|Leios\.VoteState\.Certified\].*Certified the announcement of "
+)
+CERTIFICATE_FORGED_RE = rf"{leios.MSG_BLOCK_CERTIFIED}|{leios.FORGE_LOOP_CERTIFIED_RE}"
 ACTIVITY_MSGS = frozenset(
-    (leios.MSG_VOTED, leios.MSG_CERTIFIED, leios.MSG_BLOCK_CERTIFIED, DB_EXCEPTION_RE)
+    (VOTED_RE, CERTIFICATE_ASSEMBLED_RE, CERTIFICATE_FORGED_RE, DB_EXCEPTION_RE)
 )
 
 
 @pytest.fixture
 def cluster_leios_storage(
     cluster_manager: cluster_management.ClusterManager,
+    tmp_path: pl.Path,
 ) -> clusterlib.ClusterLib:
     """Start a fresh singleton cluster with the SQLite LeiosDB backend.
 
@@ -81,12 +88,15 @@ def cluster_leios_storage(
             if genesis["securityParam"] > MAX_SECURITY_PARAM:
                 pytest.skip("LeiosDB recovery tests need a small local security parameter")
 
-            # The instance generator creates every node's config from this template.
-            config_file = scriptsdir / "template-config.json"
-            with open(config_file, encoding="utf-8") as fp_in:
-                node_config = json.load(fp_in)
-            node_config["LeiosDbConfig"] = {"Backend": "SQLite"}
-            helpers.write_json(out_file=config_file, content=node_config)
+            # Forge-loop nodes always open SQLite. Earlier nodes select the backend
+            # from the config that the instance generator copies to every node.
+            namespaces = leios.trace_namespaces(tmp_path=tmp_path)
+            if leios.VOTE_STATE_CERTIFIED_NAMESPACE not in namespaces:
+                config_file = scriptsdir / "template-config.json"
+                with open(config_file, encoding="utf-8") as fp_in:
+                    node_config = json.load(fp_in)
+                node_config["LeiosDbConfig"] = {"Backend": "SQLite"}
+                helpers.write_json(out_file=config_file, content=node_config)
 
     return cluster_manager.get(
         lock_resources=[cluster_management.Resources.CLUSTER],
@@ -121,8 +131,8 @@ def _wait_for_activity(
     while True:
         _search_activity(searches=searches)
         if all(
-            {leios.MSG_VOTED, leios.MSG_CERTIFIED} <= searches[path].found for path in pool_logs
-        ) and any(leios.MSG_BLOCK_CERTIFIED in searches[path].found for path in pool_logs):
+            {VOTED_RE, CERTIFICATE_ASSEMBLED_RE} <= searches[path].found for path in pool_logs
+        ) and any(CERTIFICATE_FORGED_RE in searches[path].found for path in pool_logs):
             return
         if time.monotonic() >= deadline:
             found = {path.name: sorted(cursor.found) for path, cursor in searches.items()}
@@ -140,11 +150,15 @@ def _read_immutable_ebs(db_file: pl.Path) -> dict[tuple[int, str], tuple[str, st
     """
     assert db_file.is_file(), f"Missing LeiosDB partition: {db_file}"
     with contextlib.closing(sqlite3.connect(f"{db_file.as_uri()}?mode=ro", uri=True)) as conn:
-        rows = conn.execute(
-            "SELECT e.ebSlot, e.ebHashBytes, b.body, c.txs FROM ebs e "
-            "JOIN ebBodies b ON b.ebHashBytes = e.ebHashBytes "
-            "JOIN ebClosures c ON c.ebHashBytes = e.ebHashBytes"
-        ).fetchall()
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(ebs)")}
+        if {"body", "txs"} <= columns:
+            rows = conn.execute("SELECT ebSlot, ebHashBytes, body, txs FROM ebs").fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT e.ebSlot, e.ebHashBytes, b.body, c.txs FROM ebs e "
+                "JOIN ebBodies b ON b.ebHashBytes = e.ebHashBytes "
+                "JOIN ebClosures c ON c.ebHashBytes = e.ebHashBytes"
+            ).fetchall()
     return {
         (slot, eb_hash.hex()): (
             hashlib.blake2b(body, digest_size=32).hexdigest(),
@@ -318,10 +332,6 @@ class TestLeiosStorage:
         node_logs = [state_dir / f"{node}.stdout" for node in nodes]
         pool_logs = [path for path in node_logs if path.name.startswith("pool")]
         assert pool_logs, f"No pool nodes in {nodes}"
-        for node in nodes:
-            with open(state_dir / f"config-{node}.json", encoding="utf-8") as fp_in:
-                config = json.load(fp_in)
-            assert config["LeiosDbConfig"] == {"Backend": "SQLite"}, config
 
         payment_addrs = addrs_common.get_payment_addrs(
             name_template=temp_template,

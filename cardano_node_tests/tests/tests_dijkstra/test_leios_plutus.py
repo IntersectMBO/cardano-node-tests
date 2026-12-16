@@ -84,7 +84,11 @@ def _check_no_forks(
 ) -> None:
     """Retain the payment oracle's inconclusive outcome on post-adoption fork switches."""
     eb_tests._collect_lines(
-        searches=searches, regex=regex, log_errors=errors, lines_per_log=lines_per_log
+        searches=searches,
+        regex=regex,
+        log_errors=errors,
+        lines_per_log=lines_per_log,
+        join_rotated_lines=True,
     )
     forks = eb_tests._get_fork_switches_after(lines_per_log=lines_per_log, eb=eb)
     if errors or forks:
@@ -179,16 +183,7 @@ class TestLeiosPlutus:
         pool_logs = sorted(state_dir.glob("pool*.stdout"))
         assert pool_logs, state_dir
         node_logs = [*pool_logs, state_dir / "bft1.stdout"]
-        regex = "|".join(
-            f"(?:{r})"
-            for r in (
-                leios.EB_FORGED_RE,
-                leios.EB_ANNOUNCED_RE,
-                leios.EB_CERTIFIED_RE,
-                leios.BLOCK_ADOPTED_RE,
-                leios.NEW_TIP_RE,
-            )
-        )
+        regex = eb_tests.EB_LIFECYCLE_RE
 
         for round_no in range(MAX_ROUNDS):
             template = f"{name_template}_r{round_no}"
@@ -283,7 +278,11 @@ class TestLeiosPlutus:
             round_outputs = [f"{rec.tx_id}#0" for rec in records.values()]
             while True:
                 eb_tests._collect_lines(
-                    searches=searches, regex=regex, log_errors=errors, lines_per_log=lines
+                    searches=searches,
+                    regex=regex,
+                    log_errors=errors,
+                    lines_per_log=lines,
+                    join_rotated_lines=True,
                 )
                 certified, problems = eb_tests._find_certified_ebs(
                     lines_per_pool={p: lines[p] for p in pool_logs}, tx_refs=refs
@@ -293,7 +292,11 @@ class TestLeiosPlutus:
                     # Let final certification/adoption traces catch up before retrying.
                     cluster.wait_for_new_block(new_blocks=1)
                     eb_tests._collect_lines(
-                        searches=searches, regex=regex, log_errors=errors, lines_per_log=lines
+                        searches=searches,
+                        regex=regex,
+                        log_errors=errors,
+                        lines_per_log=lines,
+                        join_rotated_lines=True,
                     )
                     certified, problems = eb_tests._find_certified_ebs(
                         lines_per_pool={p: lines[p] for p in pool_logs}, tx_refs=refs

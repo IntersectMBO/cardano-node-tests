@@ -69,13 +69,14 @@ _VOTING_MSGS_SET = frozenset(leios.VOTING_MSGS)
 _PRE_VOTING_MSGS_SET = frozenset((*leios.VOTING_MSGS, leios.NOT_ON_COMMITTEE_MSG))
 
 EB_LOGS_PEER_VOTE_NAMESPACE = "Consensus.LeiosPeer.VoteAcquired"
+EbTraceFormat = tp.Literal["prototype", "leios-kernel", "forge-loop"]
 EB_LOGS_MACHINE_BACKEND = "Stdout MachineFormat"
 EB_LOGS_STDOUT_BACKENDS = {
     EB_LOGS_MACHINE_BACKEND,
     "Stdout HumanFormatColoured",
     "Stdout HumanFormatUncoloured",
 }
-EB_LOGS_TRACE_LEVELS = {
+EB_LOGS_KERNEL_TRACE_LEVELS = {
     "LeiosNotify.Remote.Receive.BlockAnnouncement": "Debug",
     "Consensus.LeiosKernel.FetchBodyArrival": "Debug",
     EB_LOGS_PEER_VOTE_NAMESPACE: "Debug",
@@ -88,6 +89,19 @@ EB_LOGS_TRACE_LEVELS = {
     "Consensus.LeiosKernel.BlockAnnounced": "Info",
     "Consensus.LeiosKernel.BlockCertified": "Info",
 }
+EB_LOGS_FORGE_LOOP_TRACE_LEVELS = {
+    "LeiosNotify.Remote.Receive.BlockAnnouncement": "Debug",
+    "LeiosNotify.Remote.Receive.Votes": "Debug",
+    "LeiosFetch.Client.BlockArrived": "Debug",
+    "Leios.VoteState.VoteAdded": "Debug",
+    "LeiosDB.WriteJobDone": "Debug",
+    "LeiosFetch.Client.BlockAcquired": "Info",
+    "LeiosFetch.Client.BlockTxsAcquired": "Info",
+    "Leios.Voting.Voted": "Info",
+    leios.VOTE_STATE_CERTIFIED_NAMESPACE: "Info",
+    leios.FORGE_LOOP_EB_NAMESPACE: "Info",
+    "Forge.Loop.ForgedBlock": "Info",
+}
 EB_LOGS_PER_POOL_KINDS = (
     "LeiosBlockAcquired",
     "LeiosBlockTxsAcquired",
@@ -96,6 +110,7 @@ EB_LOGS_PER_POOL_KINDS = (
     "LeiosCertified",
 )
 EB_LOGS_FORGE_KINDS = ("LeiosBlockForged", "LeiosBlockAnnounced", "LeiosBlockCertified")
+EB_LOGS_FORGE_LOOP_POOL_KINDS = ("BlockAcquired", "BlockTxsAcquired", "Voted", "Certified")
 EB_LOGS_STRUCTURED_RE = (
     r'"kind"\s*:\s*"(?:'
     + "|".join(
@@ -105,12 +120,31 @@ EB_LOGS_STRUCTURED_RE = (
             "LeiosDbWriteJobDone",
             "LeiosFetchBodyArrival",
             "MsgLeiosBlockAnnouncement",
+            *EB_LOGS_FORGE_LOOP_POOL_KINDS,
+            "BlockArrived",
+            "MsgLeiosVotes",
+            "VoteAdded",
+            "TraceForgedEndorserBlock",
+            "TraceForgedBlock",
         )
     )
     + ')"'
 )
 EB_LOGS_TEXT_RE = "|".join((*leios.EB_MSGS_ALL_POOLS, *leios.EB_MSGS_ANY_POOL))
-EB_LIFECYCLE_STRUCTURED_RE = r'"kind"\s*:\s*"LeiosBlock(?:Forged|Announced|Certified)"'
+EB_LIFECYCLE_RE = "|".join(
+    (
+        leios.EB_FORGED_RE,
+        leios.EB_ANNOUNCED_RE,
+        leios.EB_CERTIFIED_RE,
+        r'"kind"\s*:\s*"LeiosBlock(?:Forged|Announced|Certified)"',
+        leios.FORGE_LOOP_EB_RE,
+        leios.FORGE_LOOP_PREPARING_RE,
+        leios.FORGE_LOOP_CERTIFYING_RE,
+        leios.FORGE_LOOP_CERTIFIED_RE,
+        leios.BLOCK_ADOPTED_RE,
+        leios.NEW_TIP_RE,
+    )
+)
 
 # Max number of new blocks to wait for while the expected messages are showing up in
 # the logs. Certification of an EB needs a quorum of votes and an RB that announces it,
@@ -190,26 +224,14 @@ def cluster_leios(cluster_manager: cluster_management.ClusterManager) -> cluster
     return _get_cluster_leios(cluster_manager=cluster_manager)
 
 
-def _has_leios_main_traces(*, tmp_path: pl.Path) -> bool:
-    """Detect the node's Leios trace API independently of its runtime config."""
-    # trace-documentation requires a config, but the available namespaces are built in.
-    config_file = tmp_path / "trace-probe.json"
-    helpers.write_json(out_file=config_file, content={"TraceOptions": {}})
-    namespaces_file = tmp_path / "trace-namespaces.txt"
-    helpers.run_command(
-        [
-            "cardano-node",
-            "trace-documentation",
-            "--config",
-            config_file,
-            "--output-file",
-            "/dev/null",
-            "--output-namespace-list",
-            namespaces_file,
-        ]
-    )
-    # The prototype logs acquired votes under LeiosKernel and needs no extra TraceOptions.
-    return EB_LOGS_PEER_VOTE_NAMESPACE in namespaces_file.read_text().splitlines()
+def _eb_trace_format(*, tmp_path: pl.Path) -> EbTraceFormat:
+    """Detect which set of EB traces the node supports."""
+    namespaces = leios.trace_namespaces(tmp_path=tmp_path)
+    if leios.VOTE_STATE_CERTIFIED_NAMESPACE in namespaces:
+        return "forge-loop"
+    if EB_LOGS_PEER_VOTE_NAMESPACE in namespaces:
+        return "leios-kernel"
+    return "prototype"
 
 
 def _read_eb_trace_options(*, config_file: pl.Path) -> dict[str, dict]:
@@ -234,8 +256,8 @@ def _read_eb_trace_options(*, config_file: pl.Path) -> dict[str, dict]:
     raise ValueError(msg)
 
 
-def _skip_unless_eb_log_traces_enabled() -> None:
-    """Skip if an existing leios-main pool cannot log the required Leios events."""
+def _skip_unless_eb_log_traces_enabled(*, trace_levels: dict[str, str], machine_only: bool) -> None:
+    """Skip if an existing pool cannot emit the required structured events."""
     state_dir = cluster_nodes.get_cluster_env().state_dir
     pool_configs = [
         state_dir / f"config-{logfile.stem}.json"
@@ -247,7 +269,7 @@ def _skip_unless_eb_log_traces_enabled() -> None:
     missing = []
     for config_file in pool_configs:
         options = _read_eb_trace_options(config_file=config_file)
-        for namespace, level in EB_LOGS_TRACE_LEVELS.items():
+        for namespace, level in trace_levels.items():
             # Trace options are inherited from the closest ancestor with that option.
             parts = namespace.split(".")
             parents = (".".join(parts[:depth]) for depth in range(1, len(parts) + 1))
@@ -259,7 +281,8 @@ def _skip_unless_eb_log_traces_enabled() -> None:
                 )
             has_level = effective.get("severity") in {level, "Debug"}
             backends = effective.get("backends", [EB_LOGS_MACHINE_BACKEND])
-            if level == "Debug":
+            # The forge-loop checker reads structured events at both severities.
+            if machine_only or level == "Debug":
                 has_stdout = EB_LOGS_MACHINE_BACKEND in backends
                 stdout = EB_LOGS_MACHINE_BACKEND
             else:
@@ -276,14 +299,21 @@ def _skip_unless_eb_log_traces_enabled() -> None:
 @pytest.fixture
 def cluster_leios_logs(
     cluster_manager: cluster_management.ClusterManager, tmp_path: pl.Path
-) -> tuple[clusterlib.ClusterLib, bool]:
-    """Return a cluster with the required traces and whether it uses leios-main traces."""
-    structured = _has_leios_main_traces(tmp_path=tmp_path)
+) -> tuple[clusterlib.ClusterLib, EbTraceFormat]:
+    """Return a cluster configured for the node's EB trace format."""
+    trace_format = _eb_trace_format(tmp_path=tmp_path)
+    trace_levels = {
+        "prototype": {},
+        "leios-kernel": EB_LOGS_KERNEL_TRACE_LEVELS,
+        "forge-loop": EB_LOGS_FORGE_LOOP_TRACE_LEVELS,
+    }[trace_format]
     if configuration.USE_EXTERNAL_CLUSTER or configuration.FORBID_RESPIN:
         cluster_obj = _get_cluster_leios(cluster_manager=cluster_manager)
-        if structured:
-            _skip_unless_eb_log_traces_enabled()
-        return cluster_obj, structured
+        if trace_levels:
+            _skip_unless_eb_log_traces_enabled(
+                trace_levels=trace_levels, machine_only=trace_format == "forge-loop"
+            )
+        return cluster_obj, trace_format
 
     scriptsdir = tmp_path / "leios_logs"
     startup = cluster_nodes.get_cluster_type().cluster_scripts.copy_scripts_files(
@@ -292,11 +322,11 @@ def cluster_leios_logs(
     genesis = json.loads(startup.genesis_spec.read_text())
     leios.skip_if_no_ebs_in_genesis(genesis=genesis)
 
-    if structured:
+    if trace_levels:
         config_file = scriptsdir / "template-config.json"
         config = json.loads(config_file.read_text())
         trace_options = config["TraceOptions"]
-        for namespace, level in EB_LOGS_TRACE_LEVELS.items():
+        for namespace, level in trace_levels.items():
             trace_options.setdefault(namespace, {}).update(
                 severity=level, backends=[EB_LOGS_MACHINE_BACKEND]
             )
@@ -307,7 +337,7 @@ def cluster_leios_logs(
         cleanup=True,
         scriptsdir=scriptsdir,
     )
-    return cluster_obj, structured
+    return cluster_obj, trace_format
 
 
 @pytest.fixture
@@ -458,15 +488,17 @@ def _read_eb_log_events(*, lines: list[str]) -> dict[str, list[dict]]:
         # Human-format stdout can prefix the JSON with a colored header.
         payload = line[line.index("{") :]
         event = json.loads(payload)["data"]
-        if event["kind"] == "Recv" and event["msg"]["kind"] == "MsgLeiosBlockAnnouncement":
+        if event["kind"] == "Recv":
             event = event["msg"]
         events[event["kind"]].append(event)
     return events
 
 
-def _get_eb_logs_errors(*, lines_per_pool: dict[pl.Path, list[str]], structured: bool) -> list[str]:
-    """Check equivalent Leios activity in prototype text or leios-main JSON traces."""
-    if not structured:
+def _get_eb_logs_errors(
+    *, lines_per_pool: dict[pl.Path, list[str]], trace_format: EbTraceFormat
+) -> list[str]:
+    """Check forging, peer acquisition, voting, storage, and certification traces."""
+    if trace_format == "prototype":
         return _get_missing_msgs_errors(
             found_per_pool={
                 path: {
@@ -482,23 +514,24 @@ def _get_eb_logs_errors(*, lines_per_pool: dict[pl.Path, list[str]], structured:
     kinds: set[str] = set()
     stored = False
     certified_and_announced = False
+    forge_loop = trace_format == "forge-loop"
+    pool_kinds = EB_LOGS_FORGE_LOOP_POOL_KINDS if forge_loop else EB_LOGS_PER_POOL_KINDS
+    acquired_kind = "BlockAcquired" if forge_loop else "LeiosBlockAcquired"
+    arrived_kind = "BlockArrived" if forge_loop else "LeiosFetchBodyArrival"
+    slot_field = "slot" if forge_loop else "ebSlot"
     for pool_log, lines in lines_per_pool.items():
         events = _read_eb_log_events(lines=lines)
         kinds.update(events)
-        errors.extend(
-            f"No {kind} in '{pool_log}'." for kind in EB_LOGS_PER_POOL_KINDS if not events.get(kind)
-        )
+        errors.extend(f"No {kind} in '{pool_log}'." for kind in pool_kinds if not events.get(kind))
         received = {
             (msg["ebSlot"], msg["ebHash"])
             for msg in events.get("MsgLeiosBlockAnnouncement", [])
             if "ebHash" in msg
         }
-        acquired = {
-            (event["ebSlot"], event["ebHash"]) for event in events.get("LeiosBlockAcquired", [])
-        }
+        acquired = {(event[slot_field], event["ebHash"]) for event in events.get(acquired_kind, [])}
         fetched = {
-            (event["ebSlot"], event["ebHash"])
-            for event in events.get("LeiosFetchBodyArrival", [])
+            (event[slot_field], event["ebHash"])
+            for event in events.get(arrived_kind, [])
             if event["goodBytes"] > 0
         }
         if not received:
@@ -512,13 +545,33 @@ def _get_eb_logs_errors(*, lines_per_pool: dict[pl.Path, list[str]], structured:
             event["job"].startswith("WriteEbBody ")
             for event in events.get("LeiosDbWriteJobDone", [])
         )
-        announced_slots = {event["ebSlot"] for event in events.get("LeiosBlockAnnounced", [])}
-        certified_slots = {event["atSlot"] for event in events.get("LeiosBlockCertified", [])}
-        certified_and_announced |= bool(announced_slots & certified_slots)
+        if forge_loop:
+            peer_votes = {
+                (vote["rbHash"], vote["voterId"])
+                for msg in events.get("MsgLeiosVotes", [])
+                for vote in msg["votes"]
+            }
+            added_votes = {(e["rbHash"], e["seat"]) for e in events.get("VoteAdded", [])}
+            local_votes = {(e["rbHash"], e["seat"]) for e in events.get("Voted", [])}
+            if not (peer_votes & added_votes) - local_votes:
+                errors.append(f"No accepted vote from a peer in '{pool_log}'.")
 
-    errors.extend(
-        f"No {kind} in any pool log." for kind in EB_LOGS_FORGE_KINDS if kind not in kinds
-    )
+            # The forge trace names the RB that announces the new EB. The same RB
+            # must actually contain the certificate, not merely prepare one.
+            announcers = {e["rankingBlock"] for e in events.get("TraceForgedEndorserBlock", [])}
+            certifiers = {
+                e["block"]
+                for e in events.get("TraceForgedBlock", [])
+                if e.get("certifiedEndorserBlock")
+            }
+            certified_and_announced |= bool(announcers & certifiers)
+        else:
+            announced_slots = {e["ebSlot"] for e in events.get("LeiosBlockAnnounced", [])}
+            certified_slots = {e["atSlot"] for e in events.get("LeiosBlockCertified", [])}
+            certified_and_announced |= bool(announced_slots & certified_slots)
+
+    forge_kinds = ("TraceForgedEndorserBlock",) if forge_loop else EB_LOGS_FORGE_KINDS
+    errors.extend(f"No {kind} in any pool log." for kind in forge_kinds if kind not in kinds)
     if not stored:
         errors.append("No completed LeiosDB endorser block body write in any pool log.")
     if not certified_and_announced:
@@ -527,11 +580,11 @@ def _get_eb_logs_errors(*, lines_per_pool: dict[pl.Path, list[str]], structured:
 
 
 def _collect_eb_msgs(
-    *, cluster_obj: clusterlib.ClusterLib, pool_logs: list[pl.Path], structured: bool
+    *, cluster_obj: clusterlib.ClusterLib, pool_logs: list[pl.Path], trace_format: EbTraceFormat
 ) -> list[str]:
     """Wait for the expected EB activity and report missing traces and search errors."""
     searches = logfiles.init_searches(pool_logs)
-    regex = EB_LOGS_STRUCTURED_RE if structured else EB_LOGS_TEXT_RE
+    regex = EB_LOGS_TEXT_RE if trace_format == "prototype" else EB_LOGS_STRUCTURED_RE
     lines_per_pool: dict[pl.Path, list[str]] = {path: [] for path in pool_logs}
     stall_error = ""
     log_errors: dict[pl.Path, str] = {}
@@ -552,7 +605,7 @@ def _collect_eb_msgs(
             lines_per_log=lines_per_pool,
             join_rotated_lines=True,
         )
-        errors = _get_eb_logs_errors(lines_per_pool=lines_per_pool, structured=structured)
+        errors = _get_eb_logs_errors(lines_per_pool=lines_per_pool, trace_format=trace_format)
         if stall_error or not errors:
             break
 
@@ -693,7 +746,7 @@ class TestLeios:
     @pytest.mark.xdist_split(markers.XdSplits.heavy)
     def test_eb_logs(
         self,
-        cluster_leios_logs: tuple[clusterlib.ClusterLib, bool],
+        cluster_leios_logs: tuple[clusterlib.ClusterLib, EbTraceFormat],
     ):
         """Check that the nodes report the expected endorser block activity.
 
@@ -706,7 +759,7 @@ class TestLeios:
         * Check that at least one pool reports forging, announcing, storing and
           certifying an EB
         """
-        cluster, structured = cluster_leios_logs
+        cluster, trace_format = cluster_leios_logs
         # Waits for up to `leios.VOTING_START_EPOCH` epochs, and then up to
         # `MAX_WAIT_BLOCKS` blocks (an epoch on `leios_fast`)
         voting_epoch = (
@@ -726,7 +779,9 @@ class TestLeios:
         pool_logs = sorted(state_dir.glob("pool*.stdout"))
         assert pool_logs, f"No pool log files found in '{state_dir}'"
 
-        errors = _collect_eb_msgs(cluster_obj=cluster, pool_logs=pool_logs, structured=structured)
+        errors = _collect_eb_msgs(
+            cluster_obj=cluster, pool_logs=pool_logs, trace_format=trace_format
+        )
         assert not errors, "\n".join(errors)
 
     @allure.link(helpers.get_vcs_link())
@@ -2557,14 +2612,37 @@ class _PoolEbLines:
 
     # EB point -> test txs it holds, for the EBs the pool forged and announced
     test_ebs: dict[tuple[int, str], frozenset[str]] = dataclasses.field(default_factory=dict)
-    # EB point -> (body size, transaction count) for structured forge and announce traces
-    forged_ebs: dict[tuple[int, str], tuple[int, int]] = dataclasses.field(default_factory=dict)
+    # EB point -> (body size, transaction count), when the forge trace provides them
+    forged_ebs: dict[tuple[int, str], tuple[int | None, int | None]] = dataclasses.field(
+        default_factory=dict
+    )
     # Slot -> hash of the RB the pool forged and adopted, and when it adopted it
     adopted: dict[int, tuple[str, datetime.datetime]] = dataclasses.field(default_factory=dict)
     # Hashes of the blocks that became the tip of the pool's chain
     tips: set[str] = dataclasses.field(default_factory=set)
     # (cert RB slot, EB slot, EB hash) of the certificates the pool put into an RB
     certs: list[tuple[int, int, str]] = dataclasses.field(default_factory=list)
+
+
+def _parse_forge_loop_eb_lines(*, lines: list[str], parsed: _PoolEbLines) -> None:
+    """Extract announced EB points and certificates included by the forge loop."""
+    preparing_slot: int | None = None
+    prepared_certs: dict[int, tuple[int, str]] = {}
+    for line in lines:
+        if m := re.search(leios.FORGE_LOOP_EB_RE, line):
+            parsed.forged_ebs.setdefault((int(m.group(1)), m.group(2)), (None, None))
+        elif m := re.search(leios.FORGE_LOOP_PREPARING_RE, line):
+            preparing_slot = int(m.group(1))
+            prepared_certs.pop(preparing_slot, None)
+        elif (m := re.search(leios.FORGE_LOOP_CERTIFYING_RE, line)) and preparing_slot is not None:
+            prepared_certs[preparing_slot] = (int(m.group(1)), m.group(2))
+        elif m := re.search(leios.FORGE_LOOP_CERTIFIED_RE, line):
+            slot, eb_hash = int(m.group(1)), m.group(2)
+            # Preparation gives the EB point; only the resulting forge trace proves
+            # an RB for this slot actually included that EB's certificate.
+            point = prepared_certs.get(slot)
+            if point and point[1] == eb_hash:
+                parsed.certs.append((slot, *point))
 
 
 def _parse_pool_eb_lines(
@@ -2615,14 +2693,17 @@ def _parse_pool_eb_lines(
 
     events = _read_eb_log_events(lines=lines)
     announced_points = {(e["ebSlot"], e["ebHash"]) for e in events.get("LeiosBlockAnnounced", [])}
-    parsed.forged_ebs = {
-        (e["slot"], e["hash"]): (e["ebSize"], e["numTxs"])
-        for e in events.get("LeiosBlockForged", [])
-        if (e["slot"], e["hash"]) in announced_points
-    }
+    parsed.forged_ebs.update(
+        {
+            (e["slot"], e["hash"]): (e["ebSize"], e["numTxs"])
+            for e in events.get("LeiosBlockForged", [])
+            if (e["slot"], e["hash"]) in announced_points
+        }
+    )
     parsed.certs.extend(
         (e["atSlot"], e["ebSlot"], e["ebHash"]) for e in events.get("LeiosBlockCertified", [])
     )
+    _parse_forge_loop_eb_lines(lines=lines, parsed=parsed)
     return parsed, problems
 
 
@@ -2764,20 +2845,19 @@ class TestLeiosEbTxs:
         self,
         cluster_manager: cluster_management.ClusterManager,
         cluster_leios_perf: clusterlib.ClusterLib,
-        tmp_path: pl.Path,
     ):
         """Check that txs that don't fit into an RB reach the ledger through a certified EB.
 
         The test follows the EB through node traces and checks its exact transaction references.
         An EB lists its txs by the Blake2b-256 hash of the block-format tx, computed from the signed
         tx file by adding the trailing validity flag (`leios.get_eb_tx_ref`). On leios-main
-        the forge and announce traces identify the EB, and the test checks the references
-        in the certifying pool's LeiosDB. On the prototype the forge trace contains the
-        references and the announcement gives the EB hash. A later certification trace
-        names that same EB. A certifying RB carries no txs of its own; the ledger applies
-        the txs of the certified EB in its place. The RB is checked to be adopted by its block
-        producer and to become the tip of another pool's chain, so that it is not an RB that
-        lost a slot battle.
+        the forge traces identify the EB and its announcing RB, and the test checks the
+        references in the certifying pool's LeiosDB. On the prototype the forge trace contains
+        the references and the announcement gives the EB hash. A later certification trace
+        identifies the RB that includes a certificate for that EB. A certifying RB carries
+        no txs of its own; the ledger applies the txs of the certified EB in its place. The RB
+        is checked to be adopted by its block producer and to become the tip of another pool's
+        chain, so an RB that lost a slot battle cannot satisfy the check.
 
         Rejected oracles: the node-to-client chain sync that would serve the block
         contents has no client in the framework and no `cardano-cli` query; db-sync is
@@ -2832,20 +2912,6 @@ class TestLeiosEbTxs:
         # calculated for each of the txs
         pparams = cluster.g_query.get_protocol_params()
         fee = pparams["txFeePerByte"] * pparams["maxTxSize"] + pparams["txFeeFixed"]
-
-        eb_patterns = (
-            (EB_LIFECYCLE_STRUCTURED_RE,)
-            if _has_leios_main_traces(tmp_path=tmp_path)
-            else (leios.EB_FORGED_RE, leios.EB_ANNOUNCED_RE, leios.EB_CERTIFIED_RE)
-        )
-        lines_regex = "|".join(
-            f"(?:{r})"
-            for r in (
-                *eb_patterns,
-                leios.BLOCK_ADOPTED_RE,
-                leios.NEW_TIP_RE,
-            )
-        )
 
         certified: list[_CertifiedEb] = []
         txids: dict[str, str] = {}  # EB tx hash -> tx id
@@ -2914,7 +2980,7 @@ class TestLeiosEbTxs:
                 cluster.wait_for_new_block(new_blocks=WAIT_BLOCKS_STEP)
                 _collect_lines(
                     searches=searches,
-                    regex=lines_regex,
+                    regex=EB_LIFECYCLE_RE,
                     log_errors=log_errors,
                     lines_per_log=lines_per_log,
                     join_rotated_lines=True,
@@ -2934,7 +3000,7 @@ class TestLeiosEbTxs:
             cluster.wait_for_new_block(new_blocks=1)
             _collect_lines(
                 searches=searches,
-                regex=lines_regex,
+                regex=EB_LIFECYCLE_RE,
                 log_errors=log_errors,
                 lines_per_log=lines_per_log,
                 join_rotated_lines=True,
@@ -2988,7 +3054,7 @@ class TestLeiosEbTxs:
         _check_utxos()
         _collect_lines(
             searches=searches,
-            regex=lines_regex,
+            regex=EB_LIFECYCLE_RE,
             log_errors=log_errors,
             lines_per_log=lines_per_log,
             join_rotated_lines=True,
