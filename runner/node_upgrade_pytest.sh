@@ -364,13 +364,19 @@ elif [ "$1" = "step3" ]; then
   # copy newly generated topology files to the cluster state dir
   cp -f "$WORKDIR"/dry_config_step3/state-cluster0/topology-*.json "$state_cluster"
 
-  # Copy newly generated config files to the cluster state dir, but use the original genesis files
+  # Keep the genesis files for eras the chain has already entered.
   byron_genesis_hash="$(jq -r '.ByronGenesisHash' "$state_cluster/config-bft1.json")"
   shelley_genesis_hash="$(jq -r '.ShelleyGenesisHash' "$state_cluster/config-bft1.json")"
   alonzo_genesis_hash="$(jq -r '.AlonzoGenesisHash' "$state_cluster/config-bft1.json")"
   conway_genesis_hash="$(jq -r '.ConwayGenesisHash' "$state_cluster/config-bft1.json")"
-  dijkstra_genesis_hash="$(get_dijkstra_genesis_hash \
-    "$WORKDIR/dry_config_step3/state-cluster0")" || exit 6
+
+  # The chain is still in Conway. Use the Dijkstra genesis generated with the upgraded
+  # binaries, which may expect a different Plutus V4 cost model. Keep the step2 file intact.
+  dijkstra_genesis_file="shelley/genesis.dijkstra-step3.json"
+  cp -f "$WORKDIR/dry_config_step3/state-cluster0/shelley/genesis.dijkstra.json" \
+    "$state_cluster/$dijkstra_genesis_file" || exit 6
+  dijkstra_genesis_hash="$(cardano-cli latest genesis hash --genesis \
+    "$state_cluster/$dijkstra_genesis_file")" || exit 6
   node_ver="$(version_parse "$(get_node_version)")"
   target_node_ver="$(version_parse "${TARGET_PROT_VER}.0.0")"
 
@@ -389,13 +395,14 @@ elif [ "$1" = "step3" ]; then
       --arg shelley_hash "$shelley_genesis_hash" \
       --arg alonzo_hash "$alonzo_genesis_hash" \
       --arg conway_hash "$conway_genesis_hash" \
+      --arg dijkstra_file "$dijkstra_genesis_file" \
       --arg dijkstra_hash "$dijkstra_genesis_hash" \
       --argjson experimental "$experimental_enabled" '
       .ByronGenesisHash = $byron_hash
       | .ShelleyGenesisHash = $shelley_hash
       | .AlonzoGenesisHash = $alonzo_hash
       | .ConwayGenesisHash = $conway_hash
-      | .DijkstraGenesisFile = "shelley/genesis.dijkstra.json"
+      | .DijkstraGenesisFile = $dijkstra_file
       | .DijkstraGenesisHash = $dijkstra_hash
       | .ExperimentalProtocolsEnabled = $experimental
       | .ExperimentalHardForksEnabled = $experimental
