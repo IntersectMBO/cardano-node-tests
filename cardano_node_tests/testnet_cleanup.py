@@ -15,6 +15,7 @@ import sys
 
 from cardano_clusterlib import clusterlib
 
+from cardano_node_tests.utils import cluster_nodes
 from cardano_node_tests.utils import helpers
 from cardano_node_tests.utils import testnet_cleanup
 
@@ -64,8 +65,11 @@ def main() -> int:
         )
         return 1
 
-    state_dir = pl.Path(socket_env).parent
-    cluster_obj = clusterlib.ClusterLib(state_dir=state_dir)
+    cluster_type = cluster_nodes.get_cluster_type()
+    if not args.address and cluster_type.is_testnet:
+        cluster_obj = cluster_type.get_cluster_obj()
+    else:
+        cluster_obj = clusterlib.ClusterLib(state_dir=pl.Path(socket_env).parent)
     testnet_cleanup.cleanup(
         cluster_obj=cluster_obj,
         location=args.artifacts_base_dir,

@@ -1,3 +1,4 @@
+import contextlib
 import json
 import logging
 import os
@@ -29,7 +30,6 @@ from cardano_node_tests.utils import helpers
 from cardano_node_tests.utils import locking
 from cardano_node_tests.utils import submit_utils
 from cardano_node_tests.utils import temptools
-from cardano_node_tests.utils import testnet_cleanup
 from cardano_node_tests.utils.versions import VERSIONS
 
 LOGGER = logging.getLogger(__name__)
@@ -233,8 +233,15 @@ def pytest_keyboard_interrupt() -> None:
 
 @pytest.fixture(scope="session")
 def init_pytest_temp_dirs(tmp_path_factory: TempPathFactory) -> None:
-    """Init `PytestTempDirs`."""
+    """Initialize temporary directories and publish the artifact path if requested."""
     temptools.PytestTempDirs.init(tmp_path_factory=tmp_path_factory)
+
+    if artifacts_link := os.environ.get("PYTEST_ARTIFACTS_LINK"):
+        # All workers share the same artifact root; only the first needs to publish it.
+        with contextlib.suppress(FileExistsError):
+            pl.Path(artifacts_link).symlink_to(
+                temptools.get_pytest_root_tmp(), target_is_directory=True
+            )
 
 
 @pytest.fixture(scope="session")
@@ -270,25 +277,6 @@ def _stop_all_cluster_instances(cluster_manager_obj: cluster_management.ClusterM
     # Stop all cluster instances
     with helpers.ignore_interrupt():
         cluster_manager_obj.stop_all_clusters()
-
-
-def _testnet_cleanup(pytest_root_tmp: pl.Path, pytest_config: Config) -> None:
-    """Perform testnet cleanup at the end of session."""
-    if not cluster_nodes.get_cluster_type().is_testnet:
-        return
-
-    # There's only one cluster instance for testnets, so we don't need to use cluster manager
-    cluster_obj = cluster_nodes.get_cluster_type().get_cluster_obj()
-
-    destdir = pytest_root_tmp.parent / f"cleanup-{pytest_root_tmp.stem}-{helpers.get_rand_str(8)}"
-    destdir.mkdir(parents=True, exist_ok=True)
-
-    try:
-        with helpers.change_cwd(dir_path=destdir):
-            testnet_cleanup.cleanup(cluster_obj=cluster_obj, location=pytest_root_tmp)
-    finally:
-        # Save CLI coverage collected by this `cluster_obj` instance
-        artifacts.save_cli_coverage(cluster_obj=cluster_obj, pytest_config=pytest_config)
 
 
 def _save_env_for_allure(pytest_config: Config) -> None:
@@ -345,16 +333,13 @@ def testenv_setup_teardown(worker_id: str, request: FixtureRequest) -> tp.Genera
 
             last_worker = not list(pytest_root_tmp.glob(f"{running_session_glob}_*"))
 
-            # Don't do any testnet / artifacts cleanup on keyboard interrupt (the external
+            # Skip artifact collection and cluster shutdown on keyboard interrupt (the external
             # cluster session is still released in the `finally` block)
             if (session_basetemp / INTERRUPTED_NAME).exists():
                 return None
 
             # Perform cleanup if this is the last running pytest worker
             if last_worker:
-                # Perform testnet cleanup
-                _testnet_cleanup(pytest_root_tmp=pytest_root_tmp, pytest_config=request.config)
-
                 if configuration.USE_EXTERNAL_CLUSTER:
                     # Save cluster artifacts only when requested - it is not desirable to
                     # save them on every pytest invocation on a dev cluster

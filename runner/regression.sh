@@ -213,8 +213,16 @@ export CARDANO_NODE_SOCKET_PATH_CI="$WORKDIR/state-cluster0/bft1.socket"
 
 # assume we run tests on testnet when `BOOTSTRAP_DIR` is set
 if [ -n "${BOOTSTRAP_DIR:-}" ]; then
+  # Cleanup runs from a separate artifact directory.
+  case "$BOOTSTRAP_DIR" in
+    /* | '~'*) ;;
+    *) BOOTSTRAP_DIR="$REPODIR/$BOOTSTRAP_DIR" ;;
+  esac
+  export BOOTSTRAP_DIR
   export CARDANO_NODE_SOCKET_PATH_CI="$WORKDIR/state-cluster0/relay1.socket"
   export RUN_TARGET="${RUN_TARGET:-"testnets"}"
+  export CLUSTERS_COUNT=1
+  export PYTEST_ARTIFACTS_LINK="$WORKDIR/pytest-artifacts"
 fi
 
 echo "### Dependencies setup ###"
@@ -354,32 +362,44 @@ _cleanup() {
   stop_postgres || :
 }
 
-# shellcheck disable=SC2329
-_cleanup_testnet_on_interrupt() {
-  [ -z "${BOOTSTRAP_DIR:-}" ] && return
+testnet_cleanup_started=false
+_cleanup_testnet() {
+  if [ -z "${BOOTSTRAP_DIR:-}" ] || "$testnet_cleanup_started"; then
+    return 0
+  fi
+  if [ ! -S "$CARDANO_NODE_SOCKET_PATH_CI" ] &&
+     [ ! -f "${CARDANO_NODE_SOCKET_PATH_CI%/*}/addrs_data.pickle" ]; then
+    return 0
+  fi
 
-  _PYTEST_CURRENT="$(find "$WORKDIR" -type l -name pytest-current)"
-  [ -z "$_PYTEST_CURRENT" ] && return
-  _PYTEST_CURRENT="$(readlink -f "$_PYTEST_CURRENT")"
-  export _PYTEST_CURRENT
+  local pytest_current
+  if [ ! -d "$PYTEST_ARTIFACTS_LINK" ] ||
+     ! pytest_current="$(readlink -e "$PYTEST_ARTIFACTS_LINK")"; then
+    echo "Cannot find the current pytest artifacts for testnet cleanup." >&2
+    return 1
+  fi
 
-  echo "::endgroup::" # end group for the group that was interrupted
-
+  testnet_cleanup_started=true
   echo "::group::Testnet cleanup"
   printf "start: %(%H:%M:%S)T\n" -1
 
+  local status=0
   # shellcheck disable=SC2016
-  run_in_testenv '
+  PYTEST_ARTIFACTS="$pytest_current" run_in_testenv '
+    set -euo pipefail
     . runner/setup_venv.sh
     export PATH="$PATH_PREPEND":"$PATH"
     export CARDANO_NODE_SOCKET_PATH="$CARDANO_NODE_SOCKET_PATH_CI"
-    cleanup_dir="${_PYTEST_CURRENT}/../cleanup-${_PYTEST_CURRENT##*/}-script"
-    mkdir "$cleanup_dir"
+    cleanup_dir="$(mktemp -d "${PYTEST_ARTIFACTS%/*}/cleanup-${PYTEST_ARTIFACTS##*/}-XXXXXXXX")"
     cd "$cleanup_dir"
-    testnet-cleanup -a "$_PYTEST_CURRENT"
-  '
+    testnet-cleanup -a "$PYTEST_ARTIFACTS"
+  ' || status="$?"
 
   echo "::endgroup::"
+  if [ "$status" -ne 0 ]; then
+    echo "Testnet cleanup failed (exit code: $status)." >&2
+  fi
+  return "$status"
 }
 
 # shellcheck disable=SC2329
@@ -390,9 +410,8 @@ _int_cleanup() {
   # Ignore further interrupts during cleanup
   trap '' SIGINT
 
-  # Do testnet cleanup only on interrupted testrun. When not interrupted,
-  # cleanup is done as part of a testrun.
-  _cleanup_testnet_on_interrupt || :
+  echo "::endgroup::" # end group for the group that was interrupted
+  _cleanup_testnet || :
   _cleanup
 
   trap - SIGINT
@@ -509,6 +528,11 @@ run_in_testenv '
   if [ -n "${ENABLED_TX_TOOLS:-}" ]; then _req_cmds+=( ${ENABLED_TX_TOOLS} ); fi
   assert_cmds_available "${_req_cmds[@]}" || exit 3
 
+  # Leave the public-testnet relay running for the sweep after pytest exits.
+  if [ -n "${BOOTSTRAP_DIR:-}" ]; then
+    export KEEP_CLUSTERS_RUNNING=1
+  fi
+
   retval=0
   pytest_stamp="$(mktemp)" || exit 3
   ./runner/run_tests.sh "${RUN_TARGET:-"tests"}" || retval="$?"
@@ -525,6 +549,17 @@ run_in_testenv '
   ./runner/report_stats.sh "$REPORTS_DIR" "$retval" "${WORKDIR}/cli_coverage.json" || :
   exit "$retval"
 ' || retval="$?"
+
+# Sweep while the relay is still running, even if pytest failed or timed out.
+# Ignore Ctrl+C during the sweep as in the interrupt handler.
+trap '' SIGINT
+_cleanup_testnet || {
+  cleanup_status="$?"
+  if [ "$retval" -eq 0 ]; then
+    retval="$cleanup_status"
+  fi
+}
+trap '_int_cleanup; exit 130' SIGINT
 
 # grep testing artifacts for errors
 ./runner/grep_errors.sh "$ARTIFACTS_DIR" "${WORKDIR}/errors_all.log"
