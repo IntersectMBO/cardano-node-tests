@@ -227,7 +227,7 @@ requires-dist = [
     { name = "allure-pytest", specifier = ">=2.16.0,<3.0.0" },
     { name = "cardano-clusterlib", specifier = ">=0.10.9rc3,<0.11.0" },
     { name = "cardano-n2n-submit", marker = "(platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux' and extra == 'n2n-submit'", specifier = "==0.1.2" },
-    { name = "cardonnay", specifier = ">=0.4.12rc6,<0.5.0" },
+    { name = "cardonnay", specifier = ">=0.4.12rc7,<0.5.0" },
     { name = "cbor2", specifier = ">=6.1.4,<7.0.0" },
     { name = "create-script-context", marker = "(platform_machine == 'aarch64' or platform_machine == 'x86_64') and sys_platform == 'linux' and extra == 'create-script-context'", specifier = "==0.1.0" },
     { name = "filelock", specifier = ">=4.2.1,<5.0.0" },
@@ -267,7 +267,7 @@ docs = [
 
 [[package]]
 name = "cardonnay"
-version = "0.4.12rc6"
+version = "0.4.12rc7"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "click" },
@@ -276,9 +276,9 @@ dependencies = [
     { name = "pygments" },
     { name = "supervisor" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/a1/c3/953d2e4424c914b0cec60754c364d33d3f4d5f8384316b6f96f097a692f5/cardonnay-0.4.12rc6.tar.gz", hash = "sha256:28c3d9f004ae26c91afe0ace4e7535a366e554f554b41bde13f3ca5db51c86a8", size = 115294, upload-time = "2026-12-09T16:56:00.46Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/25/1a/2b2cd30898c470d18b27846b84af30a987e6c7ee694f7e24fde9d79af4e4/cardonnay-0.4.12rc7.tar.gz", hash = "sha256:4be7b6f86470c13e5c5d6f05ba054969ae73d6f8f771764aa597e7d760809ab9", size = 115376, upload-time = "2026-12-15T17:41:22.945Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/0d/d6/061a99bdb4c2ef81eb5d4e07dc0740f27d2fdc8b4f63cf4c0fb3c51a0dc3/cardonnay-0.4.12rc6-py3-none-any.whl", hash = "sha256:b51f0634aa93be29bffd52462a6eba4568d344b44656fbbc26cb4ea0b2e2271c", size = 115001, upload-time = "2026-12-09T16:55:59.112Z" },
+    { url = "https://files.pythonhosted.org/packages/1f/d0/a11424c0b595d40a0e2ab606cb057f3f38f3044d6248ac69e945f8a37610/cardonnay-0.4.12rc7-py3-none-any.whl", hash = "sha256:0e97ba347f0dc1d7b2cfafd785c0783f202afe0490dc2faaeffe8b6fd426af72", size = 115073, upload-time = "2026-12-15T17:41:21.591Z" },
 ]
 
 [[package]]
