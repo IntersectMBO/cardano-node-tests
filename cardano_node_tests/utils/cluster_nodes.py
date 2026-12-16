@@ -281,13 +281,12 @@ class TestnetCluster(ClusterType):
             vkey_file=shelley_dir / "faucet.vkey",
             skey_file=shelley_dir / "faucet.skey",
         )
-        faucet_addrs_data: dict[str, dict[str, tp.Any]] = {
-            TEST_ADDR_RECORDS[1]: {"payment": faucet_rec}
-        }
+        faucet_data = {"payment": faucet_rec}
+        faucet_name, *new_addr_names = TEST_ADDR_RECORDS[1:]
 
         # Create new addresses
         new_addrs_data: dict[str, dict[str, tp.Any]] = {}
-        for addr_name in TEST_ADDR_RECORDS[1:]:
+        for addr_name in new_addr_names:
             payment = cluster_obj.g_address.gen_payment_addr_and_keys(
                 name=addr_name,
                 destination_dir=destination_dir,
@@ -302,18 +301,17 @@ class TestnetCluster(ClusterType):
         # Fund new addresses from faucet address
         LOGGER.debug("Funding created addresses.")
         to_fund = [d["payment"] for d in new_addrs_data.values()]
-        amount_per_address = faucet_balance // len(TEST_ADDR_RECORDS)
+        amount_per_address = faucet_balance // (len(new_addrs_data) + 1)
         faucet.fund_from_faucet(
             *to_fund,
             cluster_obj=cluster_obj,
-            faucet_data=faucet_addrs_data[TEST_ADDR_RECORDS[1]],
+            faucet_data=faucet_data,
             amount=amount_per_address,
             destination_dir=destination_dir,
             force=True,
         )
 
-        addrs_data = {**new_addrs_data, **faucet_addrs_data}
-        return addrs_data
+        return {**new_addrs_data, faucet_name: faucet_data}
 
 
 @functools.cache
