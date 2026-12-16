@@ -65,16 +65,6 @@ def _prepare_historical_eb(
     metadata = eb_tests._get_big_metadata_file(name_template=name_template)
     pparams = cluster_obj.g_query.get_protocol_params()
     fee = pparams["txFeePerByte"] * pparams["maxTxSize"] + pparams["txFeeFixed"]
-    regex = "|".join(
-        f"(?:{r})"
-        for r in (
-            leios.EB_FORGED_RE,
-            leios.EB_ANNOUNCED_RE,
-            leios.EB_CERTIFIED_RE,
-            leios.BLOCK_ADOPTED_RE,
-            leios.NEW_TIP_RE,
-        )
-    )
     for round_no in range(MAX_ROUNDS):
         template = f"{name_template}_r{round_no}"
         fanout = cluster_obj.g_transaction.send_tx(
@@ -125,7 +115,11 @@ def _prepare_historical_eb(
         deadline = time.monotonic() + TIMEOUT_SEC
         while time.monotonic() < deadline:
             eb_tests._collect_lines(
-                searches=searches, regex=regex, log_errors=errors, lines_per_log=lines
+                searches=searches,
+                regex=eb_tests.EB_LIFECYCLE_RE,
+                log_errors=errors,
+                lines_per_log=lines,
+                join_rotated_lines=True,
             )
             assert not errors, errors
             certified, problems = eb_tests._find_certified_ebs(
@@ -146,7 +140,11 @@ def _prepare_historical_eb(
         deadline = time.monotonic() + TIMEOUT_SEC
         while True:
             eb_tests._collect_lines(
-                searches=searches, regex=regex, log_errors=errors, lines_per_log=lines
+                searches=searches,
+                regex=eb_tests.EB_LIFECYCLE_RE,
+                log_errors=errors,
+                lines_per_log=lines,
+                join_rotated_lines=True,
             )
             forks = eb_tests._get_fork_switches_after(lines_per_log=lines, eb=eb)
             if errors or forks:
@@ -283,8 +281,8 @@ class TestLeiosSync:
             storage_tests._wait_for_nodes(cluster_obj=cluster, nodes=cohort, searches=recovery)
             point_re = rf"\({eb.eb_slot}, {eb.eb_hash}\)"
             msgs = frozenset(
-                rf"Consensus\.LeiosKernel\.{event}\].*EB {kind} acquired: {point_re}"
-                for event, kind in (("BlockAcquired", "body"), ("BlockTxsAcquired", "txs"))
+                f"{prefix}{point_re}"
+                for prefix in (leios.EB_BODY_ACQUIRED_RE, leios.EB_TXS_ACQUIRED_RE)
             )
             deadline = started + TIMEOUT_SEC
             try:

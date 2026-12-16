@@ -54,7 +54,9 @@ MEMORY_BUDGET = 100_000
 STEPS_BUDGET = 10_000_000
 SCRIPT = plutus_common.ALWAYS_SUCCEEDS["v2"]
 REF_SCRIPT_SIZE = clusterlib_utils.get_reference_script_size(script_file=SCRIPT.script_file)
-PACKING_FORGED_RE = rf'{leios.EB_FORGED_RE}|"kind"\s*:\s*"LeiosBlockForged"'
+PACKING_FORGED_RE = (
+    rf'{leios.EB_FORGED_RE}|{leios.FORGE_LOOP_EB_RE}|"kind"\s*:\s*"LeiosBlockForged"'
+)
 EB_COLLECTION_INTERVAL_SEC = 1
 
 
@@ -335,17 +337,21 @@ def _read_forged_eb(*, logfile: pl.Path, line: str) -> tuple[int, dict[str, int]
     if match := re.search(leios.EB_FORGED_RE, line):
         return int(match.group(1)), eb_tests._get_eb_tx_refs(match.group(2))
 
-    # The newer trace gives the EB's identity but omits the transaction references.
-    payload = line if line.startswith("{") else line.split(") ", 1)[1]
-    forged = json.loads(payload)["data"]
-    slot = forged["slot"]
-    refs = leios.read_eb_refs(
-        db_dir=logfile.with_name(f"db-{logfile.stem}"),
-        slot=slot,
-        eb_hash=forged["hash"],
-        body_size=forged["ebSize"],
-        num_txs=forged["numTxs"],
-    )
+    # The newer traces identify the EB but omit its transaction references.
+    db_dir = logfile.with_name(f"db-{logfile.stem}")
+    if match := re.search(leios.FORGE_LOOP_EB_RE, line):
+        slot = int(match.group(1))
+        refs = leios.read_eb_refs(db_dir=db_dir, slot=slot, eb_hash=match.group(2))
+    else:
+        forged = json.loads(line[line.index("{") :])["data"]
+        slot = forged["slot"]
+        refs = leios.read_eb_refs(
+            db_dir=db_dir,
+            slot=slot,
+            eb_hash=forged["hash"],
+            body_size=forged["ebSize"],
+            num_txs=forged["numTxs"],
+        )
     return (slot, refs) if refs is not None else None
 
 
@@ -418,6 +424,7 @@ def _collect_forged_limits(
             regex=PACKING_FORGED_RE,
             log_errors=errors,
             lines_per_log=pending_lines,
+            join_rotated_lines=True,
         )
         boundary.extend(
             _check_forged_limits(lines=pending_lines, records=records, cap=cap, limits=limits)

@@ -134,6 +134,31 @@ EB_CERTIFIED_RE = (
     r"Consensus\.LeiosKernel\.BlockCertified\].*EB certified at slot SlotNo (\d+): "
     r"\((\d+), ([0-9a-f]{64})\)"
 )
+# The forge-loop trace API identifies an EB by hash, with the references in LeiosDB.
+FORGE_LOOP_EB_NAMESPACE = "Forge.Loop.ForgedEndorserBlock"
+# The forge namespace also exists on builds that still use the Leios kernel tracers.
+VOTE_STATE_CERTIFIED_NAMESPACE = "Leios.VoteState.Certified"
+FORGE_LOOP_EB_RE = (
+    r"Forge\.Loop\.ForgedEndorserBlock\].*Forged endorser block in slot (\d+): "
+    r"([0-9a-f]{64}) on top of ([0-9a-f]{64})"
+)
+FORGE_LOOP_PREPARING_RE = r"Forge\.Loop\.StartPreparing\].*Preparing the block for slot (\d+) on "
+FORGE_LOOP_CERTIFYING_RE = (
+    r"Forge\.Loop\.(?:Certifying|EndorserBlockCutShort)\].*Certifying the endorser block "
+    r"\((\d+), ([0-9a-f]{64})\)"
+)
+FORGE_LOOP_CERTIFIED_RE = (
+    r"Forge\.Loop\.ForgedBlock\].*Forged block in slot (\d+) that certifies endorser block "
+    r"([0-9a-f]{64})\b"
+)
+EB_BODY_ACQUIRED_RE = (
+    r"(?:Consensus\.LeiosKernel\.BlockAcquired\].*EB body acquired: |"
+    r"LeiosFetch\.Client\.BlockAcquired\].*Acquired endorser block )"
+)
+EB_TXS_ACQUIRED_RE = (
+    r"(?:Consensus\.LeiosKernel\.BlockTxsAcquired\].*EB txs acquired: |"
+    r"LeiosFetch\.Client\.BlockTxsAcquired\].*Acquired the transactions of endorser block )"
+)
 # A block forged by the node that the node also adopted, with its slot and hash
 BLOCK_ADOPTED_RE = (
     r"Forge\.Loop\.AdoptedBlock\].*Adopted block forged in slot (\d+): ([0-9a-f]{64})"
@@ -426,6 +451,26 @@ def is_committee_seated_in_genesis(*, cluster_obj: clusterlib.ClusterLib) -> boo
     return any(p.get("blsKey") for p in pools.values())
 
 
+def trace_namespaces(*, tmp_path: pl.Path) -> set[str]:
+    """List the trace namespaces built into the node, independent of runtime config."""
+    config_file = tmp_path / "trace-probe.json"
+    helpers.write_json(out_file=config_file, content={"TraceOptions": {}})
+    namespaces_file = tmp_path / "trace-namespaces.txt"
+    helpers.run_command(
+        [
+            "cardano-node",
+            "trace-documentation",
+            "--config",
+            config_file,
+            "--output-file",
+            "/dev/null",
+            "--output-namespace-list",
+            namespaces_file,
+        ]
+    )
+    return set(namespaces_file.read_text().splitlines())
+
+
 def get_eb_tx_ref(*, tx_file: pl.Path) -> tuple[str, int]:
     """Return the EB reference to a known-valid top-level Dijkstra transaction.
 
@@ -459,9 +504,14 @@ def get_eb_tx_ref(*, tx_file: pl.Path) -> tuple[str, int]:
 
 
 def read_eb_refs(
-    *, db_dir: pl.Path, slot: int, eb_hash: str, body_size: int, num_txs: int
+    *,
+    db_dir: pl.Path,
+    slot: int,
+    eb_hash: str,
+    body_size: int | None = None,
+    num_txs: int | None = None,
 ) -> dict[str, int] | None:
-    """Read an EB's wire transaction references and verify its forged body summary."""
+    """Verify a stored EB's wire body and return its transaction references."""
     digest = bytes.fromhex(eb_hash)
     # Check volatile first so promotion between the two reads can still find the body.
     for db_file in ("leios.vol.db", "leios.imm.db"):
@@ -476,9 +526,11 @@ def read_eb_refs(
         body = row[0]
         point = (slot, eb_hash)
         assert hashlib.blake2b(body, digest_size=32).digest() == digest, (db_dir, point)
-        assert len(body) == body_size, (db_dir, point, len(body), body_size)
+        if body_size is not None:
+            assert len(body) == body_size, (db_dir, point, len(body), body_size)
         refs = cbor2.loads(body)
-        assert len(refs) == num_txs, (db_dir, point, len(refs), num_txs)
+        if num_txs is not None:
+            assert len(refs) == num_txs, (db_dir, point, len(refs), num_txs)
         return {tx_hash.hex(): size for tx_hash, size in refs.items()}
     return None
 
