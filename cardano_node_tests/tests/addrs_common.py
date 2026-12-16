@@ -1,5 +1,6 @@
 """Helpers for creating and funding addresses and pool users used by tests."""
 
+import contextlib
 import typing as tp
 
 from cardano_clusterlib import clusterlib
@@ -51,39 +52,38 @@ def _get_funded_addresses(
         # No amount given: fund triple the minimum
         fund_amount = drop_amount * 3
 
-    if caching_key:
-        fixture_cache: cluster_management.FixtureCache[list | None]
-        with cluster_manager.cache_fixture(key=caching_key) as fixture_cache:
-            if fixture_cache.value is None:
-                addrs = create_func()
-                fixture_cache.value = addrs
-            else:
-                addrs = fixture_cache.value
-                # If amount is explicitly specified, skip re-funding
-                if no_refund:
-                    return addrs
+    cache: contextlib.AbstractContextManager[cluster_management.FixtureCache[list | None]] = (
+        cluster_manager.cache_fixture(key=caching_key)
+        if caching_key
+        else contextlib.nullcontext(cluster_management.FixtureCache(value=None))
+    )
+    with cache as fixture_cache:
+        cached_addrs = fixture_cache.value
+        if cached_addrs is not None and no_refund:
+            return cached_addrs
+        addrs = create_func() if cached_addrs is None else cached_addrs
 
-    else:
-        addrs = create_func()
+        # Fund source addresses. The selected records can be AddressRecords or PoolUsers.
+        selected_addrs = addrs if fund_idx is None else [addrs[i] for i in fund_idx]
+        payment_addrs = ((sa.payment if hasattr(sa, "payment") else sa) for sa in selected_addrs)
+        fund_addrs: list[clusterlib.AddressRecord] = [
+            a
+            for a in payment_addrs
+            if cluster_obj.g_query.get_address_balance(a.address) < drop_amount
+        ]
+        if fund_addrs:
+            clusterlib_utils.fund_from_faucet(
+                *fund_addrs,
+                cluster_obj=cluster_obj,
+                all_faucets=cluster_manager.cache.addrs_data,
+                amount=fund_amount,
+                tx_name=f"{name_template}_addrs",
+                force=True,
+            )
 
-    # Fund source addresses
-    selected_addrs = addrs if fund_idx is None else [addrs[i] for i in fund_idx]
-    # The `selected_addrs` can be both `AddressRecord`s or `PoolUser`s
-    payment_addrs = ((sa.payment if hasattr(sa, "payment") else sa) for sa in selected_addrs)
-    fund_addrs: list[clusterlib.AddressRecord] = [
-        a for a in payment_addrs if cluster_obj.g_query.get_address_balance(a.address) < drop_amount
-    ]
-    if fund_addrs:
-        clusterlib_utils.fund_from_faucet(
-            *fund_addrs,
-            cluster_obj=cluster_obj,
-            all_faucets=cluster_manager.cache.addrs_data,
-            amount=fund_amount,
-            tx_name=f"{name_template}_addrs",
-            force=True,
-        )
-
-    return addrs
+        # Only publish the addresses after funding has succeeded.
+        fixture_cache.value = addrs
+        return addrs
 
 
 def get_payment_addrs(

@@ -1514,6 +1514,7 @@ class TestMultiInOut:
         cluster: clusterlib.ClusterLib,
     ) -> list[clusterlib.AddressRecord]:
         """Create 201 new payment addresses."""
+        # The largest case pays 500 ADA, with another 5 ADA for fees and some change.
         addrs = addrs_common.get_payment_addrs(
             name_template=common.get_test_id(cluster),
             cluster_manager=cluster_manager,
@@ -1521,7 +1522,8 @@ class TestMultiInOut:
             num=201,
             fund_idx=[0],
             caching_key=helpers.get_current_line_str(),
-            amount=90_000_000_000,
+            amount=1_000_000_000,
+            min_amount=510_000_000,
         )
         return addrs
 
