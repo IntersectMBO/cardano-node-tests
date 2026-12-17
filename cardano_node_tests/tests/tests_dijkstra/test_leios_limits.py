@@ -48,8 +48,13 @@ MEMPOOL_BYTES = 8_000_000
 REFERENCE_CAP = 5 + 3 * 37
 CLOSURE_CAP = 44_000
 WIRE_LIMIT = 600_000
-# This leios-main build lacks the prototype's startup guard.
-WIRE_GUARD_MISSING_NODE_REVS = frozenset({"e03416909feecf583004640c7b914b40f780f95c"})
+# These main-based builds lack the prototype's startup guard.
+WIRE_GUARD_MISSING_NODE_REVS = frozenset(
+    {
+        "e03416909feecf583004640c7b914b40f780f95c",  # leios-main
+        "abef1282d116c90edf22b16b859412eb19dc345d",  # rc-2026w50
+    }
+)
 MEMORY_BUDGET = 100_000
 STEPS_BUDGET = 10_000_000
 SCRIPT = plutus_common.ALWAYS_SUCCEEDS["v2"]
