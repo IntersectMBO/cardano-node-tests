@@ -30,10 +30,10 @@ def test_funding_checks_balance_and_fee(
     monkeypatch.setattr(faucet.temptools, "get_basetemp", lambda: tmp_path)
     amount = 2_000_000
     balances = {
-        "user1": 1_000_000,
-        "user2": 2_100_000,
-        "user3": dust_balance,
-        "user4": funded_balance,
+        "addr_test1user1": 1_000_000,
+        "addr_test1user2": 2_100_000,
+        "addr_test1user3": dust_balance,
+        "addr_test1user4": funded_balance,
     }
 
     def get_utxo(address: str) -> list[clusterlib.UTXOData]:
@@ -64,7 +64,9 @@ def test_funding_checks_balance_and_fee(
         faucet.fund_from_faucet,
         _address("dst"),
         cluster_obj=cluster,
-        all_faucets={name: {"payment": _address(name)} for name in balances},
+        all_faucets={
+            f"user{i}": {"payment": _address(addr)} for i, addr in enumerate(balances, start=1)
+        },
         amount=amount,
         tx_name="test",
         force=True,
@@ -80,19 +82,55 @@ def test_funding_checks_balance_and_fee(
     result = fund()
     assert result is not None
     build_calls = cluster.g_transaction.build_raw_tx.call_args_list
-    expected_sources = ["user3", "user4"] if dust_balance else ["user4"]
+    expected_sources = (
+        ["addr_test1user3", "addr_test1user4"] if dust_balance else ["addr_test1user4"]
+    )
     assert [call.kwargs["src_address"] for call in build_calls] == expected_sources
     assert len({call.kwargs["tx_name"] for call in build_calls}) == len(build_calls)
     build_args = build_calls[-1].kwargs
     assert build_args["fee"] == 220_000
-    assert build_args["src_addr_utxos"] == get_utxo("user4")
+    assert build_args["src_addr_utxos"] == get_utxo("addr_test1user4")
     if dust_balance:
         cluster.g_transaction.calculate_min_req_utxo.assert_any_call(
-            txouts=[clusterlib.TxOut(address="user3", amount=280_000)]
+            txouts=[clusterlib.TxOut(address="addr_test1user3", amount=280_000)]
         )
     cluster.g_transaction.sign_tx.assert_called_once()
     assert cluster.g_transaction.sign_tx.call_args.kwargs["tx_body_file"] == result.out_file
     cluster.g_transaction.submit_tx.assert_called_once()
+
+
+def test_funding_with_byron_change(tmp_path: pl.Path, monkeypatch: pytest.MonkeyPatch):
+    """Send Byron faucet change without calling the Shelley-only minimum-UTxO calculator."""
+    monkeypatch.setattr(faucet.temptools, "get_basetemp", lambda: tmp_path)
+    payment = _address("2657WMsDfac5QNrfvHAVE4nTB52ZUyhdM3MxAWMGgEHdMkzhUQhJNrQweZfbbTQad")
+    dst = _address("addr_test1dst")
+    txins = [
+        clusterlib.UTXOData(
+            utxo_hash="genesis", utxo_ix=0, amount=5_000_000, address=payment.address
+        )
+    ]
+    tx = types.SimpleNamespace(
+        txouts=[
+            clusterlib.TxOut(address=dst.address, amount=2_000_000),
+            clusterlib.TxOut(address=payment.address, amount=2_780_000),
+        ],
+        out_file=tmp_path / "funding.body",
+        txins=txins,
+    )
+    cluster = mock.Mock()
+    cluster.g_query.get_utxo.return_value = txins
+    cluster.g_transaction.calculate_tx_fee.return_value = 200_000
+    cluster.g_transaction.build_raw_tx.return_value = tx
+
+    result = faucet.fund_from_faucet(
+        dst, cluster_obj=cluster, faucet_data={"payment": payment}, amount=2_000_000, force=True
+    )
+
+    assert result is tx
+    cluster.g_transaction.calculate_min_req_utxo.assert_not_called()
+    cluster.g_transaction.submit_tx.assert_called_once_with(
+        tx_file=cluster.g_transaction.sign_tx.return_value, txins=txins
+    )
 
 
 def test_testnet_keeps_all_funded_faucets(tmp_path: pl.Path, monkeypatch: pytest.MonkeyPatch):

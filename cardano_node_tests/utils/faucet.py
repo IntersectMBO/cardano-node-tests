@@ -22,7 +22,7 @@ def _send_funding_tx(
     txouts: list[clusterlib.TxOut],
     destination_dir: clusterlib.FileType,
 ) -> clusterlib.TxRawOutput:
-    """Fund all outputs from the first faucet that can cover them, fees and valid change."""
+    """Fund all outputs from the first faucet that can cover them and satisfy preflight checks."""
     # A -1 output receives the remaining balance after the fixed outputs and fee.
     amount = sum(out.amount for out in txouts if out.amount != -1)
     remainder_address = next((out.address for out in txouts if out.amount == -1), None)
@@ -67,7 +67,9 @@ def _send_funding_tx(
             # Use the actual change bundle: the builder can select only some inputs.
             change_address = remainder_address or payment.address
             change_txouts = [out for out in tx.txouts if out.address == change_address]
-            if change_txouts:
+            # The CLI calculation accepts only Shelley addresses. Byron change is validated
+            # by the ledger on submission.
+            if change_txouts and change_address.lower().startswith(("addr1", "addr_test1")):
                 min_change = cluster_obj.g_transaction.calculate_min_req_utxo(txouts=change_txouts)
                 if clusterlib.calculate_utxos_balance(change_txouts) < min_change.value:
                     continue
