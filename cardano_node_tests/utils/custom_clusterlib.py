@@ -1,5 +1,7 @@
 """Custom `ClusterLib` extended with functionality that is useful for testing."""
 
+import contextlib
+import contextvars
 import logging
 import os
 import pathlib as pl
@@ -10,6 +12,19 @@ from cardano_clusterlib import consts
 from cardano_clusterlib import transaction_group
 
 LOGGER = logging.getLogger(__name__)
+_DEFER_SUBMISSION_MARKER: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "defer_submission_marker", default=False
+)
+
+
+@contextlib.contextmanager
+def defer_submission_marker() -> tp.Iterator[None]:
+    """Leave submission markers to the caller that verifies confirmation."""
+    token = _DEFER_SUBMISSION_MARKER.set(True)
+    try:
+        yield
+    finally:
+        _DEFER_SUBMISSION_MARKER.reset(token)
 
 
 def record_cli_coverage(*, cli_args: list[str], coverage_dict: dict) -> None:
@@ -48,7 +63,7 @@ def record_cli_coverage(*, cli_args: list[str], coverage_dict: dict) -> None:
 
 
 def create_submitted_file(*, tx_file: clusterlib.FileType) -> None:
-    """Create a `.submitted` status file when the Tx was successfully submitted."""
+    """Record successful submission; keep a marker already pointing to the same file."""
     tx_path = pl.Path(tx_file)
     submitted_symlink = tx_path.with_name(f"{tx_path.name}.submitted")
     relative_target = "unknown"
@@ -56,8 +71,24 @@ def create_submitted_file(*, tx_file: clusterlib.FileType) -> None:
         relative_target = os.path.relpath(tx_path, start=submitted_symlink.parent)
         submitted_symlink.symlink_to(relative_target)
     except OSError as exc:
+        if (
+            isinstance(exc, FileExistsError)
+            and submitted_symlink.is_symlink()
+            and submitted_symlink.readlink() == pl.Path(relative_target)
+        ):
+            return
         err = f"Cannot create symlink '{submitted_symlink}' -> '{relative_target}'"
         raise RuntimeError(err) from exc
+
+
+def record_bare_submission(*, tx_file: clusterlib.FileType) -> None:
+    """Best-effort record of mempool acceptance when confirmation is not deferred."""
+    if _DEFER_SUBMISSION_MARKER.get():
+        return
+    try:
+        create_submitted_file(tx_file=tx_file)
+    except (OSError, RuntimeError) as exc:
+        LOGGER.warning(f"Could not record bare submission of '{tx_file}': {exc.__cause__ or exc}")
 
 
 class ClusterLib(clusterlib.ClusterLib):
@@ -112,13 +143,29 @@ class ClusterLib(clusterlib.ClusterLib):
 
 
 class TransactionGroup(transaction_group.TransactionGroup):
+    def submit_tx_bare(
+        self,
+        tx_file: clusterlib.FileType,
+        *,
+        retry_timeout: float = 180,
+        retry_max_delay: float = 30,
+    ) -> str:
+        """Record mempool acceptance unless the caller will verify confirmation."""
+        txid = super().submit_tx_bare(
+            tx_file=tx_file, retry_timeout=retry_timeout, retry_max_delay=retry_max_delay
+        )
+        record_bare_submission(tx_file=tx_file)
+        return txid
+
     def submit_tx(
         self,
         tx_file: clusterlib.FileType,
         txins: list[clusterlib.UTXOData],
         wait_blocks: int | None = None,
     ) -> str:
-        """Create a `.submitted` status file when the Tx was successfully submitted."""
-        txid = super().submit_tx(tx_file=tx_file, txins=txins, wait_blocks=wait_blocks)
+        """Create a `.submitted` status file after confirmation."""
+        # Clusterlib's confirmation loop calls self.submit_tx_bare for every attempt.
+        with defer_submission_marker():
+            txid = super().submit_tx(tx_file=tx_file, txins=txins, wait_blocks=wait_blocks)
         create_submitted_file(tx_file=tx_file)
         return txid

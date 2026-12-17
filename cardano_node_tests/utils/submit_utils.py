@@ -137,7 +137,8 @@ def submit_tx_with_output(
 
         submit_error: Exception | None = None
         try:
-            submit_bare(tx_file=tx_file)
+            with custom_clusterlib.defer_submission_marker():
+                submit_bare(tx_file=tx_file)
         except (subprocess.TimeoutExpired, requests.exceptions.ReadTimeout) as exc:
             # The node may have accepted the transaction before the client timed out.
             submit_error = exc
