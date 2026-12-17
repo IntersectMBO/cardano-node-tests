@@ -924,6 +924,10 @@ class TestStakePool:
         * Check that pool was registered on chain with correct parameters
         * Check that pool deposit was deducted from payment address
         """
+        # Only public testnets need to recover the deposit after retirement.
+        if cluster_nodes.get_cluster_type().is_testnet:
+            common.skip_on_long_epochs(cluster_obj=cluster, epochs=CLEANUP_RETIREMENT_EPOCH_OFFSET)
+
         rand_str = clusterlib.get_rand_str(4)
         temp_template = f"{common.get_test_id(cluster)}_{rand_str}"
 
@@ -1502,6 +1506,9 @@ class TestStakePool:
         * Update the pool metadata by resubmitting the pool registration certificate
         * Check that the pool metadata hash was correctly updated on chain
         """
+        if cluster_nodes.get_cluster_type().is_testnet:
+            common.skip_on_long_epochs(cluster_obj=cluster, epochs=CLEANUP_RETIREMENT_EPOCH_OFFSET)
+
         rand_str = clusterlib.get_rand_str(4)
         temp_template = f"{common.get_test_id(cluster)}_{rand_str}"
         no_of_addr = 3
@@ -1654,6 +1661,9 @@ class TestStakePool:
         * Update the pool parameters by resubmitting the pool registration certificate
         * Check that the pool parameters were correctly updated on chain
         """
+        if cluster_nodes.get_cluster_type().is_testnet:
+            common.skip_on_long_epochs(cluster_obj=cluster, epochs=CLEANUP_RETIREMENT_EPOCH_OFFSET)
+
         rand_str = clusterlib.get_rand_str(4)
         temp_template = f"{common.get_test_id(cluster)}_{rand_str}"
         no_of_addr = 2
@@ -1794,6 +1804,9 @@ class TestStakePool:
         * Create and register pool
         * Check that the pool was correctly registered on chain
         """
+        if cluster_nodes.get_cluster_type().is_testnet:
+            common.skip_on_long_epochs(cluster_obj=cluster, epochs=CLEANUP_RETIREMENT_EPOCH_OFFSET)
+
         rand_str = clusterlib.get_rand_str(4)
         temp_template = f"{common.get_test_id(cluster)}_{rand_str}"
 
@@ -1928,6 +1941,9 @@ class TestStakePool:
         * Check that the pool deposit was NOT returned to reward account as the reward address
           is not registered (deposit is lost)
         """
+        if cluster_nodes.get_cluster_type().is_testnet:
+            common.skip_on_long_epochs(cluster_obj=cluster, epochs=3, max_wait_sec=6 * 60 * 60)
+
         rand_str = clusterlib.get_rand_str(4)
         temp_template = f"{common.get_test_id(cluster)}_{rand_str}"
 
@@ -2898,8 +2914,8 @@ class TestNegative:
     @pytest.mark.smoke
     def test_legacy_pool_registration_rejected_in_conway(
         self,
+        cluster_manager: cluster_management.ClusterManager,
         cluster: clusterlib.ClusterLib,
-        pool_users: list[clusterlib.PoolUser],
         testfile_temp_dir: pl.Path,
         era: EraName,
         request: FixtureRequest,
@@ -2911,6 +2927,14 @@ class TestNegative:
         * Attempt to submit the legacy certificate in a Conway-era transaction.
         * Expect the transaction submission to fail with a TextEnvelope type error.
         """
+        if cluster_nodes.get_cluster_type().is_testnet:
+            common.skip_on_long_epochs(cluster_obj=cluster, epochs=CLEANUP_RETIREMENT_EPOCH_OFFSET)
+
+        pool_users = self._get_pool_users(
+            cluster_manager=cluster_manager,
+            cluster_obj=cluster,
+            caching_key=helpers.get_current_line_str(),
+        )
         rand_str = clusterlib.get_rand_str(4)
         temp_template = f"{common.get_test_id(cluster)}_{rand_str}"
 
