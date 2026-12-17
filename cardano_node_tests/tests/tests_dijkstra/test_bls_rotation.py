@@ -67,6 +67,7 @@ from cardano_node_tests.cluster_management import cluster_management
 from cardano_node_tests.tests import addrs_common
 from cardano_node_tests.tests import common
 from cardano_node_tests.tests import delegation
+from cardano_node_tests.tests import issues
 from cardano_node_tests.tests import kes
 from cardano_node_tests.tests import markers
 from cardano_node_tests.tests.tests_dijkstra import bls
@@ -690,6 +691,7 @@ class TestBlsKeyRotation:
         * Check that after one more epoch boundary the committee seat holds the new key
           and is voting
         * Check that the rotation didn't change any other pool parameter
+        * Report any `pool-state` epoch mismatch after all other checks
         """
         cluster_obj = cluster
         # Waits for the epoch after the registration, and then the
@@ -711,10 +713,7 @@ class TestBlsKeyRotation:
         assert bls.get_bls_pub_key(bls_key_state=bls_key) == orig_vkey, (
             f"Unexpected registered BLS key: {bls_key}"
         )
-        assert bls_key["bksRegisteredIn"] == reg_epoch, (
-            f"The BLS key was registered in epoch {bls_key['bksRegisteredIn']} instead of "
-            f"{reg_epoch}"
-        )
+        initial_key_epoch = bls_key["bksRegisteredIn"]
 
         # Rotate in the epoch that follows the registration, so that the committee of the
         # epoch after the rotation was seated from a snapshot that already knows the pool
@@ -765,10 +764,7 @@ class TestBlsKeyRotation:
         assert bls.get_bls_pub_key(bls_key_state=bls_key) == new_vkey, (
             f"The BLS key was not rotated: {bls_key}"
         )
-        assert bls_key["bksRegisteredIn"] == rotate_epoch + 1, (
-            f"The rotated BLS key is stamped with epoch {bls_key['bksRegisteredIn']} instead of "
-            f"{rotate_epoch + 1}"
-        )
+        rotated_key_epoch = bls_key["bksRegisteredIn"]
 
         # The committee of this epoch was seated before the update, so it still holds
         # the old key
@@ -803,6 +799,21 @@ class TestBlsKeyRotation:
         pool_params = cluster_obj.g_query.get_pool_state(stake_pool_id=pool_id).pool_params
         assert not clusterlib_utils.check_pool_data(
             pool_params=pool_params, pool_creation_data=pool_creation_out.pool_data
+        )
+
+        # Older CLI builds report a placeholder epoch in pool-state. Defer reporting
+        # the issue so that committee and pool parameter failures still surface.
+        if initial_key_epoch != reg_epoch or rotated_key_epoch != rotate_epoch + 1:
+            query_help = cluster_obj.cli(["query", "pool-state", "--help"]).stdout.decode("utf-8")
+            if "rather than the epoch the key was registered in" in query_help:
+                issues.cli_1493.finish_test()
+
+        assert initial_key_epoch == reg_epoch, (
+            f"The BLS key was registered in epoch {initial_key_epoch} instead of {reg_epoch}"
+        )
+        assert rotated_key_epoch == rotate_epoch + 1, (
+            f"The rotated BLS key is stamped with epoch {rotated_key_epoch} instead of "
+            f"{rotate_epoch + 1}"
         )
 
     @allure.link(helpers.get_vcs_link())
