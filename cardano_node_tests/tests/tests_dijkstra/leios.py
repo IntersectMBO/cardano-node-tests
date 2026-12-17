@@ -43,16 +43,45 @@ elif not (configuration.ENABLE_TX_FIREHOSE or configuration.ENABLE_TX_CENTRIFUGE
 
 # EB messages that a node can report only once the Leios voting committee is active.
 # They belong to more than one of the groups below, so they are named here.
+# The current voter traces successful validation rather than announcement acceptance.
 MSG_ANNOUNCEMENT_ACCEPTED = (
-    r"Consensus\.LeiosKernel\.AnnouncementAccepted\].*EB announcement accepted from"
+    r"(?:Leios\.Voting\.EbValidated\].*Validated endorser block |"
+    r'"ns"\s*:\s*"Leios\.Voting\.EbValidated"|'
+    r"Consensus\.LeiosKernel\.AnnouncementAccepted\].*EB announcement accepted from)"
 )
-MSG_VOTE_ACQUIRED = r"Consensus\.LeiosKernel\.VoteAcquired\].*Leios vote acquired"
-MSG_VOTED = r"Consensus\.LeiosKernel\.Voted\].*Leios voted, weight="
-MSG_CERTIFIED = r"Consensus\.LeiosKernel\.Certified\].*Leios cert assembled for RB"
-MSG_BLOCK_CERTIFIED = r"Consensus\.LeiosKernel\.BlockCertified\].*EB certified at slot"
+MSG_VOTE_ACQUIRED = (
+    r"(?:Leios\.VoteState\.VoteAdded\].*Added the vote of seat |"
+    r'"ns"\s*:\s*"Leios\.VoteState\.VoteAdded"|'
+    r"Consensus\.LeiosKernel\.VoteAcquired\].*Leios vote acquired)"
+)
+MSG_VOTED = (
+    r"(?:Leios\.Voting\.Voted\].*Voted for endorser block |"
+    r'"ns"\s*:\s*"Leios\.Voting\.Voted"|'
+    r"Consensus\.LeiosKernel\.Voted\].*Leios voted, weight=)"
+)
+MSG_CERTIFIED = (
+    r"(?:Leios\.VoteState\.Certified\].*Certified the announcement of |"
+    r'"ns"\s*:\s*"Leios\.VoteState\.Certified"|'
+    r"Consensus\.LeiosKernel\.Certified\].*Leios cert assembled for RB)"
+)
+MSG_BLOCK_CERTIFIED = (
+    r"(?:Forge\.Loop\.ForgedBlock\].*Forged block in slot \d+ that certifies endorser block |"
+    r'"ns"\s*:\s*"Forge\.Loop\.ForgedBlock".*"certifiedEndorserBlock"\s*:\s*"|'
+    r"Consensus\.LeiosKernel\.BlockCertified\].*EB certified at slot)"
+)
 MSG_CERTIFIED_AND_ANNOUNCED = (
     r"Consensus\.LeiosKernel\.CertifiedAndAnnounced\].*RB certified an EB and announced a new one"
 )
+
+
+def _not_voted_msg(reason: str) -> str:
+    """Match a particular vote refusal in either trace format."""
+    return (
+        rf"(?:Leios\.Voting\.NotVoted\].*Did not vote for endorser block .*: {reason}\b|"
+        rf'"ns"\s*:\s*"Leios\.Voting\.NotVoted".*"reason"\s*:\s*"{reason}"|'
+        rf"Consensus\.LeiosKernel\.NotVoted\].*Leios not voted for .*: {reason}\b)"
+    )
+
 
 # EB messages that every block producing node takes part in. Every pool sees every EB
 # announcement and every vote, and votes on and downloads the EBs forged by the other
@@ -90,9 +119,8 @@ VOTING_MSGS = (
     MSG_CERTIFIED_AND_ANNOUNCED,
 )
 
-# Reported by a pool for an EB announcement it cannot vote on, because it is not a
-# member of the voting committee for the EB.
-NOT_ON_COMMITTEE_MSG = r"Consensus\.LeiosKernel\.NotVoted\].*Leios not voted for .*: NotOnCommittee"
+# The pool is not a member of the voting committee for the EB.
+NOT_ON_COMMITTEE_MSG = _not_voted_msg("NotOnCommittee")
 
 # Reported by a pool that declined to vote because none of the BLS signing keys the node
 # was started with matches a seat of the current committee. That is what a producer runs
@@ -100,8 +128,8 @@ NOT_ON_COMMITTEE_MSG = r"Consensus\.LeiosKernel\.NotVoted\].*Leios not voted for
 # when it holds only a key that is not seated yet. The node has more than one way to say
 # it, so either message counts as evidence.
 NOT_VOTED_KEY_MSGS = (
-    r"Consensus\.LeiosKernel\.NotVoted\].*Leios not voted for .*: SignerNotInCommittee",
-    r"Consensus\.LeiosKernel\.NotVoted\].*Leios not voted for .*: SignerHasNoKey",
+    _not_voted_msg("SignerNotInCommittee"),
+    _not_voted_msg("SignerHasNoKey"),
 )
 
 # Every reason a pool can report for being unable to vote on an EB announcement it
