@@ -43,11 +43,16 @@ def get_args() -> argparse.Namespace:
         type=helpers.check_file_arg,
         help="Path to faucet skey file.",
     )
+    parser.add_argument(
+        "--scan-addresses",
+        action="store_true",
+        help="Scan payment addresses for funds missing from submitted artifacts (slow).",
+    )
     return parser.parse_args()
 
 
 def main() -> int:
-    logging.basicConfig(format="%(levelname)s:%(message)s", level=logging.INFO)
+    logging.basicConfig(format="%(asctime)s %(levelname)s: %(message)s", level=logging.INFO)
     args = get_args()
 
     socket_env = os.environ.get("CARDANO_NODE_SOCKET_PATH")
@@ -75,6 +80,7 @@ def main() -> int:
         location=args.artifacts_base_dir,
         faucet_address=args.address,
         faucet_skey_file=args.skey_file,
+        scan_addresses=args.scan_addresses,
     )
 
     return 0

@@ -7,8 +7,11 @@
 """
 
 import concurrent.futures
+import contextlib
 import dataclasses
 import functools
+import hashlib
+import io
 import itertools
 import json
 import logging
@@ -16,9 +19,11 @@ import pathlib as pl
 import random
 import re
 import subprocess
+import threading
 import time
 import typing as tp
 
+import cbor2
 from cardano_clusterlib import clusterlib
 
 from cardano_node_tests.utils import cluster_nodes
@@ -34,7 +39,50 @@ TxInputGroup = list[tuple[list[clusterlib.UTXOData], pl.Path]]
 # Leave ample room for transaction overhead and payment inputs. Oversized or stale
 # certificate batches are split further on submission failure.
 CERT_BATCH_SIZE = 20
-QUERY_BATCH_SIZE = 100
+PAYMENT_BATCH_SIZE = 100
+PROGRESS_INTERVAL = 60
+# The node traverses the UTxO table for each address query. Keep these batches
+# large to avoid repeated scans, but bounded to limit command-line size.
+QUERY_BATCH_SIZE = 4096
+OUTPUT_QUERY_BATCH_SIZE = 500
+CBOR_ARRAY = 4
+CBOR_MAP = 5
+CBOR_SET_TAG = b"\xd9\x01\x02"
+CLEANUP_WORKER_FUNDS = 300_000_000
+CLEANUP_FUNDING_RESERVE = 2_000_000  # Leave room for the funding fee and faucet change.
+STALE_REWARD_ERRORS = (
+    "ConwayIncompleteWithdrawals",
+    "WithdrawalAmountsInexactInLegacyMode",
+    "WithdrawalsNotInRewardsCERTS",
+    "WithdrawalsNotInRewardsDELEGS",
+    "StakeKeyHasNonZeroAccountBalanceDELEG",
+    "StakeKeyNonZeroAccountBalanceDELEG",
+)
+
+
+@contextlib.contextmanager
+def _report_wait(operation: str) -> tp.Iterator[None]:
+    """Report elapsed time while a blocking node operation is running."""
+    LOGGER.info(operation)
+    if not LOGGER.isEnabledFor(logging.INFO):
+        yield
+        return
+
+    started = time.monotonic()
+    done = threading.Event()
+
+    def report() -> None:
+        while not done.wait(PROGRESS_INTERVAL):
+            LOGGER.info(f"{operation}: still waiting after {time.monotonic() - started:.0f}s")
+
+    reporter = threading.Thread(target=report, daemon=True)
+    reporter.start()
+    try:
+        yield
+    finally:
+        done.set()
+        reporter.join()
+    LOGGER.info(f"{operation}: finished in {time.monotonic() - started:.1f}s")
 
 
 @dataclasses.dataclass
@@ -54,12 +102,14 @@ def _submit_certificate_batches(
     payment_addr: clusterlib.AddressRecord,
     actions: list[_CertificateAction],
     name_template: str,
+    stale_rewards: set[str] | None = None,
 ) -> list[_CertificateAction]:
     """Submit bounded certificate batches, isolating rejected actions by splitting.
 
     Keep confirmation enabled: subsequent batches spend the funding address's change.
     Do not split after an uncertain confirmation failure, since the original transaction
     might still be applied. Return only actions whose transactions were confirmed.
+    If requested, defer batches rejected for stale rewards so the caller can refresh them.
     """
     successful = []
 
@@ -76,18 +126,26 @@ def _submit_certificate_batches(
             ),
         )
         try:
-            cluster_obj.g_transaction.send_tx(
-                src_address=payment_addr.address,
-                tx_name=name,
-                tx_files=tx_files,
-                withdrawals=list(itertools.chain.from_iterable(a.withdrawals for a in batch)),
-                deposit=sum(a.deposit for a in batch),
-                witness_count_add=2,
-            )
+            with _report_wait(f"Confirming certificate batch '{name}' ({len(batch)} credentials)"):
+                cluster_obj.g_transaction.send_tx(
+                    src_address=payment_addr.address,
+                    tx_name=name,
+                    tx_files=tx_files,
+                    withdrawals=list(itertools.chain.from_iterable(a.withdrawals for a in batch)),
+                    deposit=sum(a.deposit for a in batch),
+                    witness_count_add=2,
+                )
         except clusterlib.CLIError as exc:
-            uncertain = "didn't make it to the chain" in str(exc) or "Failed to resubmit" in str(
-                exc
-            )
+            error = str(exc)
+            uncertain = "didn't make it to the chain" in error or "Failed to resubmit" in error
+            if (
+                not uncertain
+                and stale_rewards is not None
+                and any(marker in error for marker in STALE_REWARD_ERRORS)
+            ):
+                stale_rewards.update(a.address for a in batch)
+                LOGGER.info(f"Reward balance changed; refreshing cleanup batch '{name}'")
+                return
             if len(batch) == 1 or uncertain:
                 LOGGER.exception(f"Failed cleanup batch '{name}': {[a.address for a in batch]}")
                 return
@@ -206,6 +264,141 @@ def _drep_retirement_action(
     )
 
 
+def _payment_input_groups(
+    *, utxos: tp.Iterable[clusterlib.UTXOData], src_addrs: list[clusterlib.AddressRecord]
+) -> TxInputGroup:
+    """Match live UTxOs with known keys, excluding entire outputs that contain tokens."""
+    excluded = set()
+    by_address: dict[str, list[clusterlib.UTXOData]] = {}
+    for utxo in utxos:
+        if utxo.coin != clusterlib.DEFAULT_COIN:
+            excluded.add((utxo.utxo_hash, utxo.utxo_ix))
+        else:
+            by_address.setdefault(utxo.address, []).append(utxo)
+
+    groups = []
+    for address in src_addrs:
+        eligible = [
+            u
+            for u in by_address.get(address.address, ())
+            if (u.utxo_hash, u.utxo_ix) not in excluded
+        ]
+        if eligible:
+            groups.append((eligible, address.skey_file))
+    return groups
+
+
+def _cbor_items(stream: io.BytesIO, major_type: int) -> tp.Iterator[None]:
+    """Read a CBOR array or map header; let the caller consume each item or pair."""
+    header = stream.read(1)
+    if not header or header[0] >> 5 != major_type:
+        msg = "Expected a CBOR array or map"
+        raise ValueError(msg)
+
+    length = header[0] & 31
+    if length == 31:
+        while (next_byte := stream.read(1)) != b"\xff":
+            if not next_byte:
+                msg = "Unterminated CBOR container"
+                raise ValueError(msg)
+            stream.seek(-1, io.SEEK_CUR)
+            yield
+        return
+    if length >= 24:
+        if length > 27:
+            msg = "Invalid CBOR container length"
+            raise ValueError(msg)
+        size = 1 << (length - 24)
+        encoded_length = stream.read(size)
+        if len(encoded_length) != size:
+            msg = "Truncated CBOR container length"
+            raise ValueError(msg)
+        length = int.from_bytes(encoded_length, "big")
+    for _ in range(length):
+        yield
+
+
+def _read_tx_output_refs(
+    stream: io.BytesIO, decoder: cbor2.CBORDecoder, encoded: bytes
+) -> list[str]:
+    """Read top-level or nested transaction output IDs from their original CBOR bytes."""
+    fields = _cbor_items(stream, CBOR_ARRAY)
+    if next(fields, False) is False:
+        msg = "Empty CBOR transaction"
+        raise ValueError(msg)
+
+    body_start = stream.tell()
+    num_outputs = 0
+    has_collateral_return = False
+    refs = []
+    for _ in _cbor_items(stream, CBOR_MAP):
+        field = decoder.decode()
+        if field == 23:  # Dijkstra nested transactions, encoded as a (possibly tagged) array.
+            tag_start = stream.tell()
+            if stream.read(len(CBOR_SET_TAG)) != CBOR_SET_TAG:
+                stream.seek(tag_start)
+            for _ in _cbor_items(stream, CBOR_ARRAY):
+                refs.extend(_read_tx_output_refs(stream, decoder, encoded))
+            continue
+        value = decoder.decode()
+        if field == 1:  # Regular outputs
+            num_outputs = len(value)
+        elif field == 16:  # Collateral return, indexed after all regular outputs.
+            has_collateral_return = value is not None
+
+    txid = hashlib.blake2b(encoded[body_start : stream.tell()], digest_size=32).hexdigest()
+    # Query both regular and collateral outputs. The chain determines which were created.
+    refs.extend(f"{txid}#{ix}" for ix in range(num_outputs + has_collateral_return))
+    for _ in fields:
+        decoder.decode()
+    return refs
+
+
+def get_submitted_tx_inputs(
+    *,
+    cluster_obj: clusterlib.ClusterLib,
+    location: pl.Path,
+    src_addrs: list[clusterlib.AddressRecord],
+) -> TxInputGroup:
+    """Find spendable artifact outputs by reference without scanning the UTxO table."""
+    if not src_addrs:
+        return []
+
+    tx_files = list(find_submitted_tx_files(location))
+    LOGGER.info(
+        f"Collecting output references from {len(tx_files)} submitted transaction artifacts"
+    )
+    refs: dict[str, None] = {}
+    skipped = 0
+    for tx_file in tx_files:
+        try:
+            envelope = clusterlib_utils.load_envelope(envelope_file=tx_file)
+            encoded = bytes.fromhex(envelope["cborHex"])
+            stream = io.BytesIO(encoded)
+            outputs = _read_tx_output_refs(stream, cbor2.CBORDecoder(stream), encoded)
+        except (OSError, ValueError, TypeError, KeyError, cbor2.CBORDecodeError) as exc:
+            LOGGER.warning(f"Skipping unreadable submitted transaction '{tx_file}': {exc}")
+            skipped += 1
+            continue
+        refs.update(dict.fromkeys(outputs))
+
+    LOGGER.info(f"Found {len(refs)} unique output references ({skipped} artifacts skipped)")
+    if not refs:
+        LOGGER.warning("No submitted output references found; use --scan-addresses for a full scan")
+        return []
+
+    # A submitted transaction may have been rolled back. Do not subtract inputs from
+    # the artifacts: ask the node which outputs exist on its current chain.
+    utxos = []
+    num_batches = (len(refs) + OUTPUT_QUERY_BATCH_SIZE - 1) // OUTPUT_QUERY_BATCH_SIZE
+    for i, batch in enumerate(
+        itertools.batched(refs, OUTPUT_QUERY_BATCH_SIZE, strict=False), start=1
+    ):
+        with _report_wait(f"UTxO lookup {i}/{num_batches} ({len(batch)} output references)"):
+            utxos.extend(cluster_obj.g_query.get_utxo(txin=list(batch)))
+    return _payment_input_groups(utxos=utxos, src_addrs=src_addrs)
+
+
 def get_tx_inputs(
     *, cluster_obj: clusterlib.ClusterLib, src_addrs: list[clusterlib.AddressRecord]
 ) -> TxInputGroup:
@@ -216,18 +409,17 @@ def get_tx_inputs(
     are spendable reference inputs.
     """
     recs: TxInputGroup = []
-    for addresses in itertools.batched(src_addrs, QUERY_BATCH_SIZE, strict=False):
-        utxos = cluster_obj.g_query.get_utxo(address=[a.address for a in addresses])
-        utxos_ids_excluded = {
-            f"{u.utxo_hash}#{u.utxo_ix}" for u in utxos if u.coin != clusterlib.DEFAULT_COIN
-        }
-        by_address: dict[str, list[clusterlib.UTXOData]] = {}
-        for utxo in utxos:
-            if f"{utxo.utxo_hash}#{utxo.utxo_ix}" not in utxos_ids_excluded:
-                by_address.setdefault(utxo.address, []).append(utxo)
-        recs.extend(
-            (by_address[a.address], a.skey_file) for a in addresses if a.address in by_address
-        )
+    total = len(src_addrs)
+    num_batches = (total + QUERY_BATCH_SIZE - 1) // QUERY_BATCH_SIZE
+    address_batches = itertools.batched(src_addrs, QUERY_BATCH_SIZE, strict=False)
+    for batch_num, addresses in enumerate(address_batches, start=1):
+        scanned = min(batch_num * QUERY_BATCH_SIZE, total)
+        with _report_wait(
+            f"UTxO scan {batch_num}/{num_batches} "
+            f"(addresses {scanned - len(addresses) + 1}-{scanned} of {total})"
+        ):
+            utxos = cluster_obj.g_query.get_utxo(address=[a.address for a in addresses])
+        recs.extend(_payment_input_groups(utxos=utxos, src_addrs=list(addresses)))
 
     return recs
 
@@ -246,7 +438,7 @@ def dedup_tx_inputs(tx_inputs: TxInputGroup) -> TxInputGroup:
 
 
 def batch_tx_inputs(
-    tx_inputs: TxInputGroup, *, batch_size: int = 100
+    tx_inputs: TxInputGroup, *, batch_size: int = PAYMENT_BATCH_SIZE
 ) -> tp.Generator[TxInputGroup]:
     """Batch transaction inputs."""
     current_batch: TxInputGroup = []
@@ -455,11 +647,16 @@ def return_funds_to_faucet(
 
     # Tx inputs deduplication is not strictly needed, as we are deduplicating the
     # address files. Keeping it here for separation of concerns.
+    unique_inputs = dedup_tx_inputs(tx_inputs=tx_inputs)
+    total_inputs = sum(len(utxos) for utxos, _ in unique_inputs)
+    num_batches = (total_inputs + PAYMENT_BATCH_SIZE - 1) // PAYMENT_BATCH_SIZE
     submitted_inputs: list[clusterlib.UTXOData] = []
     unavailable: set[str] = set()
-    for batch_num, batch in enumerate(
-        batch_tx_inputs(tx_inputs=dedup_tx_inputs(tx_inputs=tx_inputs)), start=1
-    ):
+    for batch_num, batch in enumerate(batch_tx_inputs(tx_inputs=unique_inputs), start=1):
+        LOGGER.info(
+            f"Returning funds: batch {batch_num}/{num_batches} "
+            f"({len(submitted_inputs)} transactions submitted so far)"
+        )
         _return_payment_batch(
             cluster_obj=cluster_obj,
             batch=batch,
@@ -471,10 +668,13 @@ def return_funds_to_faucet(
 
     if submitted_inputs:
         try:
-            clusterlib_utils.check_txins_spent(cluster_obj=cluster_obj, txins=submitted_inputs)
+            with _report_wait(
+                f"Waiting for {len(submitted_inputs)} return transactions to confirm"
+            ):
+                clusterlib_utils.check_txins_spent(cluster_obj=cluster_obj, txins=submitted_inputs)
         except AssertionError:
             LOGGER.exception("Some return-funds transactions were not confirmed")
-    LOGGER.info(f"Returned funds: submitted {len(submitted_inputs)} transactions")
+    LOGGER.info(f"Return-funds phase finished: {len(submitted_inputs)} transactions submitted")
 
 
 def create_addr_record(*, addr_file: pl.Path) -> clusterlib.AddressRecord:
@@ -542,19 +742,37 @@ def _fund_cleanup_addresses(
     count: int,
     name_template: str,
 ) -> list[clusterlib.AddressRecord]:
-    """Fund exactly the workers needed for certificate cleanup."""
+    """Fund as many requested certificate workers as the faucet can afford."""
     if not count:
         return []
+
+    with _report_wait(f"{name_template}: checking faucet balance for worker funding"):
+        faucet_balance = cluster_obj.g_query.get_address_balance(address=faucet_payment.address)
+    affordable = max(0, faucet_balance - CLEANUP_FUNDING_RESERVE) // CLEANUP_WORKER_FUNDS
+    funded_count = min(count, affordable)
+    if funded_count < count:
+        LOGGER.warning(
+            f"{name_template}: faucet balance of {faucet_balance} lovelace can fund "
+            f"{funded_count}/{count} workers"
+        )
+    if not funded_count:
+        return []
+
+    # Keep keys from interrupted cleanups available for later recovery.
+    name_template = f"{name_template}_{helpers.get_timestamped_rand_str()}"
     fund_addrs = [
         cluster_obj.g_address.gen_payment_addr_and_keys(name=f"{name_template}{i}")
-        for i in range(count)
+        for i in range(funded_count)
     ]
-    cluster_obj.g_transaction.send_tx(
-        src_address=faucet_payment.address,
-        tx_name=f"fund_{name_template}",
-        txouts=[clusterlib.TxOut(address=f.address, amount=300_000_000) for f in fund_addrs],
-        tx_files=clusterlib.TxFiles(signing_key_files=[faucet_payment.skey_file]),
-    )
+    with _report_wait(f"Funding {funded_count} cleanup workers and waiting for confirmation"):
+        cluster_obj.g_transaction.send_tx(
+            src_address=faucet_payment.address,
+            tx_name=f"fund_{name_template}",
+            txouts=[
+                clusterlib.TxOut(address=f.address, amount=CLEANUP_WORKER_FUNDS) for f in fund_addrs
+            ],
+            tx_files=clusterlib.TxFiles(signing_key_files=[faucet_payment.skey_file]),
+        )
     return fund_addrs
 
 
@@ -588,22 +806,39 @@ def _cleanup_stake_addresses(
     """Re-register, discover rewards, then withdraw and deregister in batches."""
     # Recycle registration deposits before starting another batch. Otherwise a large
     # artifact directory could exhaust a worker's funding during re-registration.
-    if len(stake_addrs) > CERT_BATCH_SIZE:
-        for i, batch in enumerate(itertools.batched(stake_addrs, CERT_BATCH_SIZE, strict=False)):
-            _cleanup_stake_addresses(
-                cluster_obj=cluster_obj,
-                stake_addrs=list(batch),
-                payment_addr=payment_addr,
-                deposit_amt=deposit_amt,
-                name_template=f"{name_template}_part{i}",
-            )
-        return
+    num_batches = (len(stake_addrs) + CERT_BATCH_SIZE - 1) // CERT_BATCH_SIZE
+    for i, batch in enumerate(itertools.batched(stake_addrs, CERT_BATCH_SIZE, strict=False)):
+        LOGGER.info(
+            f"{name_template}: checking stake batch {i + 1}/{num_batches} ({len(batch)} accounts)"
+        )
+        _cleanup_stake_batch(
+            cluster_obj=cluster_obj,
+            stake_addrs=batch,
+            payment_addr=payment_addr,
+            deposit_amt=deposit_amt,
+            name_template=f"{name_template}_part{i}",
+        )
+
+
+def _cleanup_stake_batch(
+    *,
+    cluster_obj: clusterlib.ClusterLib,
+    stake_addrs: tuple[clusterlib.AddressRecord, ...],
+    payment_addr: clusterlib.AddressRecord,
+    deposit_amt: int,
+    name_template: str,
+    retry_rewards: bool = True,
+) -> None:
+    """Clean one stake batch, refreshing a definite reward rejection once."""
     stake_info = {}
     registrations = []
     for i, stake_addr in enumerate(stake_addrs):
         # Limit concurrent node connections during discovery, not payment UTxO batching.
         time.sleep(random.random() / 2)
         info = cluster_obj.g_query.get_stake_addr_info(stake_addr.address)
+        if not info and not retry_rewards:
+            # Another transaction may already have deregistered the account.
+            continue
         stake_info[stake_addr.address] = info
         action = _stake_registration_action(
             cluster_obj=cluster_obj,
@@ -629,6 +864,8 @@ def _cleanup_stake_addresses(
     needs_registration = {a.address for a in registrations}
     deregistrations = []
     for i, stake_addr in enumerate(stake_addrs):
+        if stake_addr.address not in stake_info:
+            continue
         if stake_addr.address in needs_registration and stake_addr.address not in registered_info:
             LOGGER.error(f"Skipping unconfirmed stake registration '{stake_addr.address}'")
             continue
@@ -643,12 +880,24 @@ def _cleanup_stake_addresses(
                 deposit_amt=refund,
             )
         )
+    stale_rewards: set[str] | None = set() if retry_rewards else None
     _submit_certificate_batches(
         cluster_obj=cluster_obj,
         payment_addr=payment_addr,
         actions=deregistrations,
         name_template=f"{name_template}_dereg",
+        stale_rewards=stale_rewards,
     )
+    if stale_rewards:
+        # Re-evaluate delegation as well: an account that had zero rewards may now need it.
+        _cleanup_stake_batch(
+            cluster_obj=cluster_obj,
+            stake_addrs=tuple(a for a in stake_addrs if a.address in stale_rewards),
+            payment_addr=payment_addr,
+            deposit_amt=deposit_amt,
+            name_template=f"{name_template}_refresh",
+            retry_rewards=False,
+        )
 
 
 def cleanup_addresses(
@@ -656,9 +905,11 @@ def cleanup_addresses(
     cluster_obj: clusterlib.ClusterLib,
     location: pl.Path,
     faucet_payment: clusterlib.AddressRecord,
+    scan_addresses: bool = False,
 ) -> None:
-    """Discover payment inputs and clean stake accounts using bounded batches."""
+    """Recover payment funds before using the faucet to clean stake accounts."""
     started = time.monotonic()
+    LOGGER.info(f"Scanning address artifacts in '{location}'")
     files_found = list(dedup_addresses(filter_addr_files(find_addr_files(location))))
     payment_addrs = []
     stake_addrs = []
@@ -668,8 +919,7 @@ def cleanup_addresses(
         except ValueError as exc:
             LOGGER.debug(f"Skipping: {exc}")
             continue
-        # The supplied faucet may appear under any artifact filename. Its inputs
-        # must not be cached here because worker funding spends them below.
+        # Exclude the supplied faucet regardless of its artifact filename.
         if address.address == faucet_payment.address:
             continue
         if fpath.name.endswith("_stake.addr"):
@@ -679,19 +929,38 @@ def cleanup_addresses(
     LOGGER.info(
         f"Address discovery: {len(payment_addrs)} payment, {len(stake_addrs)} stake accounts"
     )
-    tx_inputs = get_tx_inputs(cluster_obj=cluster_obj, src_addrs=payment_addrs)
-    LOGGER.info(f"Payment UTxO discovery finished in {time.monotonic() - started:.1f}s")
+    if scan_addresses:
+        LOGGER.info(f"Scanning up to {QUERY_BATCH_SIZE} payment addresses per UTxO query")
+        tx_inputs = get_tx_inputs(cluster_obj=cluster_obj, src_addrs=payment_addrs)
+    else:
+        tx_inputs = get_submitted_tx_inputs(
+            cluster_obj=cluster_obj, location=location, src_addrs=payment_addrs
+        )
+    payment_balance = sum(u.amount for utxos, _ in tx_inputs for u in utxos)
+    LOGGER.info(
+        f"Payment UTxO discovery finished in {time.monotonic() - started:.1f}s: "
+        f"{payment_balance} lovelace in eligible inputs"
+    )
+    # The test run may have left too little ADA in the faucet to fund stake cleanup.
+    # The payment inputs pay their own fees and can replenish the faucet first.
+    LOGGER.info("Returning payment funds to the faucet")
+    return_funds_to_faucet(
+        cluster_obj=cluster_obj,
+        tx_inputs=tx_inputs,
+        faucet_address=faucet_payment.address,
+    )
 
-    num_threads = min(10, (len(stake_addrs) + CERT_BATCH_SIZE - 1) // CERT_BATCH_SIZE)
     fund_addrs = _fund_cleanup_addresses(
         cluster_obj=cluster_obj,
         faucet_payment=faucet_payment,
-        count=num_threads,
+        count=min(10, (len(stake_addrs) + CERT_BATCH_SIZE - 1) // CERT_BATCH_SIZE),
         name_template="addrs_cleanup",
     )
-    if stake_addrs:
+    if fund_addrs:
         stake_started = time.monotonic()
+        LOGGER.info(f"Cleaning up {len(stake_addrs)} stake accounts with {len(fund_addrs)} workers")
         stake_deposit_amt = cluster_obj.g_query.get_address_deposit()
+        num_threads = len(fund_addrs)
         with concurrent.futures.ThreadPoolExecutor(max_workers=num_threads) as executor:
             futures = [
                 executor.submit(
@@ -708,12 +977,12 @@ def cleanup_addresses(
                 future.result()
         LOGGER.info(f"Stake cleanup finished in {time.monotonic() - stake_started:.1f}s")
 
-    tx_inputs.extend(get_tx_inputs(cluster_obj=cluster_obj, src_addrs=fund_addrs))
-    return_funds_to_faucet(
-        cluster_obj=cluster_obj,
-        tx_inputs=tx_inputs,
-        faucet_address=faucet_payment.address,
-    )
+        LOGGER.info("Returning stake cleanup worker funds to the faucet")
+        return_funds_to_faucet(
+            cluster_obj=cluster_obj,
+            tx_inputs=get_tx_inputs(cluster_obj=cluster_obj, src_addrs=fund_addrs),
+            faucet_address=faucet_payment.address,
+        )
     LOGGER.info(f"Address cleanup finished in {time.monotonic() - started:.1f}s")
 
 
@@ -747,6 +1016,7 @@ def cleanup_certs(
 ) -> None:
     """Retire registered DReps in batches, skipping duplicates and missing keys."""
     started = time.monotonic()
+    LOGGER.info(f"Scanning DRep certificate artifacts in '{location}'")
     keys = _find_drep_keys(location)
     if not keys:
         LOGGER.info("No DRep keys to clean up")
@@ -771,8 +1041,14 @@ def cleanup_certs(
             deposit_amt=state[0][1].get("deposit", drep_deposit_amt),
         )
 
+    LOGGER.info(f"Checking registration status for {len(keys)} DRep keys")
     with concurrent.futures.ThreadPoolExecutor(max_workers=min(10, len(keys))) as executor:
-        actions = [a for a in executor.map(_discover, enumerate(keys)) if a is not None]
+        results = []
+        for checked, action in enumerate(executor.map(_discover, enumerate(keys)), start=1):
+            results.append(action)
+            if checked % CERT_BATCH_SIZE == 0:
+                LOGGER.info(f"DRep discovery: checked {checked}/{len(keys)} keys")
+    actions = [action for action in results if action is not None]
     LOGGER.info(
         f"DRep discovery: {len(actions)}/{len(keys)} registered, "
         f"finished in {time.monotonic() - started:.1f}s"
@@ -780,13 +1056,16 @@ def cleanup_certs(
     if not actions:
         return
 
-    num_threads = min(10, (len(actions) + CERT_BATCH_SIZE - 1) // CERT_BATCH_SIZE)
     fund_addrs = _fund_cleanup_addresses(
         cluster_obj=cluster_obj,
         faucet_payment=faucet_payment,
-        count=num_threads,
+        count=min(10, (len(actions) + CERT_BATCH_SIZE - 1) // CERT_BATCH_SIZE),
         name_template="certs_cleanup",
     )
+    if not fund_addrs:
+        return
+    num_threads = len(fund_addrs)
+    LOGGER.info(f"Retiring {len(actions)} DReps with {num_threads} workers")
     with concurrent.futures.ThreadPoolExecutor(max_workers=num_threads) as executor:
         futures = [
             executor.submit(
@@ -802,6 +1081,7 @@ def cleanup_certs(
             future.result()
 
     # Return funds from the addresses that paid for fees
+    LOGGER.info("Returning DRep cleanup worker funds to the faucet")
     tx_inputs = get_tx_inputs(cluster_obj=cluster_obj, src_addrs=fund_addrs)
     return_funds_to_faucet(
         cluster_obj=cluster_obj,
@@ -912,25 +1192,40 @@ def cleanup(
     location: clusterlib.FileType,
     faucet_address: str = "",
     faucet_skey_file: clusterlib.FileType = "",
+    scan_addresses: bool = False,
 ) -> None:
     """Cleanup a testnet with the help of testing artifacts."""
     started = time.monotonic()
     location = pl.Path(location).expanduser().resolve()
     faucet_payment = _get_faucet_payment_rec(address=faucet_address, skey_file=faucet_skey_file)
 
-    cleanup_faucet_balance = cluster_obj.g_query.get_address_balance(address=faucet_payment.address)
+    with _report_wait("Reading initial faucet balance"):
+        cleanup_faucet_balance = cluster_obj.g_query.get_address_balance(
+            address=faucet_payment.address
+        )
     LOGGER.info(f"Cleanup faucet balance: {cleanup_faucet_balance}")
 
-    cleanup_addresses(cluster_obj=cluster_obj, location=location, faucet_payment=faucet_payment)
+    LOGGER.info("Phase 1/3: recover payment funds and clean up stake accounts")
+    cleanup_addresses(
+        cluster_obj=cluster_obj,
+        location=location,
+        faucet_payment=faucet_payment,
+        scan_addresses=scan_addresses,
+    )
+    LOGGER.info("Phase 2/3: retire DReps")
     cleanup_certs(cluster_obj=cluster_obj, location=location, faucet_payment=faucet_payment)
 
-    # Defragment faucet address UTxOs
-    defrag_started = time.monotonic()
-    defragment_utxos.defragment(
-        cluster_obj=cluster_obj, address=faucet_payment.address, skey_file=faucet_payment.skey_file
-    )
-    LOGGER.info(f"Faucet defragmentation finished in {time.monotonic() - defrag_started:.1f}s")
+    LOGGER.info("Phase 3/3: consolidate faucet UTxOs and check final balance")
+    with _report_wait("Consolidating faucet UTxOs"):
+        defragment_utxos.defragment(
+            cluster_obj=cluster_obj,
+            address=faucet_payment.address,
+            skey_file=faucet_payment.skey_file,
+        )
 
-    final_faucet_balance = cluster_obj.g_query.get_address_balance(address=faucet_payment.address)
+    with _report_wait("Reading final faucet balance"):
+        final_faucet_balance = cluster_obj.g_query.get_address_balance(
+            address=faucet_payment.address
+        )
     LOGGER.info(f"Final faucet balance: {final_faucet_balance}")
     LOGGER.info(f"Cleanup finished in {time.monotonic() - started:.1f}s")
