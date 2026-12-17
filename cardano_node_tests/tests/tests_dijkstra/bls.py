@@ -31,11 +31,10 @@ from cardano_node_tests.utils import node_consistency
 # in bytes. cardano-base #708 switched both from compressed to uncompressed encoding.
 KEY_PROOF_LENGTHS = ((96, 48), (192, 96))
 
-# Number of epoch boundaries between the transaction that registers a BLS key and the
-# epoch in which the Leios committee holds it. The first boundary applies the pool
-# update, the second seats the committee from the snapshot that saw the update. That is
-# the VRF key schedule, which CIP-0164 aligns voting keys with.
-BLS_ACTIVATION_EPOCHS = 2
+# Dijkstra POOLUPDATE applies re-registrations after SNAP (cardano-ledger #6310).
+# The second boundary records the update in mark, and the third seats that snapshot.
+BLS_UPDATE_MARK_EPOCHS = 2
+BLS_ACTIVATION_EPOCHS = BLS_UPDATE_MARK_EPOCHS + 1
 
 
 @dataclasses.dataclass(frozen=True)
