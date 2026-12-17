@@ -7,8 +7,10 @@ from unittest import mock
 
 import pytest
 import requests
+from cardano_clusterlib import clusterlib
 
 from cardano_node_tests.utils import submit_api
+from cardano_node_tests.utils import submit_utils
 
 
 def _response(status: int, text: str) -> requests.Response:
@@ -174,3 +176,82 @@ def test_invalid_settings(submission: types.SimpleNamespace, setting: str, value
     with pytest.raises(ValueError, match=f"{setting} must be finite and positive"):
         submission.submit(**{setting: value})
     submission.post.assert_not_called()
+
+
+@pytest.fixture
+def signed_tx(tmp_path: pl.Path, monkeypatch: pytest.MonkeyPatch) -> pl.Path:
+    """Provide a signed envelope and an isolated location for the API artifacts."""
+    tx_file = tmp_path / "test.signed"
+    tx_file.write_text('{"cborHex": "0102"}')
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(submit_api.cluster_nodes, "get_instance_num", lambda: 0)
+    monkeypatch.setattr(submit_api.cluster_nodes, "get_cluster_type", mock.Mock())
+    return tx_file
+
+
+def test_bare_submission_records_acceptance(
+    signed_tx: pl.Path, submission: types.SimpleNamespace
+) -> None:
+    """An accepted bare API submission creates a relative marker."""
+    result = submit_api.submit_tx_bare(tx_file=signed_tx)
+    assert result.txid == "txid"
+    assert result.response is submission.post.return_value
+    assert signed_tx.with_suffix(".signed.submitted").readlink() == pl.Path(signed_tx.name)
+
+
+def test_bare_api_submission_survives_marker_write_failure(
+    signed_tx: pl.Path, submission: types.SimpleNamespace, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Return the accepted API response even when the marker path cannot be created."""
+    marker = signed_tx.with_suffix(".signed.submitted")
+    marker.write_text("occupied")
+
+    result = submit_api.submit_tx_bare(tx_file=signed_tx)
+
+    assert result.txid == "txid"
+    assert result.response is submission.post.return_value
+    submission.post.assert_called_once()
+    assert marker.read_text() == "occupied"
+    assert "Could not record bare submission" in caplog.text
+
+
+def test_bare_rejection_does_not_create_marker(
+    signed_tx: pl.Path, submission: types.SimpleNamespace
+) -> None:
+    """A rejected API submission still raises its original error and leaves no marker."""
+    submission.post.return_value = _response(400, "BadInputsUTxO")
+    with pytest.raises(submit_api.SubmitApiError, match="BadInputsUTxO"):
+        submit_api.submit_tx_bare(tx_file=signed_tx)
+    assert not signed_tx.with_suffix(".signed.submitted").is_symlink()
+
+
+@pytest.mark.parametrize("confirm_by_output", [False, True])
+def test_confirmed_api_submission_defers_marker(
+    signed_tx: pl.Path, submission: types.SimpleNamespace, confirm_by_output: bool
+) -> None:
+    """Both confirmation paths leave the marker absent until the transaction is confirmed."""
+    marker = signed_tx.with_suffix(".signed.submitted")
+    txin = clusterlib.UTXOData(utxo_hash="payer_tx", utxo_ix=0, amount=10, address="payer")
+    output = clusterlib.UTXOData(utxo_hash="txid", utxo_ix=0, amount=9, address="recipient")
+    replies = iter([[txin], [output] if confirm_by_output else []])
+
+    def query(**_kwargs: object) -> list[clusterlib.UTXOData]:
+        assert not marker.is_symlink()
+        return next(replies)
+
+    cluster = mock.Mock()
+    cluster.g_query.get_utxo.side_effect = query
+    cluster.g_transaction.get_txid.return_value = "txid"
+    if confirm_by_output:
+        tx_data = mock.Mock(txins=[txin], txouts_count=1, change_address="", script_txins=[])
+        assert submit_utils.submit_tx_with_output(
+            cluster_obj=cluster,
+            tx_file=signed_tx,
+            tx_raw_output=tx_data,
+            submit_method=submit_utils.SubmitMethods.API,
+        ) == [output]
+    else:
+        assert submit_api.submit_tx(cluster_obj=cluster, tx_file=signed_tx, txins=[txin]) == "txid"
+
+    assert submission.post.call_count == 2
+    assert marker.resolve() == signed_tx

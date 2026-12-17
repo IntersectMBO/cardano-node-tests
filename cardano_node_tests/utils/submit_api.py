@@ -125,7 +125,7 @@ def post_cbor(
 
 
 def submit_tx_bare(*, tx_file: clusterlib.FileType) -> SubmitApiOut:
-    """Submit a signed Tx using `cardano-submit-api` service."""
+    """Submit a signed Tx and record mempool acceptance unless confirmation is deferred."""
     cbor_file = tx2cbor(tx_file=tx_file)
 
     submit_api_port = (
@@ -147,6 +147,7 @@ def submit_tx_bare(*, tx_file: clusterlib.FileType) -> SubmitApiOut:
         raise SubmitApiError(msg)
 
     out = SubmitApiOut(txid=response.json(), response=response)
+    custom_clusterlib.record_bare_submission(tx_file=tx_file)
 
     return out
 
@@ -172,7 +173,8 @@ def submit_tx(
     for r in range(1, attempts + 1):
         if r == 1:
             try:
-                txid = submit_tx_bare(tx_file=tx_file).txid
+                with custom_clusterlib.defer_submission_marker():
+                    txid = submit_tx_bare(tx_file=tx_file).txid
             except requests.exceptions.ReadTimeout as exc:
                 err = exc
         else:
@@ -180,7 +182,8 @@ def submit_tx(
                 f"Resubmitting transaction '{txid}' (from '{tx_file}'). Attempt {r}/{attempts}."
             )
             try:
-                submit_tx_bare(tx_file=tx_file)
+                with custom_clusterlib.defer_submission_marker():
+                    submit_tx_bare(tx_file=tx_file)
                 err = None
             except SubmitApiError as exc:
                 # Check if resubmitting failed because an input UTxO was already spent
