@@ -1,12 +1,15 @@
 """Unit tests for batched testnet cleanup without a running node."""
 
 import dataclasses
+import hashlib
 import json
 import pathlib as pl
 import subprocess
+import threading
 import typing as tp
 from unittest import mock
 
+import cbor2
 import pytest
 from cardano_clusterlib import clusterlib
 
@@ -47,10 +50,12 @@ def _action(name: str, *, deposit: int = 0) -> cleanup._CertificateAction:
 def cluster(monkeypatch: pytest.MonkeyPatch) -> mock.MagicMock:
     """Provide a cluster mock with real scalar values and no discovery sleeps."""
     monkeypatch.setattr(cleanup.time, "sleep", lambda _: None)
+    monkeypatch.setattr(cleanup.helpers, "get_timestamped_rand_str", lambda: "run")
     obj = mock.MagicMock()
     obj.g_query.get_address_deposit.return_value = 2_000_000
     obj.g_query.get_drep_deposit.return_value = 500_000_000
     obj.g_query.get_utxo.return_value = []
+    obj.g_query.get_address_balance.return_value = 10_000_000_000
     obj.g_address.gen_payment_addr_and_keys.side_effect = _address
     obj.g_stake_address.gen_stake_addr_registration_cert.return_value = pl.Path("register.cert")
     obj.g_stake_address.gen_vote_delegation_cert.return_value = pl.Path("delegate.cert")
@@ -211,6 +216,80 @@ def test_registered_zero_reward_account(cluster: mock.MagicMock):
     assert cluster.g_transaction.send_tx.call_args.kwargs["withdrawals"] == []
 
 
+def test_stake_reward_change_rebuilds_withdrawal(cluster: mock.MagicMock):
+    """Re-query the reward account after the ledger rejects the cached amount."""
+    cluster.g_query.get_stake_addr_info.side_effect = [
+        _info("stake", rewards=123, delegation="alwaysAbstain"),
+        _info("stake", rewards=456, delegation="alwaysAbstain"),
+    ]
+    cluster.g_transaction.send_tx.side_effect = [
+        clusterlib.CLIError("ConwayIncompleteWithdrawals"),
+        mock.Mock(),
+    ]
+
+    cleanup._cleanup_stake_addresses(
+        cluster_obj=cluster,
+        stake_addrs=[_address("stake")],
+        payment_addr=_address("payer"),
+        deposit_amt=2_000_000,
+        name_template="test",
+    )
+
+    calls = cluster.g_transaction.send_tx.call_args_list
+    assert [c.kwargs["withdrawals"] for c in calls] == [
+        [clusterlib.TxOut(address="stake", amount=123)],
+        [clusterlib.TxOut(address="stake", amount=456)],
+    ]
+    assert calls[0].kwargs["tx_name"] != calls[1].kwargs["tx_name"]
+
+
+def test_stake_arriving_rewards_trigger_vote_delegation(cluster: mock.MagicMock):
+    """Delegate before retrying when a previously empty account receives rewards."""
+    cluster.g_query.get_stake_addr_info.side_effect = [
+        _info("stake"),
+        _info("stake", rewards=456),
+        _info("stake", rewards=456, delegation="alwaysAbstain"),
+    ]
+    cluster.g_transaction.send_tx.side_effect = [
+        clusterlib.CLIError("StakeKeyHasNonZeroAccountBalanceDELEG"),
+        mock.Mock(),
+        mock.Mock(),
+    ]
+
+    cleanup._cleanup_stake_addresses(
+        cluster_obj=cluster,
+        stake_addrs=[_address("stake")],
+        payment_addr=_address("payer"),
+        deposit_amt=2_000_000,
+        name_template="test",
+    )
+
+    cluster.g_stake_address.gen_vote_delegation_cert.assert_called_once()
+    cluster.g_stake_address.gen_stake_addr_registration_cert.assert_not_called()
+    calls = cluster.g_transaction.send_tx.call_args_list
+    assert [c.kwargs["deposit"] for c in calls] == [-2_000_000, 0, -2_000_000]
+    assert calls[-1].kwargs["withdrawals"] == [clusterlib.TxOut(address="stake", amount=456)]
+
+
+def test_stake_reward_refresh_is_bounded(cluster: mock.MagicMock):
+    """Do not repeatedly rebuild a single rejected withdrawal."""
+    cluster.g_query.get_stake_addr_info.return_value = _info(
+        "stake", rewards=123, delegation="alwaysAbstain"
+    )
+    cluster.g_transaction.send_tx.side_effect = clusterlib.CLIError("ConwayIncompleteWithdrawals")
+
+    cleanup._cleanup_stake_addresses(
+        cluster_obj=cluster,
+        stake_addrs=[_address("stake")],
+        payment_addr=_address("payer"),
+        deposit_amt=2_000_000,
+        name_template="test",
+    )
+
+    assert cluster.g_query.get_stake_addr_info.call_count == 2
+    assert cluster.g_transaction.send_tx.call_count == 2
+
+
 def test_failed_registration_not_deregistered(cluster: mock.MagicMock):
     """Do not build deregistration certificates after rejected re-registration."""
     cluster.g_query.get_stake_addr_info.return_value = _info()
@@ -285,7 +364,7 @@ def test_stake_batches_recycle_deposits(cluster: mock.MagicMock):
     assert len({c.kwargs["tx_name"] for c in calls}) == len(calls)
 
 
-def test_utxo_queries_batched(cluster: mock.MagicMock):
+def test_utxo_queries_batched(cluster: mock.MagicMock, caplog: pytest.LogCaptureFixture):
     """Query bounded address groups and associate each input with its signing key."""
     addresses = [_address(f"payment{i}") for i in range(cleanup.QUERY_BATCH_SIZE + 1)]
     first = clusterlib.UTXOData(utxo_hash="tx", utxo_ix=0, amount=10, address=addresses[0].address)
@@ -299,6 +378,36 @@ def test_utxo_queries_batched(cluster: mock.MagicMock):
         mock.call(address=[a.address for a in addresses[:-1]]),
         mock.call(address=[addresses[-1].address]),
     ]
+    assert "UTxO scan 1/2" in caplog.text
+    assert "UTxO scan 2/2" in caplog.text
+
+
+def test_utxo_scan_reports_pending_progress(
+    cluster: mock.MagicMock, monkeypatch: pytest.MonkeyPatch
+):
+    """Report a blocked UTxO scan and stop its reporter when the query fails."""
+    reported = threading.Event()
+    monkeypatch.setattr(cleanup, "PROGRESS_INTERVAL", 0.01)
+
+    def report(message: str) -> None:
+        if "still waiting" in message:
+            reported.set()
+
+    def query(*, address: list[str]) -> tp.NoReturn:
+        assert address == ["payment"]
+        assert reported.wait(timeout=5)
+        msg = "query failed"
+        raise clusterlib.CLIError(msg)
+
+    logger = mock.Mock()
+    logger.info.side_effect = report
+    monkeypatch.setattr(cleanup, "LOGGER", logger)
+    cluster.g_query.get_utxo.side_effect = query
+    with pytest.raises(clusterlib.CLIError, match="query failed"):
+        cleanup.get_tx_inputs(cluster_obj=cluster, src_addrs=[_address("payment")])
+
+    assert "UTxO scan 1/1" in logger.info.call_args_list[0].args[0]
+    assert "finished" not in logger.info.call_args.args[0]
 
 
 def test_utxo_tokens_excluded_datums_preserved(cluster: mock.MagicMock):
@@ -313,23 +422,133 @@ def test_utxo_tokens_excluded_datums_preserved(cluster: mock.MagicMock):
     ]
 
 
-def test_empty_cleanup_no_funding(cluster: mock.MagicMock, tmp_path: pl.Path):
-    """Empty artifact directories cause no funding, certificate or return transactions."""
-    cleanup.cleanup_addresses(cluster_obj=cluster, location=tmp_path, faucet_payment=_address("f"))
-    cleanup.cleanup_certs(cluster_obj=cluster, location=tmp_path, faucet_payment=_address("f"))
+def _write_submitted(tmp_path: pl.Path, name: str, encoded: bytes) -> pl.Path:
+    """Write a signed transaction envelope and its relative submission symlink."""
+    tx_file = tmp_path / f"{name}.signed"
+    tx_file.write_text(json.dumps({"cborHex": encoded.hex()}))
+    marker = tx_file.with_suffix(".signed.submitted")
+    marker.symlink_to(tx_file.name)
+    return marker
+
+
+def _txid(body: bytes) -> str:
+    """Compute an expected output hash over the original body bytes."""
+    return hashlib.blake2b(body, digest_size=32).hexdigest()
+
+
+def test_submitted_outputs_use_live_utxos(
+    cluster: mock.MagicMock,
+    tmp_path: pl.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+):
+    """Query original output IDs, including inputs to transactions that may have rolled back."""
+    body = cbor2.dumps({1: [[b"a", 10], [b"b", 20]]})
+    first = _write_submitted(tmp_path, "one", b"\x84" + body + b"\xa0\xf5\xf6")
+    (tmp_path / "duplicate.submitted").symlink_to(first.name)
+    (tmp_path / "missing.submitted").symlink_to("missing.signed")
+    (tmp_path / "broken.submitted").write_text(json.dumps({"cborHex": "83a101"}))
+    later_body = cbor2.dumps({0: [[bytes.fromhex(_txid(body)), 0]], 1: [[b"c", 30]]})
+    _write_submitted(tmp_path, "two", b"\x84" + later_body + b"\xa0\xf5\xf6")
+    (tmp_path / "not-submitted.signed").write_text("{}")
+    monkeypatch.setattr(cleanup, "OUTPUT_QUERY_BATCH_SIZE", 2)
+
+    owned = clusterlib.UTXOData(
+        utxo_hash=_txid(body), utxo_ix=0, amount=10, address="payment", datum_hash="datum"
+    )
+    external = dataclasses.replace(owned, utxo_ix=1, address="external")
+
+    def query(*, txin: list[str]) -> list[clusterlib.UTXOData]:
+        return [u for u in (owned, external) if f"{u.utxo_hash}#{u.utxo_ix}" in txin]
+
+    cluster.g_query.get_utxo.side_effect = query
+    result = cleanup.get_submitted_tx_inputs(
+        cluster_obj=cluster, location=tmp_path, src_addrs=[_address("payment")]
+    )
+
+    assert result == [([owned], pl.Path("payment.skey"))]
+    batches = [call.kwargs["txin"] for call in cluster.g_query.get_utxo.call_args_list]
+    assert [len(batch) for batch in batches] == [2, 1]
+    assert {ref for batch in batches for ref in batch} == {
+        f"{_txid(body)}#0",
+        f"{_txid(body)}#1",
+        f"{_txid(later_body)}#0",
+    }
+    assert "2 artifacts skipped" in caplog.text
+
+
+def test_submitted_nested_and_collateral_outputs(cluster: mock.MagicMock, tmp_path: pl.Path):
+    """Use exact body bytes for nested IDs and query collateral return at its ledger index."""
+    # An indefinite CBOR map has a different hash from its re-encoding as a definite map.
+    child_body = b"\xbf" + cbor2.dumps(1) + cbor2.dumps([[b"a", 10]]) + b"\xff"
+    child = b"\x83" + child_body + b"\xa0\xf6"
+    parent_body = (
+        b"\xa3"
+        + cbor2.dumps(1)
+        + cbor2.dumps([[b"a", 10], [b"a", 20]])
+        + cbor2.dumps(16)
+        + cbor2.dumps({0: b"a", 1: 30})
+        + cbor2.dumps(23)
+        + b"\xd9\x01\x02\x81"
+        + child
+    )
+    _write_submitted(tmp_path, "parent", b"\x83" + parent_body + b"\xa0\xf6")
+    collateral = clusterlib.UTXOData(
+        utxo_hash=_txid(parent_body), utxo_ix=2, amount=30, address="payment"
+    )
+    child_coin = dataclasses.replace(collateral, utxo_hash=_txid(child_body), utxo_ix=0)
+    child_token = dataclasses.replace(child_coin, coin="policy.asset")
+    cluster.g_query.get_utxo.return_value = [collateral, child_coin, child_token]
+
+    assert cleanup.get_submitted_tx_inputs(
+        cluster_obj=cluster, location=tmp_path, src_addrs=[_address("payment")]
+    ) == [([collateral], pl.Path("payment.skey"))]
+    query = cluster.g_query.get_utxo.call_args.kwargs
+    assert set(query["txin"]) == {
+        f"{_txid(child_body)}#0",
+        *(f"{_txid(parent_body)}#{i}" for i in range(3)),
+    }
+
+
+def test_empty_cleanup_no_funding(
+    cluster: mock.MagicMock,
+    tmp_path: pl.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+):
+    """Report each phase even when the artifact directory has no work."""
+    monkeypatch.setattr(cleanup.defragment_utxos, "defragment", mock.Mock())
+    cleanup.cleanup(
+        cluster_obj=cluster, location=tmp_path, faucet_address="f", faucet_skey_file="f.skey"
+    )
+    phases = [
+        message.split(":", 1)[0] for message in caplog.messages if message.startswith("Phase ")
+    ]
+    assert phases == ["Phase 1/3", "Phase 2/3", "Phase 3/3"]
     cluster.g_address.gen_payment_addr_and_keys.assert_not_called()
     cluster.g_transaction.send_tx.assert_not_called()
     cluster.g_query.get_utxo.assert_not_called()
     cluster.wait_for_new_block.assert_not_called()
 
 
-def test_payment_only_cleanup_no_funding(cluster: mock.MagicMock, tmp_path: pl.Path):
-    """Payment-only discovery needs no fee-paying helper addresses."""
+@pytest.mark.parametrize("scan_addresses", [False, True])
+def test_payment_only_cleanup_no_funding(
+    cluster: mock.MagicMock, tmp_path: pl.Path, scan_addresses: bool
+):
+    """Missing artifacts do not trigger a slow scan unless requested."""
     for suffix, content in [("addr", "payment"), ("vkey", "key"), ("skey", "key")]:
         (tmp_path / f"payment.{suffix}").write_text(content)
-    cleanup.cleanup_addresses(cluster_obj=cluster, location=tmp_path, faucet_payment=_address("f"))
+    cleanup.cleanup_addresses(
+        cluster_obj=cluster,
+        location=tmp_path,
+        faucet_payment=_address("f"),
+        scan_addresses=scan_addresses,
+    )
     cluster.g_address.gen_payment_addr_and_keys.assert_not_called()
-    cluster.g_query.get_utxo.assert_called_once_with(address=["payment"])
+    if scan_addresses:
+        cluster.g_query.get_utxo.assert_called_once_with(address=["payment"])
+    else:
+        cluster.g_query.get_utxo.assert_not_called()
     cluster.g_transaction.send_tx.assert_not_called()
 
 
@@ -340,7 +559,7 @@ def test_actual_faucet_excluded_from_discovery(
     monkeypatch: pytest.MonkeyPatch,
     with_stake: bool,
 ):
-    """Exclude a renamed faucet before caching inputs that worker funding spends."""
+    """Sweep payment inputs into the faucet before funding stake cleanup."""
     artifacts = [("funding-wallet", "faucet_address"), ("payment", "payment")]
     if with_stake:
         artifacts.append(("account_stake", "stake"))
@@ -348,39 +567,92 @@ def test_actual_faucet_excluded_from_discovery(
         for suffix, content in [("addr", address), ("vkey", "key"), ("skey", "key")]:
             (tmp_path / f"{name}.{suffix}").write_text(content)
 
+    body = cbor2.dumps({1: [[b"a", 500_000_000], [b"b", 10_000_000]]})
+    _write_submitted(tmp_path, "test", b"\x84" + body + b"\xa0\xf5\xf6")
     payment_input = clusterlib.UTXOData(
-        utxo_hash="payment_tx", utxo_ix=0, amount=10_000_000, address="payment"
+        utxo_hash=_txid(body), utxo_ix=0, amount=500_000_000, address="payment"
     )
     worker_input = dataclasses.replace(
-        payment_input, utxo_hash="funding_tx", address="addrs_cleanup0"
+        payment_input, utxo_hash="funding_tx", address="addrs_cleanup_run0"
     )
-    faucet_input = dataclasses.replace(
-        payment_input, utxo_hash="faucet_tx", address="faucet_address"
-    )
-    available = {u.address: [u] for u in [payment_input, worker_input, faucet_input]}
-    cluster.g_query.get_utxo.side_effect = lambda address: [
-        u for a in address for u in available[a]
+    faucet_input = dataclasses.replace(payment_input, utxo_ix=1, address="faucet_address")
+    cluster.g_query.get_utxo.side_effect = [[payment_input, faucet_input], [worker_input]]
+    stake_cleanup = mock.Mock()
+    monkeypatch.setattr(cleanup, "_cleanup_stake_addresses", stake_cleanup)
+    cluster.g_query.get_address_balance.return_value = 0
+
+    def confirm(*, cluster_obj: clusterlib.ClusterLib, txins: list[clusterlib.UTXOData]) -> None:
+        assert cluster_obj is cluster
+        if txins == [payment_input]:
+            cluster.g_query.get_address_balance.return_value = payment_input.amount
+
+    check_txins_spent = mock.Mock(side_effect=confirm)
+    monkeypatch.setattr(cleanup.clusterlib_utils, "check_txins_spent", check_txins_spent)
+    cluster.g_transaction.send_tx.side_effect = [
+        mock.Mock(txins=[payment_input]),
+        mock.Mock(),
+        mock.Mock(txins=[worker_input]),
     ]
-    monkeypatch.setattr(cleanup, "_cleanup_stake_addresses", mock.Mock())
-    return_funds = mock.Mock()
-    monkeypatch.setattr(cleanup, "return_funds_to_faucet", return_funds)
 
     cleanup.cleanup_addresses(
         cluster_obj=cluster, location=tmp_path, faucet_payment=_address("faucet_address")
     )
 
-    expected_inputs = [([payment_input], tmp_path / "payment.skey")]
+    calls = cluster.g_transaction.send_tx.call_args_list
+    assert calls[0].kwargs["txins"] == [payment_input]
+    assert calls[0].kwargs["tx_files"].signing_key_files == [tmp_path / "payment.skey"]
     if with_stake:
-        expected_inputs.append(([worker_input], pl.Path("addrs_cleanup0.skey")))
+        assert len(calls) == 3
+        assert calls[1].kwargs["src_address"] == "faucet_address"
+        assert calls[2].kwargs["txins"] == [worker_input]
+        assert stake_cleanup.call_args.kwargs["payment_addr"].address == worker_input.address
+        assert check_txins_spent.call_args_list == [
+            mock.call(cluster_obj=cluster, txins=[payment_input]),
+            mock.call(cluster_obj=cluster, txins=[worker_input]),
+        ]
+    else:
+        assert len(calls) == 1
+        stake_cleanup.assert_not_called()
+        check_txins_spent.assert_called_once_with(cluster_obj=cluster, txins=[payment_input])
+    assert cluster.g_query.get_utxo.call_args_list[0] == mock.call(
+        txin=[f"{_txid(body)}#0", f"{_txid(body)}#1"]
+    )
+
+
+@pytest.mark.parametrize(("balance", "workers"), [(939_384_871, 3), (300_000_000, 0)])
+def test_stake_cleanup_with_low_faucet_balance(
+    cluster: mock.MagicMock,
+    tmp_path: pl.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    balance: int,
+    workers: int,
+):
+    """Cap funding and distribute all stake accounts across the funded workers."""
+    stakes = {f"stake{i}" for i in range(171)}
+    for stake in stakes:
+        for suffix, content in [("addr", stake), ("vkey", "key"), ("skey", "key")]:
+            (tmp_path / f"{stake}_stake.{suffix}").write_text(content)
+    cluster.g_query.get_address_balance.return_value = balance
+    stake_cleanup = mock.Mock()
+    monkeypatch.setattr(cleanup, "_cleanup_stake_addresses", stake_cleanup)
+
+    cleanup.cleanup_addresses(cluster_obj=cluster, location=tmp_path, faucet_payment=_address("f"))
+
+    assert stake_cleanup.call_count == workers
+    if workers:
         cluster.g_transaction.send_tx.assert_called_once()
+        outputs = cluster.g_transaction.send_tx.call_args.kwargs["txouts"]
+        assert len(outputs) == workers
+        assert sum(o.amount for o in outputs) < balance
+        cleaned = [
+            addr.address
+            for call in stake_cleanup.call_args_list
+            for addr in call.kwargs["stake_addrs"]
+        ]
+        assert len(cleaned) == len(stakes)
+        assert set(cleaned) == stakes
     else:
         cluster.g_transaction.send_tx.assert_not_called()
-    return_funds.assert_called_once_with(
-        cluster_obj=cluster, tx_inputs=expected_inputs, faucet_address="faucet_address"
-    )
-    assert all(
-        "faucet_address" not in c.kwargs["address"] for c in cluster.g_query.get_utxo.call_args_list
-    )
 
 
 def _write_drep(directory: pl.Path, name: str, identity: str) -> pl.Path:
@@ -406,7 +678,7 @@ def test_drep_cleanup_filters_and_batches(cluster: mock.MagicMock, tmp_path: pl.
     )
     cleanup.cleanup_certs(cluster_obj=cluster, location=tmp_path, faucet_payment=_address("f"))
     assert cluster.g_query.get_drep_state.call_count == 3
-    cluster.g_address.gen_payment_addr_and_keys.assert_called_once_with(name="certs_cleanup0")
+    cluster.g_address.gen_payment_addr_and_keys.assert_called_once_with(name="certs_cleanup_run0")
     calls = cluster.g_transaction.send_tx.call_args_list
     assert len(calls) == 2
     assert len(calls[0].kwargs["txouts"]) == 1
@@ -449,7 +721,9 @@ def test_drep_worker_exceptions_propagate(cluster: mock.MagicMock, tmp_path: pl.
         cleanup.cleanup_certs(cluster_obj=cluster, location=tmp_path, faucet_payment=_address("f"))
 
 
-def test_return_funds_shared_verification(cluster: mock.MagicMock, monkeypatch: pytest.MonkeyPatch):
+def test_return_funds_shared_verification(
+    cluster: mock.MagicMock, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+):
     """Verify disjoint return transactions together instead of waiting fixed blocks."""
     inputs = [
         clusterlib.UTXOData(utxo_hash="tx", utxo_ix=i, amount=10_000_000, address="payment")
@@ -471,6 +745,9 @@ def test_return_funds_shared_verification(cluster: mock.MagicMock, monkeypatch: 
     ]
     assert all(not c.kwargs["verify_tx"] for c in cluster.g_transaction.send_tx.call_args_list)
     cluster.wait_for_new_block.assert_not_called()
+    assert "Returning funds: batch 1/2" in caplog.text
+    assert "Returning funds: batch 2/2 (1 transactions submitted so far)" in caplog.text
+    assert "Waiting for 2 return transactions to confirm" in caplog.text
 
 
 def test_return_funds_fee_retry(cluster: mock.MagicMock, monkeypatch: pytest.MonkeyPatch):
