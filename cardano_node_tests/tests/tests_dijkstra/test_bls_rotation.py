@@ -1,9 +1,8 @@
 """Tests for rotation and expiration of the stake pool BLS (Leios voting) keys.
 
-A pool registers its BLS key through the stake pool registration certificate, and the
-ledger stores the key together with the epoch the registration took effect in
-(``bksRegisteredIn``). That pair is what the Leios voting committee is drawn from, and
-the key is offered to the committee only while::
+A pool registers its BLS key through the stake pool registration certificate. The
+ledger stores the key with its registration epoch (``bksRegisteredIn``), and offers
+the key to the Leios voting committee only while::
 
     currentEpoch < bksRegisteredIn + maxKeyAge
 
@@ -15,12 +14,12 @@ already run::
 
 Rotating is the same operation as registering - submit a fresh pool registration
 certificate carrying the new key. The ledger treats a registration of an already
-registered pool as an update, so it lands in ``futurePoolParams`` and takes effect at the
-next epoch boundary, which is where ``bksRegisteredIn`` is re-stamped for a changed key.
-Re-registering the same key preserves its original registration epoch and does not
-extend its lifetime. The committee itself is seated once per epoch from the stake snapshot
-that rotates into the *set* position, so a rotated key needs one more boundary before the
-committee holds it - two epoch boundaries in total from the rotation transaction.
+registered pool as an update, so it lands in the future pool parameters. Dijkstra
+applies the update at the next epoch boundary after taking the *mark* snapshot
+(cardano-ledger #6310). A changed key is stamped with the epoch it first enters
+*mark*, at the second boundary. At the third boundary that snapshot becomes *set*
+and seats the new key on the committee. Re-registering the same key preserves its
+original registration epoch and does not extend its lifetime.
 
 An aged-out key does not free the seat: the pool keeps its committee weight, cannot vote
 with it, and the seat is not reallocated. That is what `query stake-snapshot` reports as
@@ -28,13 +27,9 @@ a seat with a ``key`` and ``"voting": false``. A pool that never registered a ke
 the same kind of seat, reported with a ``key`` of ``null`` - CIP-0164 keeps the
 ``bls_key`` field of the registration certificate optional for backwards compatibility.
 
-The two epoch boundaries are a design choice rather than a necessity. CIP-0164 notes
-that a voting key carries no nonce grinding concern and could therefore activate a full
-epoch earlier than a VRF key, and settles on the VRF schedule anyway so that an operator
-who rotates both keys does a single hot key swap. The tests check the boundary the ledger
-implements, so the committee still holding the old key in the epoch after the rotation is
-asserted rather than merely tolerated - moving to the earlier activation has to fail
-here, not pass quietly.
+CIP-0164 aligns voting-key activation with the VRF schedule so that an operator who
+rotates both keys can do a single hot key swap. The tests check that the committee
+keeps the original key until the snapshot containing the replacement reaches *set*.
 
 CIP-0164 still lists the rotation mechanism as an open acceptance criterion (Appendix A
 requirement 2), so what these tests pin down is the mechanism the ledger implements
@@ -198,9 +193,13 @@ def cluster_leios_singleton(
             f"the {epoch_tail_sec} sec search window"
         )
 
-    # The test waits for up to 6.5 epochs: up to `leios.VOTING_START_EPOCH` epochs, then
-    # `bls.BLS_ACTIVATION_EPOCHS` epochs, and ~20 min of log searches and node restarts
-    common.skip_on_long_epochs(cluster_obj=cluster_obj, epochs=6.5)
+    # Allow for committee setup, activation of the rotated key, and the vote searches
+    # and node restarts that follow. On leios_fast this can exceed the default limit.
+    common.skip_on_long_epochs(
+        cluster_obj=cluster_obj,
+        epochs=leios.VOTING_START_EPOCH + bls.BLS_ACTIVATION_EPOCHS + 1.5,
+        max_wait_sec=105 * 60,
+    )
 
     cluster_manager.set_needs_respin()
     return cluster_obj
@@ -684,12 +683,9 @@ class TestBlsKeyRotation:
         * Check that the new key is pending in `futurePoolParams` and that the active
           key didn't change yet
         * Check that after the epoch boundary the new key is the registered one, and
-          that its registration epoch was re-stamped with the epoch the update took
-          effect in
-        * Check that the Leios committee still holds the old key in that epoch - the
-          committee was seated from a snapshot that predates the update
-        * Check that after one more epoch boundary the committee seat holds the new key
-          and is voting
+          that its registration epoch is the epoch it will first enter mark
+        * Check that the committee holds the old key for the first two boundaries
+        * Check that at the third boundary the committee seats the new key and it votes
         * Check that the rotation didn't change any other pool parameter
         * Report any `pool-state` epoch mismatch after all other checks
         """
@@ -753,41 +749,40 @@ class TestBlsKeyRotation:
             == orig_vkey
         ), "The registered BLS key changed before the epoch boundary"
 
-        # The update takes effect on the epoch boundary, which is also where the
-        # registration epoch of the key is re-stamped
-        # Overshooting lands in the epoch that already holds the rotated key, where the
-        # check below would fail as a wrong key rather than as a missed window
-        this_epoch = cluster_obj.wait_for_epoch(
-            epoch_no=rotate_epoch + 1, padding_seconds=5, future_is_ok=False
-        )
+        # The update takes effect on the first boundary, after SNAP has run.
+        cluster_obj.wait_for_epoch(epoch_no=rotate_epoch + 1, padding_seconds=5, future_is_ok=False)
         bls_key = bls.get_registered_bls_key(cluster_obj=cluster_obj, pool_id=pool_id)
         assert bls.get_bls_pub_key(bls_key_state=bls_key) == new_vkey, (
             f"The BLS key was not rotated: {bls_key}"
         )
         rotated_key_epoch = bls_key["bksRegisteredIn"]
 
-        # The committee of this epoch was seated before the update, so it still holds
-        # the old key
-        seat = leios.get_committee_seat(cluster_obj=cluster_obj, pool_id=pool_id)
-        assert seat, f"The pool holds no Leios committee seat in epoch {this_epoch}"
-        assert bls.get_bls_pub_key(bls_key_state=seat.get("key")) == orig_vkey, (
-            f"The Leios committee of epoch {this_epoch} doesn't hold the original BLS key: {seat}"
-        )
-        assert seat.get("voting") is True, (
-            f"The pool is not voting with the original BLS key in epoch {this_epoch}: {seat}"
-        )
+        # The update has reached mark by the second boundary, but neither committee
+        # is seated from that snapshot yet.
+        mark_epoch = rotate_epoch + bls.BLS_UPDATE_MARK_EPOCHS
+        for epoch in range(rotate_epoch + 1, mark_epoch + 1):
+            cluster_obj.wait_for_epoch(epoch_no=epoch, padding_seconds=5, future_is_ok=False)
+            seat = leios.get_committee_seat(cluster_obj=cluster_obj, pool_id=pool_id)
+            assert seat, f"The pool holds no Leios committee seat in epoch {epoch}"
+            assert bls.get_bls_pub_key(bls_key_state=seat.get("key")) == orig_vkey, (
+                f"The Leios committee of epoch {epoch} doesn't hold the original BLS key: {seat}"
+            )
+            assert seat.get("voting") is True, (
+                f"The pool is not voting with the original BLS key in epoch {epoch}: {seat}"
+            )
 
-        # One more boundary and the committee is seated from the snapshot that saw the
-        # update
+        # The snapshot containing the new key reaches set at the third boundary.
         this_epoch = cluster_obj.wait_for_epoch(
-            epoch_no=rotate_epoch + bls.BLS_ACTIVATION_EPOCHS, padding_seconds=5
+            epoch_no=rotate_epoch + bls.BLS_ACTIVATION_EPOCHS,
+            padding_seconds=5,
+            future_is_ok=False,
         )
         seat = leios.get_committee_seat(cluster_obj=cluster_obj, pool_id=pool_id)
         assert seat, f"The pool holds no Leios committee seat in epoch {this_epoch}"
         assert bls.get_bls_pub_key(bls_key_state=seat.get("key")) == new_vkey, (
             f"The Leios committee of epoch {this_epoch} doesn't hold the rotated BLS key: {seat}"
         )
-        assert (seat.get("key") or {}).get("bksRegisteredIn") == rotate_epoch + 1, (
+        assert (seat.get("key") or {}).get("bksRegisteredIn") == mark_epoch, (
             f"The committee seat holds an unexpected registration epoch: {seat}"
         )
         assert seat.get("voting") is True, (
@@ -801,9 +796,11 @@ class TestBlsKeyRotation:
             pool_params=pool_params, pool_creation_data=pool_creation_out.pool_data
         )
 
-        # Older CLI builds report a placeholder epoch in pool-state. Defer reporting
-        # the issue so that committee and pool parameter failures still surface.
-        if initial_key_epoch != reg_epoch or rotated_key_epoch != rotate_epoch + 1:
+        # The old pool-state format can carry a placeholder. Builds using the
+        # stored state can still have the old help text, but return `blsKey`.
+        if "spsBlsKey" in pool_params and (
+            initial_key_epoch != reg_epoch or rotated_key_epoch != mark_epoch
+        ):
             query_help = cluster_obj.cli(["query", "pool-state", "--help"]).stdout.decode("utf-8")
             if "rather than the epoch the key was registered in" in query_help:
                 issues.cli_1493.finish_test()
@@ -811,9 +808,8 @@ class TestBlsKeyRotation:
         assert initial_key_epoch == reg_epoch, (
             f"The BLS key was registered in epoch {initial_key_epoch} instead of {reg_epoch}"
         )
-        assert rotated_key_epoch == rotate_epoch + 1, (
-            f"The rotated BLS key is stamped with epoch {rotated_key_epoch} instead of "
-            f"{rotate_epoch + 1}"
+        assert rotated_key_epoch == mark_epoch, (
+            f"The rotated BLS key is stamped with epoch {rotated_key_epoch} instead of {mark_epoch}"
         )
 
     @allure.link(helpers.get_vcs_link())
@@ -893,6 +889,7 @@ class TestBlsKeyRotation:
         cluster_conway_cmd: clusterlib.ClusterLib,
         cluster_manager: cluster_management.ClusterManager,
         request: FixtureRequest,
+        subtests: pytest_subtests.SubTests,
     ):
         """Drop the BLS key of a pool with a Conway-era certificate, then rotate one back in.
 
@@ -911,13 +908,13 @@ class TestBlsKeyRotation:
         * Re-register the pool in the same epoch with a Conway-era certificate, which
           carries no BLS key
         * Check that after the epoch boundary the pool has no registered BLS key
-        * Check that the pool still holds a Leios committee seat, with no key and not
-          voting
+        * Check that once the update reaches the committee, the pool still holds a seat
+          with no key and cannot vote, if the query identifies keyless seats
         * Re-register the pool with a freshly generated BLS key
         * Check that after the epoch boundary the pool holds the new key again
         """
         cluster_obj = cluster
-        common.skip_on_long_epochs(cluster_obj=cluster_obj, epochs=3)
+        common.skip_on_long_epochs(cluster_obj=cluster_obj, epochs=bls.BLS_ACTIVATION_EPOCHS + 1)
         temp_template = common.get_test_id(cluster_obj)
 
         # The registration and the certificate that drops the key have to land in the
@@ -978,18 +975,22 @@ class TestBlsKeyRotation:
             "The pool still has a registered BLS key"
         )
 
-        # A pool with no key is still seated, it just cannot vote with its weight
+        # A pool with no key is still seated, but older queries cannot identify
+        # keyless seats. Report that check separately so restoration still runs.
         this_epoch = cluster_obj.wait_for_epoch(
-            epoch_no=reg_epoch + bls.BLS_ACTIVATION_EPOCHS, padding_seconds=5
+            epoch_no=reg_epoch + bls.BLS_ACTIVATION_EPOCHS,
+            padding_seconds=5,
+            future_is_ok=False,
         )
-        seat = leios.get_committee_seat(cluster_obj=cluster_obj, pool_id=pool_id)
-        assert seat, f"The pool holds no Leios committee seat in epoch {this_epoch}"
-        assert seat.get("key") is None, (
-            f"The keyless pool got a key on the Leios committee of epoch {this_epoch}: {seat}"
-        )
-        assert seat.get("voting") is False, (
-            f"The keyless pool is voting in epoch {this_epoch}: {seat}"
-        )
+        with subtests.test(node_key="keyless committee seat"):
+            seat = leios.get_committee_seat(cluster_obj=cluster_obj, pool_id=pool_id)
+            assert seat, f"The pool holds no Leios committee seat in epoch {this_epoch}"
+            assert seat.get("key") is None, (
+                f"The keyless pool got a key on the Leios committee of epoch {this_epoch}: {seat}"
+            )
+            assert seat.get("voting") is False, (
+                f"The keyless pool is voting in epoch {this_epoch}: {seat}"
+            )
 
         # Rotating a key in is the way back out of the keyless state
         clusterlib_utils.wait_for_epoch_interval(
@@ -1020,9 +1021,10 @@ class TestBlsKeyRotation:
         assert bls.get_bls_pub_key(bls_key_state=bls_key) == new_vkey, (
             f"The BLS key was not restored: {bls_key}"
         )
-        assert bls_key["bksRegisteredIn"] == restore_epoch + 1, (
+        mark_epoch = restore_epoch + bls.BLS_UPDATE_MARK_EPOCHS
+        assert bls_key["bksRegisteredIn"] == mark_epoch, (
             f"The restored BLS key is stamped with epoch {bls_key['bksRegisteredIn']} instead of "
-            f"{restore_epoch + 1}"
+            f"{mark_epoch}"
         )
 
 
@@ -1254,7 +1256,7 @@ class TestBlsKeyRotationVoting:
         * Wait for the epoch in which the voting committee becomes active
         * Rotate the BLS key of the pool by re-registering it, and restart the node with
           both the old and the new key in one file
-        * Check that in the epoch after the rotation the committee still holds the old
+        * Check that in the last epoch before activation the committee still holds the old
           key, and that the pool votes
         * Check that in the epoch after that the committee holds the new key, and that
           the pool still votes
@@ -1348,7 +1350,7 @@ class TestBlsKeyRotationVoting:
         ), "The new BLS key is not pending in `futurePoolParams`"
 
         # Hand the node both keys, so it can vote with whichever one the committee
-        # holds. Without the pair it would go dark in one of the next two epochs.
+        # holds. A single key would leave the pool unable to vote on one side of activation.
         bundle_file = write_bls_key_bundle(
             key_files=[orig_skey_file, new_bls_key_pair.skey_file],
             out_file=pl.Path(f"{temp_template}_bls_pair.skey"),
@@ -1358,12 +1360,11 @@ class TestBlsKeyRotationVoting:
         pair_errors: list[str] = []
         pair_skip_reasons: list[str] = []
 
-        # The committee of this epoch was seated before the rotation, so the old key
-        # is the one that can vote.
-        # Overshooting lands in the epoch that already holds the rotated key, where
-        # the check below would fail as a wrong key rather than as a missed window.
+        # At the last boundary before activation, the new key is in mark and the
+        # original key still votes. Check the two epochs adjacent to the cutover.
+        activation_epoch = rotate_epoch + bls.BLS_ACTIVATION_EPOCHS
         this_epoch = cluster.wait_for_epoch(
-            epoch_no=rotate_epoch + 1, padding_seconds=5, future_is_ok=False
+            epoch_no=activation_epoch - 1, padding_seconds=5, future_is_ok=False
         )
         seat = leios.get_committee_seat(cluster_obj=cluster, pool_id=pool_id)
         assert bls.get_bls_pub_key(bls_key_state=seat.get("key")) == orig_vkey, (
@@ -1379,9 +1380,9 @@ class TestBlsKeyRotationVoting:
             description=f"with the original key of the rotation pair in epoch {this_epoch}",
         )
 
-        # One more boundary and the rotated key is the seated one
+        # The next boundary seats the rotated key.
         this_epoch = cluster.wait_for_epoch(
-            epoch_no=rotate_epoch + bls.BLS_ACTIVATION_EPOCHS, padding_seconds=5
+            epoch_no=activation_epoch, padding_seconds=5, future_is_ok=False
         )
         seat = leios.get_committee_seat(cluster_obj=cluster, pool_id=pool_id)
         assert bls.get_bls_pub_key(bls_key_state=seat.get("key")) == new_vkey, (
