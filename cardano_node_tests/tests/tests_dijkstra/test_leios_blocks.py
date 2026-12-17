@@ -124,6 +124,7 @@ EB_LOGS_STRUCTURED_RE = (
             "BlockArrived",
             "MsgLeiosVotes",
             "VoteAdded",
+            "NotVoted",
             "TraceForgedEndorserBlock",
             "TraceForgedBlock",
         )
@@ -224,9 +225,8 @@ def cluster_leios(cluster_manager: cluster_management.ClusterManager) -> cluster
     return _get_cluster_leios(cluster_manager=cluster_manager)
 
 
-def _eb_trace_format(*, tmp_path: pl.Path) -> EbTraceFormat:
+def _eb_trace_format(*, namespaces: set[str]) -> EbTraceFormat:
     """Detect which set of EB traces the node supports."""
-    namespaces = leios.trace_namespaces(tmp_path=tmp_path)
     if leios.VOTE_STATE_CERTIFIED_NAMESPACE in namespaces:
         return "forge-loop"
     if EB_LOGS_PEER_VOTE_NAMESPACE in namespaces:
@@ -301,7 +301,7 @@ def cluster_leios_logs(
     cluster_manager: cluster_management.ClusterManager, tmp_path: pl.Path
 ) -> tuple[clusterlib.ClusterLib, EbTraceFormat]:
     """Return a cluster configured for the node's EB trace format."""
-    trace_format = _eb_trace_format(tmp_path=tmp_path)
+    trace_format = _eb_trace_format(namespaces=leios.trace_namespaces(tmp_path=tmp_path))
     trace_levels = {
         "prototype": {},
         "leios-kernel": EB_LOGS_KERNEL_TRACE_LEVELS,
@@ -355,7 +355,7 @@ def cluster_leios_perf(
 
 
 @pytest.fixture(scope="module")
-def small_committee_start_cluster() -> pl.Path:
+def small_committee_start_cluster(tmp_path_factory: pytest.TempPathFactory) -> pl.Path:
     """Return startup scripts whose Leios committee has no room for every pool.
 
     The committee size and the quorum are Dijkstra protocol parameters, so they are set
@@ -387,15 +387,38 @@ def small_committee_start_cluster() -> pl.Path:
         with open(genesis_spec_file, "w", encoding="utf-8") as fp_out:
             json.dump(genesis_spec, fp_out)
 
-        # JSON announcements prove when an RB was created, before any receiver could vote.
-        # The existing voting/certification outcome namespaces retain human-format logs.
-        if SMALL_COMMITTEE_SIZE <= MAX_OBSERVED_COMMITTEE_SIZE:
+        available_traces = leios.trace_namespaces(
+            tmp_path=tmp_path_factory.mktemp("committee_traces")
+        )
+        trace_format = _eb_trace_format(namespaces=available_traces)
+        check_acquired = SMALL_COMMITTEE_SIZE <= MAX_OBSERVED_COMMITTEE_SIZE
+        namespaces: dict[str, str] = {}
+        if trace_format == "forge-loop":
+            # Voted identifies the local seat, but VoteAdded reports its weight.
+            namespaces = {"Leios.Voting.Voted": "Info", "Leios.VoteState.VoteAdded": "Debug"}
+            if check_acquired:
+                # The forge trace anchors the vote tally to the announcing RB.
+                namespaces.update(
+                    {
+                        leios.VOTE_STATE_CERTIFIED_NAMESPACE: "Info",
+                        leios.FORGE_LOOP_EB_NAMESPACE: "Info",
+                    }
+                )
+        elif check_acquired:
+            namespaces = {
+                namespace: "Debug"
+                for namespace in ("Consensus.LeiosKernel.VoteAcquired", EB_LOGS_PEER_VOTE_NAMESPACE)
+                if namespace in available_traces
+            }
+            namespaces["Consensus.LeiosKernel.BlockAnnounced"] = "Info"
+
+        if namespaces:
             config_file = destdir / "template-config.json"
             config = json.loads(config_file.read_text())
-            for namespace in ("VoteAcquired", "BlockAnnounced"):
-                config["TraceOptions"][f"Consensus.LeiosKernel.{namespace}"] = {
-                    "backends": ["Stdout MachineFormat"]
-                }
+            for namespace, severity in namespaces.items():
+                config["TraceOptions"].setdefault(namespace, {}).update(
+                    severity=severity, backends=[EB_LOGS_MACHINE_BACKEND]
+                )
             helpers.write_json(out_file=config_file, content=config)
 
         return startup_files.start_script.parent
@@ -947,6 +970,36 @@ def _rank_snapshot(*, snapshot: dict, stake_field: str, size: int) -> frozenset[
 
 
 _VOTE_HANDLER_CONTINUATION = r"Consensus\.LeiosKernel\.(?:VoteScheduled|EbValidated|NotVoted)\]"
+_CERTIFIED_RB_RE = re.compile(
+    r"(?:Leios cert assembled for RB |Certified the announcement of )([0-9a-f]{64})\b"
+)
+
+
+def _certified_rb_hash(line: str) -> str:
+    """Extract the announcing RB from a certificate trace."""
+    if line.startswith("{"):
+        data = json.loads(line)["data"]
+        return data["rbHash"] if data["kind"] == "Certified" else ""
+    match = _CERTIFIED_RB_RE.search(line)
+    return match[1] if match else ""
+
+
+def _read_vote_trace(line: str) -> tuple[str, str, dict | None]:
+    """Return the thread, certificate RB hash, and any acquired vote record."""
+    if not line.startswith("{"):
+        match = re.search(r"\([^,]+,([^)]+)\)", line)
+        assert match, line
+        return match[1], _certified_rb_hash(line), None
+
+    record = json.loads(line)
+    thread, data = record["thread"], record["data"]
+    if data["kind"] == "Certified":
+        return thread, data["rbHash"], None
+    if data["kind"] == "VoteAdded":
+        data["vote"] = {"rbHash": data["rbHash"], "voterId": data["seat"]}
+    else:
+        assert data["kind"] == "LeiosVoteAcquired", record
+    return thread, "", record
 
 
 def _read_acquired_vote_traces(
@@ -958,10 +1011,9 @@ def _read_acquired_vote_traces(
 ) -> dict[str, list[dict]]:
     """Pair each certificate with its preceding acquired vote on the same trace thread.
 
-    Both local and peer handlers emit the acquired vote and then its certificate
-    synchronously. Other threads may interleave, but another vote on the same
-    thread cannot intervene. A later acquisition or local voting trace proves
-    the handler continued; otherwise it may have been cancelled after the vote.
+    Both formats emit a certificate synchronously after its triggering vote. A
+    subsequent acquisition or local voting trace on that thread shows that the
+    handler continued rather than being cancelled after logging the vote.
     Later acquisitions still delimit pairing, but only acquisitions through
     the cutoff are returned.
     Unmatched certificates at cursor edges are inconclusive.
@@ -969,33 +1021,29 @@ def _read_acquired_vote_traces(
     acquired: dict[str, list[dict]] = {}
     last_per_thread: dict[str, dict] = {}
     for index, line in enumerate(lines):
-        if line.startswith("{"):
-            record = json.loads(line)
-            assert record["data"]["kind"] == "LeiosVoteAcquired", record
+        thread, rb_hash, record = _read_vote_trace(line)
+        previous = last_per_thread.get(thread)
+
+        if record is not None:
             record["certified"] = False
             record["handler_continued"] = False
             record["log_index"] = index
-            previous = last_per_thread.get(record["thread"])
             if previous is not None:
                 previous["handler_continued"] = True
             record["previous_vote_index"] = previous["log_index"] if previous is not None else -1
-            last_per_thread[record["thread"]] = record
+            last_per_thread[thread] = record
             if datetime.datetime.fromisoformat(record["at"]) <= window_end:
                 acquired.setdefault(record["data"]["vote"]["rbHash"], []).append(record)
             continue
 
-        match = re.search(r"\([^,]+,([^)]+)\)", line)
-        assert match, line
-        previous = last_per_thread.get(match[1])
         if re.search(_VOTE_HANDLER_CONTINUATION, line):
             if previous is not None:
                 previous["handler_continued"] = True
             continue
 
-        match = re.search(r"Leios cert assembled for RB ([0-9a-f]{64})", line)
-        assert match, line
-        if previous is None or previous["data"]["vote"]["rbHash"] != match[1]:
-            assert not settled_start <= _get_line_time(line) <= settled_end, (
+        assert rb_hash, line
+        if previous is None or previous["data"]["vote"]["rbHash"] != rb_hash:
+            assert not settled_start <= _acquired_line_time(line) <= settled_end, (
                 f"Certificate without a matching same-thread acquired vote: {line}"
             )
             continue
@@ -1793,6 +1841,40 @@ def _reassigned_tallies_fit(
     return True
 
 
+def _check_certificate_traces(
+    *,
+    records: list[dict],
+    legacy: bool,
+    threshold: fractions.Fraction,
+    tolerance: fractions.Fraction,
+    usable_start: datetime.datetime,
+    settled_end: datetime.datetime,
+) -> dict[int, bool]:
+    """Return certificate evidence keyed by vote log index, allowing edge overlap."""
+    outcomes = {}
+    continued_at_quorum = False
+    for record in records:
+        data = record["data"]
+        event_time = datetime.datetime.fromisoformat(record["at"])
+        continued = record["handler_continued"] and usable_start <= event_time <= settled_end
+        tally = fractions.Fraction(str(data["tally"]))
+        if legacy:
+            assert abs(fractions.Fraction(str(data["threshold"])) - threshold) <= tolerance, record
+        # Current handlers race to store a single certificate. A vote past
+        # quorum need not emit its own certificate if one already exists.
+        if not legacy and continued and tally >= threshold + tolerance:
+            continued_at_quorum = True
+        if record["certified"] or (continued and (legacy or tally < threshold - tolerance)):
+            outcomes[record["log_index"]] = record["certified"]
+
+    if not legacy:
+        count = sum(outcomes.values())
+        assert count <= 1, f"Multiple certificates for the same RB: {records}"
+        if continued_at_quorum:
+            assert count, f"No certificate after reaching quorum: {records}"
+    return outcomes
+
+
 def _check_acquired_votes(
     *,
     lines: list[str],
@@ -1806,9 +1888,9 @@ def _check_acquired_votes(
 ) -> dict:
     """Check one receiver's seat weights, tally prefixes, and matching certificates.
 
-    JSON weights are serialized as Pico, so allow one unit in the twelfth decimal
-    place, not a relative tolerance. Reconstruct the commit order using each
-    acquisition's seat and tally, even when several traces share a Pico value.
+    Allow one unit in the twelfth decimal place for trace rounding. Reconstruct
+    the commit order using each acquisition's seat and tally, even when several
+    traces share a value.
     The prototype deduplicates by RB hash and seat, independent of signature.
     For entries known to be fresh, reject repeated acquisitions when the
     receiver saw too few distinct RBs to evict that vote state.
@@ -1821,9 +1903,10 @@ def _check_acquired_votes(
     Reconstruction and replay detection use pre-roll votes and stop at the cutoff. Only
     in-window votes count toward coverage or satisfy the acquisition
     requirement for an identified peer-certified RB.
-    Check observed certificates against each acquisition's exact weight.
-    Require a certificate trace at quorum only when the handler is known to
-    have continued.
+    Check observed certificates against each acquisition's exact weight. The
+    prototype can emit another certificate with each vote at quorum. The current
+    vote state emits one per election announcement. Only require a certificate
+    after the votes reach quorum and a handler is known to have continued.
     Missing full-seat coverage is inconclusive, not an invalid tally; validate
     every observed current-epoch event before skipping for lack of a usable sample.
     """
@@ -1882,7 +1965,10 @@ def _check_acquired_votes(
         observed_seats = {r["data"]["vote"]["voterId"] for r in window_records}
         observed_indices = {r["log_index"] for r in window_records}
         records = acquired[rb_hash]
-        possible_replay = _could_replay_votes(
+        # The prototype could evict and reopen an entry after enough new RBs.
+        # The current vote state deduplicates until the election's deadline.
+        legacy = records[0]["data"]["kind"] == "LeiosVoteAcquired"
+        possible_replay = legacy and _could_replay_votes(
             rb_hash=rb_hash,
             records=records,
             acquired=acquired,
@@ -1891,6 +1977,14 @@ def _check_acquired_votes(
             settled_end=settled_end,
             subsets=subsets,
             tolerance=tolerance,
+        )
+        certificate_traces = _check_certificate_traces(
+            records=records,
+            legacy=legacy,
+            threshold=state.threshold,
+            tolerance=tolerance,
+            usable_start=usable_start,
+            settled_end=settled_end,
         )
         votes: dict[int, dict] = {}
         certificates: dict[int, bool] = {}
@@ -1904,14 +1998,8 @@ def _check_acquired_votes(
                 state.seats,
                 weights,
             )
-            assert abs(fractions.Fraction(str(data["threshold"])) - state.threshold) <= tolerance, (
-                record
-            )
             tally = fractions.Fraction(str(data["tally"]))
-            event_time = datetime.datetime.fromisoformat(record["at"])
-            check_certificate = record["certified"] or (
-                record["handler_continued"] and usable_start <= event_time <= settled_end
-            )
+            check_certificate = record["log_index"] in certificate_traces
             assert not possible_replay or any(
                 seat in seats
                 and abs(tally - weight) <= tolerance
@@ -2000,9 +2088,8 @@ def _peer_certified_rbs_by_receiver(
     epoch: int,
 ) -> dict[pl.Path, frozenset[str]]:
     """Match receiver refusals to peer-certified RBs with unambiguous EB points."""
-    cert_pattern = re.compile(rf"{leios.MSG_CERTIFIED} ([0-9a-f]{{64}})\b")
     certified_by_log = {
-        path: {match[1] for line in log_lines if (match := cert_pattern.search(line))}
+        path: {rb_hash for line in log_lines if (rb_hash := _certified_rb_hash(line))}
         for path, log_lines in lines.items()
     }
     certified = set().union(*certified_by_log.values())
@@ -2023,7 +2110,8 @@ def _peer_certified_rbs_by_receiver(
         rb_hash for rb_hash in current_certified if point_counts[points[rb_hash]] == 1
     }
     declined_pattern = re.compile(
-        r"Leios not voted for \(([0-9]+), ([0-9a-f]{64})\): NotOnCommittee\b"
+        r"(?:Leios not voted for|Did not vote for endorser block) "
+        r"\(([0-9]+), ([0-9a-f]{64})\): NotOnCommittee\b"
     )
     expected: dict[pl.Path, frozenset[str]] = {}
     for path, log_lines in lines.items():
@@ -2032,6 +2120,11 @@ def _peer_certified_rbs_by_receiver(
             for line in log_lines
             if (match := declined_pattern.search(line))
         }
+        declined.update(
+            (event["slot"], event["ebHash"])
+            for event in _read_eb_log_events(lines=log_lines).get("NotVoted", [])
+            if event["reason"] == "NotOnCommittee"
+        )
         expected[path] = frozenset(
             rb_hash
             for other_path, hashes in certified_by_log.items()
@@ -2040,6 +2133,56 @@ def _peer_certified_rbs_by_receiver(
             if points[rb_hash] in declined
         )
     return expected
+
+
+def _own_vote_weights(*, lines: list[str], seat: int) -> list[float]:
+    """Find weights of local votes, using the RB and seat to join current traces."""
+    events = _read_eb_log_events(lines=lines)
+    weights = {(v["rbHash"], v["seat"]): v["weight"] for v in events.get("VoteAdded", [])}
+    own_votes = events.get("Voted", [])
+    for vote in own_votes:
+        assert vote["seat"] == seat, f"Local vote names the wrong committee seat: {vote}"
+    return [
+        *(
+            float(weight)
+            for line in lines
+            if re.search(leios.MSG_VOTED, line)
+            for weight in re.findall(r"weight=([0-9.eE+-]+)", line)
+        ),
+        *(
+            weights[point]
+            for vote in own_votes
+            if (point := (vote["rbHash"], vote["seat"])) in weights
+        ),
+    ]
+
+
+def _read_announcements(
+    *,
+    lines: tp.Iterable[str],
+    start: datetime.datetime,
+    end: datetime.datetime,
+) -> dict[str, dict]:
+    """Read announcing RBs from structured forge traces in the search window."""
+    announcements = {}
+    for line in lines:
+        record = json.loads(line)
+        if not start <= datetime.datetime.fromisoformat(record["at"]) <= end:
+            continue
+        data = record["data"]
+        if data["kind"] == "TraceForgedEndorserBlock":
+            data.update(
+                rbHash=data["rankingBlock"],
+                ebSlot=data["slot"],
+                ebHash=data["endorserBlock"]["hash"],
+            )
+        else:
+            assert data["kind"] == "LeiosBlockAnnounced", record
+        rb_hash, slot = data["rbHash"], data["ebSlot"]
+        assert re.fullmatch(r"[0-9a-f]{64}", rb_hash), record
+        assert type(slot) is int and slot >= 0, f"Invalid announcement slot: {record}"
+        announcements[rb_hash] = record
+    return announcements
 
 
 def _observe_committee_votes(
@@ -2056,9 +2199,9 @@ def _observe_committee_votes(
     The caller leaves a margin after the epoch boundary to drain old vote jobs and
     enough time before the next boundary for the complete observation window. The
     negative voting checks search the full window, not just until the first refusal.
-    For committees within the acquired-vote limit, the cluster emits VoteAcquired
-    and BlockAnnounced in JSON. All checks reuse the full window; the
-    acquired-vote check also reads a short pre-roll for eviction evidence.
+    For committees within the acquired-vote limit, the cluster emits structured
+    acquired votes and forge events. All checks reuse the full window; the
+    acquired-vote check also reads a short pre-roll.
     An optional callback runs after the cursors start, allowing transactions that
     do not affect this epoch's committee to overlap the full observation window.
     """
@@ -2094,7 +2237,9 @@ def _observe_committee_votes(
     lines = logfiles.search_lines_round(
         searches=vote_searches,
         ends=vote_ends,
-        regex="|".join(f"(?:{pattern})" for pattern in leios.VOTE_OUTCOME_MSGS),
+        regex="|".join(
+            f"(?:{pattern})" for pattern in (*leios.VOTE_OUTCOME_MSGS, leios.MSG_VOTE_ACQUIRED)
+        ),
         log_errors=vote_errors,
         join_rotated_lines=True,
     )
@@ -2122,13 +2267,16 @@ def _observe_committee_votes(
     }
     acquired_lines = logfiles.search_lines_round(
         searches=acquired_searches,
-        regex=rf"LeiosVoteAcquired|{leios.MSG_CERTIFIED}|{_VOTE_HANDLER_CONTINUATION}",
+        regex=(
+            r'"kind"\s*:\s*"(?:LeiosVoteAcquired|VoteAdded)"'
+            rf"|{leios.MSG_CERTIFIED}|{_VOTE_HANDLER_CONTINUATION}"
+        ),
         log_errors=log_errors["acquired_votes"],
         join_rotated_lines=True,
     )
     announcement_lines = logfiles.search_lines_round(
         searches=announcement_searches,
-        regex="LeiosBlockAnnounced",
+        regex=r'"kind"\s*:\s*"(?:LeiosBlockAnnounced|TraceForgedEndorserBlock)"',
         log_errors=log_errors["announcements"],
         join_rotated_lines=True,
     )
@@ -2137,27 +2285,17 @@ def _observe_committee_votes(
         path: [line for line in log_lines if _acquired_line_time(line) >= history_start]
         for path, log_lines in acquired_lines.items()
     }
-    announcements: dict[str, dict] = {}
-    for log_lines in announcement_lines.values():
-        for line in log_lines:
-            record = json.loads(line)
-            assert record["data"]["kind"] == "LeiosBlockAnnounced", record
-            if announcement_start <= datetime.datetime.fromisoformat(record["at"]) <= window_end:
-                rb_hash = record["data"]["rbHash"]
-                assert re.fullmatch(r"[0-9a-f]{64}", rb_hash), record
-                slot = record["data"].get("ebSlot")
-                assert type(slot) is int and slot >= 0, f"Invalid announcement slot: {record}"
-                announcements[rb_hash] = record
+    announcements = _read_announcements(
+        lines=itertools.chain.from_iterable(announcement_lines.values()),
+        start=announcement_start,
+        end=window_end,
+    )
     total = sum(int(p["stakeSet"]) for p in state.snapshot["pools"].values())
     assert total > 0, state.snapshot
     weights = {
-        name: [
-            float(m)
-            for line in lines[path]
-            if re.search(leios.MSG_VOTED, line)
-            for m in re.findall(r"weight=([0-9.eE+-]+)", line)
-        ]
+        name: _own_vote_weights(lines=lines[path], seat=state.seats.index(pool_ids[name]))
         for name, path in pool_logs.items()
+        if pool_ids[name] in state.members
     }
     helpers.write_json(
         out_file=pl.Path(f"{name_template}_votes.json"),
