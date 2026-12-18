@@ -135,9 +135,23 @@ if [ -n "${GITHUB_ACTIONS:-}" ]; then
   nix store gc || :
 fi
 
+# shellcheck disable=SC2329
+_cancel_run() {
+  trap '' SIGINT SIGTERM
+  collect_cluster_logs "$WORKDIR" "$ARTIFACTS_DIR"
+  _cleanup
+  ./runner/save_artifacts.sh "$ARTIFACTS_DIR" "$WORKDIR" || :
+  exit "$1"
+}
+trap '_cancel_run 130' SIGINT
+trap '_cancel_run 143' SIGTERM
+
+# Run in the foreground so pytest inherits stdin and receives terminal Ctrl+C.
 # shellcheck disable=SC2016
 nix develop --accept-flake-config .#testenv --command bash -c '
   set -euo pipefail
+  trap "exit 130" SIGINT
+  trap "exit 143" SIGTERM
   : > "$WORKDIR/.nix_setup"
   echo "::endgroup::"  # end group for "Nix env setup"
 
