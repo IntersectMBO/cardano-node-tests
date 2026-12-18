@@ -1,0 +1,232 @@
+11.2.4
+======
+
+* Release notes - <https://github.com/IntersectMBO/cardano-node/releases/tag/11.2.4>
+
+
+What Was Tested
+---------------
+
+``cardano-node`` 11.2.4 is the first public release in the 11.2 series. Fresh testing
+covered Conway at protocol version 11 with the default UTxO backend and with the LSM disk
+backend and Genesis consensus mode, Dijkstra at protocol version 12, the Preview network,
+a staged upgrade from 11.1.3, and a full Mainnet sync from genesis.
+
+11.2.4 was also the first release to use ``scripts/test_release_assets.sh`` as part of
+release testing. The Linux amd64 release tarball passed smoke tests on Ubuntu, Debian, and
+Linux Mint. Checklist rows marked 11.2.0 carry forward results from the
+:doc:`11.2.0 test report <tag_11_2_0>`.
+
+A |:heavy_check_mark:| means the activity finished with no unexpected failures. Allure
+reports expected failures as *broken* and tests that do not apply to a configuration as
+*skipped*.
+
+
+Release Testing Checklists
+--------------------------
+
+.. list-table:: Regression Testsuite
+   :widths: 64 7
+   :header-rows: 0
+
+   * - `Default UTxO backend <https://cardano-tests-reports-3-74-115-22.nip.io/local/11.2.4-conway_default_01/>`__
+     - |:heavy_check_mark:|
+   * - `LSM disk UTxO backend <https://cardano-tests-reports-3-74-115-22.nip.io/local/11.2.4-conway_disk_01/>`__
+     - |:heavy_check_mark:|
+   * - `Genesis consensus mode <https://cardano-tests-reports-3-74-115-22.nip.io/local/11.2.4-conway_disk_01/>`__
+     - |:heavy_check_mark:|
+   * - `Dijkstra PV12 <https://cardano-tests-reports-3-74-115-22.nip.io/local/11.2.4-dijkstra_default_01/>`__
+     - |:x:| [1]_
+   * - Testing on Preview (11.2.4)
+     - |:heavy_check_mark:|
+
+.. list-table:: Other Testing
+   :widths: 64 7
+   :header-rows: 0
+
+   * - Upgrade testing (11.1.3 to 11.2.4)
+     - |:heavy_check_mark:|
+   * - Rollback testing (11.2.0)
+     - |:heavy_check_mark:|
+   * - Reconnection testing (11.2.0)
+     - |:heavy_check_mark:|
+   * - Block-production testing (11.2.0)
+     - |:heavy_check_mark:|
+   * - Release asset smoke testing on Ubuntu, Debian, and Linux Mint
+     - |:heavy_check_mark:|
+   * - Shutdown testing (IPC, block synced, slot synced, Ctrl+C; 11.2.0)
+     - |:heavy_check_mark:|
+   * - :doc:`Sync testing on Mainnet (Linux) <../sync_reports/mainnet_11_2_4>`
+     - |:heavy_check_mark:|
+   * - Byron to Conway 11 hard-fork testing (11.2.0)
+     - |:heavy_check_mark:|
+   * - Check build instructions changes (11.2.0)
+     - |:heavy_check_mark:|
+
+.. [1] Issues reported for 11.2.4 Dijkstra:
+
+   * Missing local-submission support for intentionally phase-2-invalid transactions,
+     see `node issue #6748 <https://github.com/IntersectMBO/cardano-node/issues/6748>`__.
+   * Genesis staking injection leaves ``psVRFKeyHashes`` empty,
+     see `ledger issue #6102 <https://github.com/IntersectMBO/cardano-ledger/issues/6102>`__.
+   * A test flake affected four cases that submitted sub-transactions using a native or
+     Plutus V4 reference script from a newly created parent or sibling output.
+   * Re-registering the same BLS key changed its registration epoch.
+   * The node started with a Leios endorser-block reference cap above the wire limit.
+   * Submitting a transaction with a stale guard signature closed the connection instead
+     of returning the expected invalid-witness error.
+
+
+Regression Testsuite Results
+----------------------------
+
+Each linked Allure report lists 2,419 tests. Both Conway runs finished with zero failures
+and nine expected failures. The Dijkstra run recorded seven failures and six expected
+failures.
+
+.. list-table::
+   :widths: 30 14 12 12 12 12
+   :header-rows: 1
+
+   * - Configuration
+     - Total
+     - Passed
+     - Broken
+     - Skipped
+     - Failed
+   * - `Default UTxO backend <https://cardano-tests-reports-3-74-115-22.nip.io/local/11.2.4-conway_default_01/>`__
+     - 2,419
+     - 1,935
+     - 9
+     - 475
+     - 0
+   * - `LSM disk UTxO backend, Genesis consensus mode <https://cardano-tests-reports-3-74-115-22.nip.io/local/11.2.4-conway_disk_01/>`__
+     - 2,419
+     - 1,935
+     - 9
+     - 475
+     - 0
+   * - `Dijkstra PV12, default UTxO backend <https://cardano-tests-reports-3-74-115-22.nip.io/local/11.2.4-dijkstra_default_01/>`__
+     - 2,419
+     - 2,101
+     - 6
+     - 305
+     - 7
+
+The reports show about 79 minutes for the Conway default-backend and Dijkstra runs, and
+80 minutes for the Conway disk-backend run. All three used local testnet clusters with
+three stake pools each. The disk run allowed up to five concurrent tests per cluster;
+the other two allowed eight.
+
+Known issues hit by both Conway runs (reported as *broken*):
+
+.. list-table::
+   :widths: 62 10
+   :header-rows: 1
+
+   * - Issue
+     - Tests per run
+   * - `cardano-ledger#4566 <https://github.com/IntersectMBO/cardano-ledger/issues/4566>`__ - duplicate certificates are silently stripped
+     - 6
+   * - `cardano-ledger#6102 <https://github.com/IntersectMBO/cardano-ledger/issues/6102>`__ - genesis staking injection leaves ``psVRFKeyHashes`` empty
+     - 1
+   * - `cardano-node#4002 <https://github.com/IntersectMBO/cardano-node/issues/4002>`__ - ``PastHorizon`` error in ``query leadership-schedule``
+     - 1
+   * - `cardano-node#4488 <https://github.com/IntersectMBO/cardano-node/issues/4488>`__ - Plutus debug output omits the evaluation error
+     - 1
+
+The six *broken* results in Dijkstra comprise two cases for ledger issue #6102, two
+for parent/child datum handling awaiting ledger fix ``846a63f764``, and one each
+for node issues #4002 and #4488.
+
+
+Release Asset Smoke Test Results
+--------------------------------
+
+The smoke suite used the
+`11.2.4 Linux amd64 release tarball <https://github.com/IntersectMBO/cardano-node/releases/download/11.2.4/cardano-node-11.2.4-linux-amd64.tar.gz>`__
+in Ubuntu 24.04, Debian Bookworm, and Linux Mint containers. All three runs passed.
+The script runs the shipped binaries without Nix and saves a separate report for each
+distribution. This checks that the binaries work in each tested environment.
+
+
+Mainnet Sync Results
+--------------------
+
+The :doc:`11.2.4 Mainnet sync report <../sync_reports/mainnet_11_2_4>` compares a full
+sync from genesis in Genesis mode with an archived 11.1.1 run in Praos mode.
+
+* Over the same chain range, 11.2.4 took 4 h 22 min longer (+14.2%). The full run took
+  5 h 45 min longer (+18.7%) and covered 8.78 million more slots.
+* Over that shared range, peak resident memory fell 17.7%, peak garbage collector live
+  data fell 26.7%, and total CPU time fell 14.8%.
+* The sync report attributes most of the delay to an Alonzo window in which slow block
+  delivery from a peer likely limited throughput.
+* Compared with 11.2.3, which used the same recorded Genesis settings, 11.2.4 took about
+  10.9% longer to reach the same endpoint, and peak resident memory rose from 16.78 to
+  18.77 GiB.
+
+
+What the Checklist Items Cover
+------------------------------
+
+**Default UTxO backend** - the end-to-end suite against a local Conway testnet, with
+the node keeping the UTxO set in memory.
+
+**LSM disk UTxO backend** - the same suite with the UTxO set on disk, which exercises
+different ledger access patterns.
+
+**Genesis consensus mode** - the suite runs with Ouroboros Genesis chain selection.
+The checklist links to the same report for the LSM disk backend and Genesis mode.
+
+**Dijkstra PV12** - a separate local testnet run covering the Dijkstra era at protocol
+version 12, including sub-transactions, Plutus V4, and Leios-related behavior.
+
+**Testing on Preview** - a subset of the suite exercises the release against the
+long-running Preview network, with real peers, traffic, and protocol parameters.
+
+**Upgrade testing** - a local cluster starts on 11.1.3 and upgrades to 11.2.4 in stages,
+exercising a period when old and new binaries run together.
+
+**Rollback testing** - a split network is reconnected on either side of the rollback
+limit to check when the nodes restore consensus and when the fork becomes permanent.
+
+**Reconnection testing** - a block producer is stopped and restarted to check that it
+rejoins, resynchronizes, and restores expected peer metrics.
+
+**Block-production testing** - pools with equal stake and different UTxO backends are
+compared to check that in-memory and disk-backed pools produce similar numbers of blocks.
+
+**Release asset smoke testing** - runs a focused set of end-to-end tests with the
+shipped Linux amd64 tarball on the three tested distributions.
+
+**Shutdown testing** - checks that slot-based, block-based, IPC, and Ctrl+C shutdowns
+exit cleanly and leave a reusable database.
+
+**Sync testing on Mainnet** - measures sync time, CPU use, and memory use during a full
+sync from genesis on Mainnet.
+
+**Byron to Conway hard-fork testing** - starts a local testnet in Byron and exercises
+each intermediate hard fork through Conway protocol version 11.
+
+**Check build instructions changes** - follows the published source build instructions
+in a clean container to check that they still work.
+
+
+Scope and Limits
+----------------
+
+* **Preview covers a subset of tests.** Tests that need to wait for an epoch boundary
+  or several reward cycles are excluded because Preview epochs last two hours.
+* **Six checklist results come from 11.2.0.** Rollback, reconnection, block-production,
+  shutdown, Byron to Conway hard-fork, and build-instruction testing are carried forward
+  where the row is marked 11.2.0.
+* **The Dijkstra result is separate from the Conway results.** The Dijkstra run tests
+  protocol version 12 on a local testnet. The retained Byron to Conway activity covers
+  hard forks through protocol version 11.
+* **Asset smoke testing covers Linux amd64.** The three passing runs cover the specified
+  container environments and the smoke suite.
+* **The Mainnet sync comparison uses different setups.** The 11.1.1 baseline is a
+  historical proxy for 11.1.3, for which there is no measured run in the comparison.
+  Consensus mode, snapshot policy, peers, kernel, and dependencies differ between the
+  baseline and 11.2.4, so the results describe the two tested setups.
