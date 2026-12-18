@@ -209,8 +209,8 @@ def cluster_leios_singleton(
 def require_committee_details(cluster: clusterlib.ClusterLib) -> None:
     """Require pool membership and structured BLS state before registration or waits.
 
-    Try both committee query schemas and the voting-key workaround. Missing capabilities
-    skip the test rather than being interpreted as an empty committee.
+    Try both committee query schemas and the stake distribution workaround. Missing
+    capabilities skip the test rather than being interpreted as an empty committee.
     """
     leios.get_committee(cluster_obj=cluster, required_fields=("poolId", "key", "voting"))
 
@@ -975,8 +975,8 @@ class TestBlsKeyRotation:
             "The pool still has a registered BLS key"
         )
 
-        # A pool with no key is still seated, but older queries cannot identify
-        # keyless seats. Report that check separately so restoration still runs.
+        # A pool with no key is still seated. Report this check separately so restoration
+        # still runs if the available queries cannot identify the seat.
         this_epoch = cluster_obj.wait_for_epoch(
             epoch_no=reg_epoch + bls.BLS_ACTIVATION_EPOCHS,
             padding_seconds=5,

@@ -319,11 +319,11 @@ def _get_seat_vkey_hex(seat_vkey: str | None) -> str | None:
 def _resolve_committee_pools(
     *, cluster_obj: clusterlib.ClusterLib, committee: list[dict]
 ) -> list[dict]:
-    """Recover pool identities and key state for seats reported as opaque BLS keys.
+    """Resolve seats in stake rank order against the distribution that selected them.
 
     Use the set snapshot that seated the current committee, not current pool state:
     after rotation a pool can already have a newer key than its committee seat.
-    Keep keyless or ambiguous seats opaque rather than guessing their pool from rank.
+    A seat without a voting key keeps its pool's stored key state, if any.
     """
     ledger_state = cluster_obj.g_query.get_ledger_state()
     set_snapshot = ledger_state["stateBefore"]["esSnapshots"]["pstakeSet"]
@@ -331,26 +331,27 @@ def _resolve_committee_pools(
         "The current Leios committee changed between the committee and ledger-state queries"
     )
     pools = set_snapshot["snapShot"]["stakePoolsSnapShot"]
-    pools_by_key: dict[str, list[tuple[str, dict]]] = {}
-    for pool_id, pool in pools.items():
-        key_state = pool.get("blsKey")
-        if not key_state:
-            continue
-        public_key = bls.get_bls_pub_key(bls_key_state=key_state)
-        assert public_key, f"No BLS public key in the set snapshot key state for pool {pool_id}"
-        pools_by_key.setdefault(public_key, []).append((pool_id, key_state))
+    # The ledger seats the highest-stake pools first, breaking ties by pool ID.
+    ranked_pools = sorted(pools, key=lambda pool_id: (-pools[pool_id]["stake"], pool_id))
+    assert len(committee) <= len(ranked_pools), "More Leios seats than pools in the set snapshot"
 
     resolved: list[dict] = []
-    for seat in committee:
+    for seat, pool_id in zip(committee, ranked_pools, strict=False):
+        pool = pools[pool_id]
+        weight = seat.get("seatWeightRational", seat["seatWeight"])
+        assert weight == pool["stakeRatio"], (
+            f"Leios seat weight {weight} does not match pool {pool_id}'s set snapshot "
+            f"stake ratio {pool['stakeRatio']}"
+        )
+
+        key_state = pool.get("blsKey")
         public_key = _get_seat_vkey_hex(seat["seatVKey"])
-        matches = pools_by_key.get(public_key, []) if public_key is not None else []
-        if public_key is not None:
-            assert matches, f"No pool in the set snapshot has the Leios seat key {public_key}"
-        if len(matches) != 1:
-            resolved.append(seat)
-            continue
-        pool_id, key_state = matches[0]
-        resolved.append({**seat, "poolId": pool_id, "key": key_state, "voting": True})
+        voting = public_key is not None
+        if voting:
+            assert public_key == bls.get_bls_pub_key(bls_key_state=key_state), (
+                f"Leios seat voting key does not match pool {pool_id}'s set snapshot key"
+            )
+        resolved.append({**seat, "poolId": pool_id, "key": key_state, "voting": voting})
     return resolved
 
 
@@ -360,12 +361,12 @@ def get_committee(
     snapshot: dict | None = None,
     required_fields: tuple[str, ...] = (),
 ) -> list[dict]:
-    """Read the current Leios committee, resolving debug voting keys temporarily.
+    """Read the current Leios committee, resolving seats when needed.
 
     Prefer the old stake-snapshot schema when present. Otherwise inspect query help
-    before using the experimental leios-committee command. Match its voting keys to
-    the set snapshot to recover pool identities and key state, decoding debug keys
-    when necessary. Keyless seats cannot establish pool identities this way.
+    before using the experimental leios-committee command. Resolve its seats against
+    the set stake distribution to recover pool identities and key state, decoding
+    debug keys when necessary.
 
     Missing capabilities skip the affected check. The raw query's missing details are
     covered separately by the ledger issue 6245 test, without using this workaround.
@@ -432,7 +433,7 @@ def get_committee_seat(*, cluster_obj: clusterlib.ClusterLib, pool_id: str) -> d
     """Return the Leios committee seat of a pool in the current epoch.
 
     Use either committee query schema, requiring pool identities and structured key
-    state. Skip when neither schema nor the voting-key workaround supports the check.
+    state. Skip when neither schema nor the stake distribution workaround supports the check.
 
     Args:
         cluster_obj: An instance of `clusterlib.ClusterLib`.

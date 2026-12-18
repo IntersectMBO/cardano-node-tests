@@ -205,7 +205,7 @@ def _wait_for_committee(*, cluster_obj: clusterlib.ClusterLib) -> None:
     for attempt in range(MAX_COMMITTEE_WAIT_EPOCHS + 1):
         snapshot = cluster_obj.g_query.get_stake_snapshot(all_stake_pools=True)
         committee = leios.get_committee(cluster_obj=cluster_obj, snapshot=snapshot)
-        # Opaque keyless seats cannot be mapped to pools, but cannot vote either.
+        # A seat without a voting key cannot contribute to quorum.
         keyed_seats = [
             seat for seat in committee if seat.get("seatVKey", "resolved") not in (None, "Nothing")
         ]
