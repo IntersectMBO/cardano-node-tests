@@ -45,6 +45,8 @@ from cardano_node_tests.utils.versions import EraName
 DATA_DIR = pl.Path(__file__).parent / "data"
 LOGGER = logging.getLogger(__name__)
 
+TEST_MIN_POOL_COST = 500
+
 # Cleanup does not need next-epoch retirement. Leave an extra epoch so the
 # certificate remains valid if submission or confirmation crosses a boundary.
 CLEANUP_RETIREMENT_EPOCH_OFFSET = 2
@@ -75,7 +77,7 @@ def pool_cost_start_cluster() -> pl.Path:
         with open(startup_files.genesis_spec, encoding="utf-8") as fp_in:
             genesis_spec = json.load(fp_in)
 
-        genesis_spec["protocolParams"]["minPoolCost"] = 500
+        genesis_spec["protocolParams"]["minPoolCost"] = TEST_MIN_POOL_COST
 
         with open(startup_files.genesis_spec, "w", encoding="utf-8") as fp_out:
             json.dump(genesis_spec, fp_out)
@@ -2028,9 +2030,8 @@ class TestStakePool:
         dbsync_utils.check_tx(cluster_obj=cluster, tx_raw_output=tx_raw_output)
 
 
-# The `xdist_group` matches the `mark` passed to `cluster_manager.get()` - the tests are
-# scheduled together on a single pytest worker, so they run back-to-back and reuse the
-# assigned "marked" cluster instance regardless of the testnet variant.
+# The Hypothesis test cannot be a subtest. Group it with the positive test so they
+# run back-to-back on one worker and reuse the same marked cluster instance.
 @pytest.mark.xdist_group("minPoolCost")
 class TestPoolCost:
     """Tests for stake pool cost."""
@@ -2039,22 +2040,25 @@ class TestPoolCost:
     def cluster_mincost(
         self, cluster_manager: cluster_management.ClusterManager, pool_cost_start_cluster: pl.Path
     ) -> clusterlib.ClusterLib:
+        """Return the dedicated cluster with a nonzero minimum pool cost."""
         common.skip_unless_local_fast()
-        return cluster_manager.get(
+        cluster_obj = cluster_manager.get(
             mark="minPoolCost",
             lock_resources=[cluster_management.Resources.CLUSTER],
             prio=True,
             cleanup=True,
             scriptsdir=pool_cost_start_cluster,
         )
+        assert cluster_obj.g_query.get_protocol_params()["minPoolCost"] == TEST_MIN_POOL_COST
+        return cluster_obj
 
     @pytest.fixture
     def pool_owners_pbt(
         self,
         cluster_manager: cluster_management.ClusterManager,
         cluster_mincost: clusterlib.ClusterLib,
-    ):
-        """Create pool owners for property-based test."""
+    ) -> list[clusterlib.PoolUser]:
+        """Create a funded pool owner for the property-based test."""
         cluster = cluster_mincost
         temp_template = common.get_test_id(cluster)
 
@@ -2069,7 +2073,13 @@ class TestPoolCost:
         return pool_owners
 
     @allure.link(helpers.get_vcs_link())
-    @hypothesis.given(pool_cost=st.integers(max_value=499))  # minPoolCost is now 500
+    @hypothesis.given(
+        pool_cost=st.integers(
+            max_value=-1
+            if VERSIONS.cluster_era >= VERSIONS.DIJKSTRA_FIRST
+            else TEST_MIN_POOL_COST - 1
+        )
+    )
     @common.hypothesis_settings()
     def test_stake_pool_low_cost(
         self,
@@ -2077,9 +2087,10 @@ class TestPoolCost:
         pool_owners_pbt: list[clusterlib.PoolUser],
         pool_cost: int,
     ):
-        """Try to create and register a stake pool with pool cost lower than *minPoolCost*.
+        """Reject invalid pool costs at certificate creation or registration.
 
-        Expect failure. Property-based test.
+        The CLI rejects negative costs in every era. Before Dijkstra the ledger also
+        rejects nonnegative costs below `minPoolCost` (cardano-ledger #6197).
         """
         cluster = cluster_mincost
         rand_str = common.unique_time_str()
@@ -2122,16 +2133,20 @@ class TestPoolCost:
         subtests: pytest_subtests.SubTests,
         request: FixtureRequest,
     ):
-        """Create and register a stake pool with *pool cost* >= *minPoolCost*."""
+        """Register and update pools, checking that the ledger stores the submitted costs.
+
+        Dijkstra also accepts costs below `minPoolCost`, which now limits the
+        effective cost in reward calculations rather than the registered value.
+        """
         cluster = cluster_mincost
         temp_template = common.get_test_id(cluster)
 
-        def _subtest(pool_cost: int) -> None:
-            rand_str = clusterlib.get_rand_str(4)
-            name_template = f"{temp_template}_{rand_str}"
+        def _subtest(pool_cost: int, *, updated_cost: int | None = None) -> None:
+            suffix = str(pool_cost) if updated_cost is None else f"{pool_cost}_to_{updated_cost}"
+            name_template = f"{temp_template}_{suffix}"
 
             pool_data = clusterlib.PoolData(
-                pool_name=f"pool_{rand_str}",
+                pool_name=name_template,
                 pool_pledge=12_345,
                 pool_cost=pool_cost,
                 pool_margin=0.123,
@@ -2148,7 +2163,7 @@ class TestPoolCost:
             )
 
             # Register pool
-            _create_register_pool(
+            pool = _create_register_pool(
                 cluster_obj=cluster,
                 temp_template=name_template,
                 temp_dir=pl.Path(),
@@ -2157,9 +2172,44 @@ class TestPoolCost:
                 request=request,
             )
 
-        for pc in (500, 9_999_999):
-            with subtests.test(pool_cost=pc):
-                _subtest(pc)
+            if updated_cost is None:
+                return
+
+            # Re-register the same pool without paying another deposit.
+            update_name = f"{name_template}_rereg"
+            updated_pool_data = dataclasses.replace(
+                pool_data, pool_name=update_name, pool_cost=updated_cost
+            )
+            __, tx_raw_output = cluster.g_stake_pool.register_stake_pool(
+                pool_data=updated_pool_data,
+                pool_owners=pool_owners,
+                vrf_vkey_file=pool.vrf_key_pair.vkey_file,
+                cold_key_pair=pool.cold_key_pair,
+                tx_name=update_name,
+                bls_skey_file=clusterlib_utils.get_bls_skey_file(key_pair=pool.bls_key_pair),
+                deposit=0,
+            )
+            dbsync_utils.check_tx(cluster_obj=cluster, tx_raw_output=tx_raw_output)
+
+            # The updated cost becomes active at an epoch boundary.
+            cluster.wait_for_new_epoch(new_epochs=1, padding_seconds=5)
+            _check_pool(
+                cluster_obj=cluster, stake_pool_id=pool.stake_pool_id, pool_data=updated_pool_data
+            )
+
+        supports_subminimum_cost = VERSIONS.cluster_era >= VERSIONS.DIJKSTRA_FIRST
+        below_minimum_cost = TEST_MIN_POOL_COST - 1
+        pool_costs = [TEST_MIN_POOL_COST, 9_999_999]
+        if supports_subminimum_cost:
+            pool_costs.extend((0, below_minimum_cost))
+
+        for pool_cost in pool_costs:
+            with subtests.test(pool_cost=pool_cost):
+                _subtest(pool_cost)
+
+        if supports_subminimum_cost:
+            with subtests.test(pool_cost=TEST_MIN_POOL_COST, updated_cost=below_minimum_cost):
+                _subtest(TEST_MIN_POOL_COST, updated_cost=below_minimum_cost)
 
 
 class TestNegative:
