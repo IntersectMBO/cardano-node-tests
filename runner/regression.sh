@@ -39,13 +39,10 @@ else
   }
 fi
 
-run_in_testenv() {
-  if "$use_nix"; then
-    nix develop --accept-flake-config .#testenv --command bash -c "$1"
-  else
-    bash -c "$1"
-  fi
-}
+testenv_command=(bash -c)
+if "$use_nix"; then
+  testenv_command=(nix develop --accept-flake-config .#testenv --command bash -c)
+fi
 
 df -h .
 retval=0
@@ -384,7 +381,7 @@ _cleanup_testnet() {
 
   local status=0
   # shellcheck disable=SC2016
-  PYTEST_ARTIFACTS="$pytest_current" run_in_testenv '
+  PYTEST_ARTIFACTS="$pytest_current" "${testenv_command[@]}" '
     set -euo pipefail
     . runner/setup_venv.sh
     export PATH="$PATH_PREPEND":"$PATH"
@@ -402,21 +399,26 @@ _cleanup_testnet() {
 }
 
 # shellcheck disable=SC2329
-_int_cleanup() {
+_cancel_run() {
+  local exit_code="$1"
   # Redefine the ERR trap to avoid interfering with cleanup
   # shellcheck disable=SC2064
   trap "$_err_string" ERR
   # Ignore further interrupts during cleanup
-  trap '' SIGINT
+  trap '' SIGINT SIGTERM
 
   echo "::endgroup::" # end group for the group that was interrupted
-  _cleanup_testnet || :
-  _cleanup
-
-  trap - SIGINT
+  if [ "$exit_code" -eq 130 ]; then
+    _cleanup_testnet || :
+  fi
+  collect_cluster_logs "$WORKDIR" "$ARTIFACTS_DIR"
+  _cleanup || :
+  ./runner/save_artifacts.sh "$ARTIFACTS_DIR" "$WORKDIR" || :
+  exit "$exit_code"
 }
-# cleanup on Ctrl+C
-trap '_int_cleanup; exit 130' SIGINT
+# cleanup on cancellation
+trap '_cancel_run 130' SIGINT
+trap '_cancel_run 143' SIGTERM
 
 # shellcheck disable=SC2329
 _last_cleanup() {
@@ -433,7 +435,6 @@ _last_cleanup() {
 # last cleanup on error
 # shellcheck disable=SC2064
 trap "${_err_string}; _last_cleanup" ERR
-trap '_last_cleanup; exit 143' SIGTERM
 
 if [ -n "${DBSYNC_REV:-}" ] || { [ -n "${BOOTSTRAP_DIR:-}" ] && [ -n "${DBSYNC_SCHEMA_DIR:-}" ]; }; then
   start_postgres
@@ -497,11 +498,13 @@ kill_monitor() {
 # ensure cleanup on ANY exit (success, error, Ctrl-C, set -e, etc.).
 trap 'kill_monitor' EXIT
 
-# Run tests and generate report
+# Run in the foreground so pytest inherits stdin and receives terminal Ctrl+C.
 
 # shellcheck disable=SC2016
-run_in_testenv '
+"${testenv_command[@]}" '
   set -euo pipefail
+  trap "exit 130" SIGINT
+  trap "exit 143" SIGTERM
   echo "::endgroup::"  # end group for "Test environment setup"
 
   echo "::group::Python venv setup"
@@ -539,15 +542,22 @@ run_in_testenv '
 
   retval=0
   pytest_stamp="$(mktemp)" || exit 3
+  cancel_pytest() {
+    trap "" SIGINT SIGTERM
+    collect_pytest_artifacts "$ARTIFACTS_DIR" "$pytest_stamp" || :
+    exit "$1"
+  }
+  trap "cancel_pytest 130" SIGINT
+  trap "cancel_pytest 143" SIGTERM
   ./runner/run_tests.sh "${RUN_TARGET:-"tests"}" || retval="$?"
   df -h .
   echo "::endgroup::"  # end group for "Testrun"
 
   echo "::group::Collect artifacts & teardown cluster"
   printf "start: %(%H:%M:%S)T\n" -1
-  # copy artifacts collected in the pytest temp dir
-  ./runner/copy_artifacts.sh "$ARTIFACTS_DIR" "$pytest_stamp" || :
-  rm -f "$pytest_stamp"
+  collect_pytest_artifacts "$ARTIFACTS_DIR" "$pytest_stamp"
+  trap "exit 130" SIGINT
+  trap "exit 143" SIGTERM
   ./runner/cli_coverage.sh "$COVERAGE_DIR" "${WORKDIR}/cli_coverage.json" || :
   ./runner/reqs_coverage.sh "$ARTIFACTS_DIR" "${WORKDIR}/requirements_coverage.json" || :
   ./runner/report_stats.sh "$REPORTS_DIR" "$retval" "${WORKDIR}/cli_coverage.json" || :
@@ -563,7 +573,7 @@ _cleanup_testnet || {
     retval="$cleanup_status"
   fi
 }
-trap '_int_cleanup; exit 130' SIGINT
+trap '_cancel_run 130' SIGINT
 
 # grep testing artifacts for errors
 ./runner/grep_errors.sh "$ARTIFACTS_DIR" "${WORKDIR}/errors_all.log"
