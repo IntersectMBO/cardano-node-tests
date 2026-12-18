@@ -277,7 +277,7 @@ These images require `/nix` on the host - `runner/runc.sh` bind-mounts it into t
 `--nixos-container` is the self-contained fallback (its own `/nix` store, no host Nix needed).
 Narrow the run with `MARKEXPR` or `PYTEST_ARGS` when a full suite is not needed.
 
-**What is *not* varied:** the binaries. `cardano-node` and `cardano-cli` are still built or
+**Binaries in the Nix-based regression run:** `cardano-node` and `cardano-cli` are built or
 fetched with Nix, and `runner/regression.sh` executes inside `nix develop`, so the node, the
 Python environment and the rest of the toolchain come from the same Nix store in every
 distribution. The node is therefore *not* linked against the distribution's glibc or system
@@ -290,6 +290,24 @@ filesystem and `/tmp` behaviour, and how the container runtime and kernel intera
 **Value:** confirms the node and the test framework run correctly on those base environments.
 Building the node *against* a distribution's own system libraries is a separate item - see
 item 13 (`cabal_build_tests`), which installs the distro dev packages and builds from source.
+
+#### Release asset smoke testing
+
+`scripts/test_release_assets.sh` runs the smoke suite against the Linux amd64 release tarball
+without Nix. It runs sequentially in Ubuntu 24.04, Linux Mint, and Debian Bookworm containers
+using Podman or Docker. This checks that the binaries shipped to users work on each distro.
+
+```sh
+./scripts/test_release_assets.sh \
+  --url=https://github.com/IntersectMBO/cardano-node/releases/download/11.1.3/cardano-node-11.1.3-linux-amd64.tar.gz \
+  --artifacts-dir=./release-artifacts
+```
+
+For a draft release, download the tarball and pass `--url=file:///absolute/path/to/asset.tar.gz`.
+The script prints a pass/fail summary and saves results under
+`<artifacts-dir>/release-smoke.XXXXXX/`, with one directory per distro. Passing runs save the
+standard test reports and archives. Failed runs save `runner.log` and, when available,
+`failure-evidence.tar.gz` from `run_workdir`.
 
 ### 10. Shutdown testing
 
