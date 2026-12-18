@@ -1085,13 +1085,12 @@ class TestMinting:
         ttl_offset: int,
         plutus_version: str,
     ):
-        """Test minting a token with ttl far in the future.
+        """Check admission of a raw Plutus mint transaction at the TTL horizon.
 
         * Fund the token issuer and create a UTxO for collateral
-        * Check that the expected amount was transferred to token issuer's address
-        * Try to mint a token using a Plutus script when ttl is set far in the future
-        * Check that minting failed because of 'PastHorizon' failure when ttl is too far
-          in the future
+        * Submit a signed mint transaction with a TTL within or beyond the horizon
+        * Check that the node accepts a TTL within the horizon and rejects one beyond it
+          with `TimeTranslationPastHorizon`
         """
         temp_template = common.get_test_id(cluster)
 
@@ -1189,9 +1188,11 @@ class TestMinting:
             tx_name=f"{temp_template}_step2",
         )
 
+        # Check mempool admission. Waiting for inclusion can let a short TTL expire
+        # under load even though the node accepted the transaction.
         err = ""
         try:
-            cluster.g_transaction.submit_tx(tx_file=tx_signed_step2, txins=mint_utxos)
+            cluster.g_transaction.submit_tx_bare(tx_file=tx_signed_step2)
         except clusterlib.CLIError as exc:
             err = str(exc)
 
@@ -1204,7 +1205,7 @@ class TestMinting:
             return
 
         if err:
-            assert not expect_pass, f"Valid TTL (offset {ttl_offset} slots) was rejected"
+            assert not expect_pass, f"Valid TTL (offset {ttl_offset} slots) was rejected: {err}"
             assert "TimeTranslationPastHorizon" in err, err
         else:
             assert expect_pass, (
