@@ -141,6 +141,11 @@ consensus_947 = blockers.GH(
     fixed_in="8.9.0",
     message="Submit fails with invalid Plutus script.",
 )
+consensus_2603 = blockers.GH(
+    issue=2603,
+    repo="IntersectMBO/ouroboros-consensus",
+    message="`maxEndorserBlockReferencesSize` above 600000 is accepted at startup.",
+)
 
 dbsync_1363 = blockers.GH(
     issue=1363,
