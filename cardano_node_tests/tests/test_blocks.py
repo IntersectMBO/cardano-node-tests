@@ -485,8 +485,8 @@ class TestDynamicBlockProd:
         shutil.move(backup_node_dir, backup_node_dir_orig)
         shutil.copytree(producing_node_dir, backup_node_dir)
 
-        # Voting runs independently of forging and is not reloaded by SIGHUP. Load both
-        # identities at restart, preserving any existing rotation-key bundles as well.
+        # Keep both pools' BLS keys available when SIGHUP enables forging on the backup.
+        # Preserve any keys already bundled for rotation.
         bls_skey = backup_node_dir / "bls.skey"
         original_bls_skey = backup_node_dir_orig / "bls.skey"
         if bls_skey.exists() and original_bls_skey.exists():
