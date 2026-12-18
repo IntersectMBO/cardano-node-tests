@@ -1045,10 +1045,12 @@ class TestBlsKeyExpiration:
         * Start a local cluster instance whose KES setup gives the BLS keys a lifetime of
           only `SHORT_MAX_KEY_AGE` epochs, so the keys the cluster pools registered on
           startup expire during the test
-        * Refresh the operational certificates of all the pools, so that the short KES
-          lifetime doesn't stop them from forging before the BLS keys expire
+        * Refresh the operational certificates of all pools before the rotation, while
+          the startup KES keys are still valid
         * Rotate the BLS key of one pool, early enough for the rotated key to be seated
           before the original keys expire
+        * Refresh the operational certificates again after rotation so the pools can
+          keep forging through the BLS expiration checks
         * Check that in the last epoch before the expiration every pool is voting, and
           that the rotated pool is voting with its new key
         * Check that in the expiration epoch the pools that didn't rotate are still
@@ -1125,12 +1127,13 @@ class TestBlsKeyExpiration:
             ignore_file_id=cluster_manager.worker_id,
         )
 
+        node_names = [p.replace("node-", "") for p in cluster_management.Resources.ALL_POOLS]
         cluster.wait_for_epoch(epoch_no=refresh_epoch, padding_seconds=5)
         kes.refresh_opcerts(
             cluster_obj=cluster,
             cluster_manager=cluster_manager,
-            node_names=[p.replace("node-", "") for p in cluster_management.Resources.ALL_POOLS],
-            name_template=temp_template,
+            node_names=node_names,
+            name_template=f"{temp_template}_pre_rotation",
         )
         # The restarted nodes are queried right after, so give them a chance to come up
         cluster.wait_for_new_block(new_blocks=2)
@@ -1173,6 +1176,18 @@ class TestBlsKeyExpiration:
         assert cluster.g_query.get_epoch() == rotate_epoch, (
             "The rotation took longer than expected and would affect other checks"
         )
+
+        # A pre-rotation opcert can expire at the BLS expiration boundary. Refresh
+        # again while the pools can still forge, without changing their BLS keys.
+        cluster.wait_for_epoch(epoch_no=rotate_epoch + 1, padding_seconds=5)
+        kes.refresh_opcerts(
+            cluster_obj=cluster,
+            cluster_manager=cluster_manager,
+            node_names=node_names,
+            name_template=f"{temp_template}_post_rotation",
+            reuse_unadopted=True,
+        )
+        cluster.wait_for_new_block(new_blocks=2)
 
         # The last epoch in which the keys registered on startup are still honoured
         # Overshooting lands in the expiration epoch, where the pools that didn't rotate

@@ -2,6 +2,7 @@
 
 import datetime
 import logging
+import pathlib as pl
 import shutil
 import typing as tp
 
@@ -23,6 +24,7 @@ def refresh_opcerts(
     cluster_manager: cluster_management.ClusterManager,
     node_names: tp.Iterable[str],
     name_template: str,
+    reuse_unadopted: bool = False,
 ) -> dict[str, int]:
     """Issue a new operational certificate for each node and restart the cluster nodes.
 
@@ -39,6 +41,9 @@ def refresh_opcerts(
         cluster_manager: An instance of `cluster_management.ClusterManager`.
         node_names: Names of the nodes to refresh, e.g. ``pool1``.
         name_template: A test identifier used for naming the created files.
+        reuse_unadopted: Reuse the current certificate's issue number if the chain
+            has not seen it yet. Enable this when refreshing again before every
+            pool is known to have forged with its current certificate.
 
     Returns:
         dict[str, int]: The KES period each node's new certificate starts at.
@@ -47,13 +52,39 @@ def refresh_opcerts(
 
     for node_name in node_names:
         pool_rec = cluster_manager.cache.addrs_data[f"node-{node_name}"]
+        cert_name = f"{name_template}_{node_name}_refreshed_opcert"
+        cold_key_pair = pool_rec["cold_key_pair"]
+        counter_file = cold_key_pair.counter_file
         kes_period = cluster_obj.g_query.get_kes_period()
 
+        if reuse_unadopted:
+            metrics = cluster_obj.g_query.get_kes_period_info(pool_rec["pool_operational_cert"])[
+                "metrics"
+            ]
+            on_chain = metrics["qKesNodeStateOperationalCertificateNumber"]
+            issue_number = metrics["qKesOnDiskOperationalCertificateNumber"]
+            if on_chain is None or on_chain < issue_number:
+                # The shared counter already points to the next issue number. Use a
+                # separate counter file so reissuing this number leaves it there.
+                counter_file = pl.Path(f"{cert_name}.counter")
+                cluster_obj.cli(
+                    [
+                        "node",
+                        "new-counter",
+                        "--cold-verification-key-file",
+                        str(cold_key_pair.vkey_file),
+                        "--counter-value",
+                        str(issue_number),
+                        "--operational-certificate-issue-counter-file",
+                        str(counter_file),
+                    ]
+                )
+
         opcert_file = cluster_obj.g_node.gen_node_operational_cert(
-            node_name=f"{name_template}_{node_name}_refreshed_opcert",
+            node_name=cert_name,
             kes_vkey_file=pool_rec["kes_key_pair"].vkey_file,
-            cold_skey_file=pool_rec["cold_key_pair"].skey_file,
-            cold_counter_file=pool_rec["cold_key_pair"].counter_file,
+            cold_skey_file=cold_key_pair.skey_file,
+            cold_counter_file=counter_file,
             kes_period=kes_period,
         )
         shutil.copy(opcert_file, pool_rec["pool_operational_cert"])
