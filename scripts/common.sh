@@ -18,6 +18,65 @@ is_venv_active() {
   [ -n "${VIRTUAL_ENV:-}" ]
 }
 
+# Run a pytest command or runner in the foreground and append its output to a log.
+# Usage: run_with_pytest_log <log_file> <command> [<args> ...]
+run_with_pytest_log() {
+  local log_file="${1:?Missing pytest log path}"
+  shift
+  local pytest_colors="${PY_COLORS:-}"
+  local -a pipeline_status=(0 0)
+
+  # Pytest sees a pipe, so use the original stdout for its automatic color choice.
+  if [[ "$pytest_colors" != 0 && "$pytest_colors" != 1 && -t 1 &&
+        -z "${NO_COLOR:-}" && "${TERM:-}" != dumb ]]; then
+    pytest_colors=1
+  fi
+
+  # Let signals reach pytest while tee drains its final output.
+  PY_COLORS="$pytest_colors" PYTHONUNBUFFERED=1 "$@" 2>&1 | (
+    trap '' SIGTERM
+    exec tee --ignore-interrupts --append -- "$log_file"
+  ) || pipeline_status=("${PIPESTATUS[@]}")
+
+  if [ "${pipeline_status[0]}" -ne 0 ]; then
+    return "${pipeline_status[0]}"
+  fi
+  if [ "${pipeline_status[1]}" -ne 0 ]; then
+    # Distinguish a logging error from pytest's test failure status (1).
+    return 3
+  fi
+}
+
+# Copy the artifacts for the current pytest invocation and remove its timestamp file.
+collect_pytest_artifacts() {
+  local destination="${1:?Missing artifacts directory}"
+  local pytest_stamp="${2:?Missing pytest timestamp file}"
+  ./runner/copy_artifacts.sh "$destination" "$pytest_stamp" || :
+  rm -f "$pytest_stamp"
+}
+
+# Save logs from active clusters when pytest did not take a cluster snapshot.
+collect_cluster_logs() {
+  local workdir="${1:?Missing workdir}" logs_dir="${2:?Missing artifacts directory}/cluster_logs"
+  local state_dir log_file destination
+  local -a logs
+
+  for state_dir in "$workdir"/state-cluster*; do
+    [ -d "$state_dir" ] || continue
+    logs=()
+    for log_file in "$state_dir"/*.{stdout,stderr,log} "$state_dir"/*.{stdout,stderr,log}.[0-9]*; do
+      if [ -f "$log_file" ]; then
+        logs+=("$log_file")
+      fi
+    done
+    [ "${#logs[@]}" -ne 0 ] || continue
+
+    destination="$logs_dir/${state_dir##*/}"
+    mkdir -p "$destination" || continue
+    cp -- "${logs[@]}" "$destination/" || :
+  done
+}
+
 # Check that the given path is a usable executable: a regular non-empty file
 # (or a symlink to one) with the executable bit set. Rules out directories,
 # dangling symlinks, empty files and symlinks to directories (e.g. a

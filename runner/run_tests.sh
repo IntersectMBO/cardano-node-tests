@@ -12,6 +12,7 @@
 #   TESTS_DIR: directory with tests to run (default: cardano_node_tests/)
 #   COVERAGE_DIR: directory to save CLI coverage data into (default: run_workdir/cli_coverage)
 #   REPORTS_DIR: directory to save Allure test reports into (default: run_workdir/reports)
+#   ARTIFACTS_DIR: optional directory for the main pytest run's output log
 #   MARKEXPR: pytest mark expression to filter tests, without the `-m` flag
 #   PYTEST_ARGS: additional args to pass to pytest
 #   CI_ARGS: additional args to pass to pytest (for CI runs)
@@ -55,13 +56,16 @@ EOF
 }
 
 run_pytest() {
+  local -a pytest_command=(pytest)
   if [ -n "${SESSION_TIMEOUT:-}" ]; then
-    local -a timeout_arr=( "--foreground" "--signal=INT" "--kill-after=0" "$SESSION_TIMEOUT" )
-    echo "Running: PYTEST_ADDOPTS='${PYTEST_ADDOPTS:-}' timeout ${timeout_arr[*]} pytest $*"
-    timeout "${timeout_arr[@]}" pytest "$@"
+    pytest_command=(timeout --foreground --signal=INT --kill-after=0 "$SESSION_TIMEOUT" pytest)
+  fi
+
+  echo "Running: PYTEST_ADDOPTS='${PYTEST_ADDOPTS:-}' ${pytest_command[*]} $*"
+  if [ -n "${ARTIFACTS_DIR:-}" ]; then
+    run_with_pytest_log "$ARTIFACTS_DIR/pytest.log" "${pytest_command[@]}" "$@"
   else
-    echo "Running: PYTEST_ADDOPTS='${PYTEST_ADDOPTS:-}' pytest $*"
-    pytest "$@"
+    "${pytest_command[@]}" "$@"
   fi
 }
 
