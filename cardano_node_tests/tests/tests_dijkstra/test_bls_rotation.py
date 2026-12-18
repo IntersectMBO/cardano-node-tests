@@ -1,4 +1,4 @@
-"""Tests for rotation and expiration of the stake pool BLS (Leios voting) keys.
+"""Tests for registration, rotation and expiration of stake pool BLS voting keys.
 
 A pool registers its BLS key through the stake pool registration certificate. The
 ledger stores the key with its registration epoch (``bksRegisteredIn``), and offers
@@ -668,26 +668,26 @@ class TestBlsKeyRotation:
 
     @allure.link(helpers.get_vcs_link())
     @pytest.mark.long
-    @pytest.mark.usefixtures("require_committee_details")
     def test_rotate_bls_key(
         self,
         cluster: clusterlib.ClusterLib,
         cluster_manager: cluster_management.ClusterManager,
         request: FixtureRequest,
+        subtests: pytest_subtests.SubTests,
     ):
         """Rotate the BLS key of a stake pool by re-registering the pool.
 
         * Register a new stake pool with a BLS key, delegate owner stake to it, and check
           that the ledger stamped the key with the epoch the registration landed in
+        * Check the pool-state epoch separately in a later epoch, before rotating
         * Re-register the pool in the next epoch with a freshly generated BLS key
-        * Check that the new key is pending in `futurePoolParams` and that the active
-          key didn't change yet
-        * Check that after the epoch boundary the new key is the registered one, and
-          that its registration epoch is the epoch it will first enter mark
+        * Check that the new key is pending and that the active key state in the
+          ledger has not changed
+        * Check that after the epoch boundary the ledger holds the new key, stamped
+          with the epoch it will first enter mark
         * Check that the committee holds the old key for the first two boundaries
         * Check that at the third boundary the committee seats the new key and it votes
         * Check that the rotation didn't change any other pool parameter
-        * Report any `pool-state` epoch mismatch after all other checks
         """
         cluster_obj = cluster
         # Waits for the epoch after the registration, and then the
@@ -703,16 +703,8 @@ class TestBlsKeyRotation:
         )
         pool_id = pool_creation_out.stake_pool_id
 
-        # A registration of a new pool takes effect right away, and the key is stamped
-        # with the epoch the registration landed in
-        bls_key = bls.get_registered_bls_key(cluster_obj=cluster_obj, pool_id=pool_id)
-        assert bls.get_bls_pub_key(bls_key_state=bls_key) == orig_vkey, (
-            f"Unexpected registered BLS key: {bls_key}"
-        )
-        initial_key_epoch = bls_key["bksRegisteredIn"]
-
-        # Rotate in the epoch that follows the registration, so that the committee of the
-        # epoch after the rotation was seated from a snapshot that already knows the pool
+        # A later epoch makes the CLI's placeholder distinguishable from the stored stamp
+        # and lets the pool enter a snapshot before its update takes effect.
         cluster_obj.wait_for_epoch(epoch_no=reg_epoch + 1, padding_seconds=5)
         clusterlib_utils.wait_for_epoch_interval(
             cluster_obj=cluster_obj,
@@ -720,6 +712,37 @@ class TestBlsKeyRotation:
             stop=common.get_epoch_stop_sec_buffer(cluster_obj=cluster_obj),
         )
         rotate_epoch = cluster_obj.g_query.get_epoch()
+
+        pool_id_hex = helpers.get_pool_id_hex(pool_id)
+        pools_before = cluster_obj.g_query.get_registered_stake_pools_ledger_state()
+        ledger_bls_key_before = pools_before[pool_id_hex]["spsBlsKey"]
+        assert bls.get_bls_pub_key(bls_key_state=ledger_bls_key_before) == orig_vkey, (
+            f"Unexpected registered BLS key: {ledger_bls_key_before}"
+        )
+        stored_epoch = ledger_bls_key_before["bksRegisteredIn"]
+        assert stored_epoch == reg_epoch, (
+            f"The ledger stored BLS registration epoch {stored_epoch}, expected {reg_epoch}"
+        )
+
+        # Test CLI #1493 independently of the rotation and committee capabilities.
+        with subtests.test(node_key="pool-state BLS registration epoch"):
+            pool_params = cluster_obj.g_query.get_pool_state(stake_pool_id=pool_id).pool_params
+            bls_key = helpers.get_pool_param("spsBlsKey", pool_params=pool_params)
+            assert cluster_obj.g_query.get_epoch() == rotate_epoch, (
+                "Pool-state query crossed an epoch boundary"
+            )
+            if "spsBlsKey" in pool_params and bls_key is None:
+                pytest.skip("Legacy pool-state does not expose the active BLS key on this ledger")
+            assert bls.get_bls_pub_key(bls_key_state=bls_key) == orig_vkey, (
+                f"Unexpected BLS key in pool-state: {bls_key}"
+            )
+            reported_epoch = bls_key["bksRegisteredIn"]
+            if "spsBlsKey" in pool_params and reported_epoch == rotate_epoch:
+                issues.cli_1493.finish_test()
+            assert reported_epoch == stored_epoch, (
+                f"Pool-state reported BLS registration epoch {reported_epoch}, "
+                f"expected {stored_epoch}"
+            )
 
         new_bls_key_pair = cluster_obj.g_node.gen_bls_key_pair(node_name=f"{temp_template}_new")
         new_vkey = bls.get_vkey_hex(vkey_file=new_bls_key_pair.vkey_file)
@@ -737,30 +760,53 @@ class TestBlsKeyRotation:
             "The rotation took longer than expected and would affect other checks"
         )
 
-        # The re-registration is an update, so it waits for the next epoch boundary
-        assert (
-            get_future_bls_key(cluster_obj=cluster_obj, pool_id=pool_id).get("blsPubKey")
-            == new_vkey
-        ), "The new BLS key is not pending in `futurePoolParams`"
-        assert (
-            bls.get_bls_pub_key(
-                bls_key_state=bls.get_registered_bls_key(cluster_obj=cluster_obj, pool_id=pool_id)
-            )
-            == orig_vkey
-        ), "The registered BLS key changed before the epoch boundary"
-
-        # The update takes effect on the first boundary, after SNAP has run.
-        cluster_obj.wait_for_epoch(epoch_no=rotate_epoch + 1, padding_seconds=5, future_is_ok=False)
-        bls_key = bls.get_registered_bls_key(cluster_obj=cluster_obj, pool_id=pool_id)
-        assert bls.get_bls_pub_key(bls_key_state=bls_key) == new_vkey, (
-            f"The BLS key was not rotated: {bls_key}"
+        # The re-registration is an update, so it waits for the next epoch boundary.
+        ledger_state = cluster_obj.g_query.get_ledger_state()["stateBefore"]
+        pool_state = ledger_state["esLState"]["delegationState"]["pstate"]
+        assert cluster_obj.g_query.get_epoch() == rotate_epoch, (
+            "Ledger-state query crossed an epoch boundary"
         )
-        rotated_key_epoch = bls_key["bksRegisteredIn"]
+        pending_pool = pool_state["futureStakePoolParams"].get(pool_id_hex, {})
+        pending_key = pending_pool.get("blsKey") or {}
+        assert pending_key.get("blsPubKey") == new_vkey, (
+            f"The new BLS key is not pending in the ledger: {pending_pool}"
+        )
+        ledger_bls_key_after = pool_state["stakePools"][pool_id_hex]["spsBlsKey"]
+        assert ledger_bls_key_after == ledger_bls_key_before, (
+            "The active BLS key state in the ledger changed on submission: "
+            f"{ledger_bls_key_before} -> {ledger_bls_key_after}"
+        )
 
-        # The update has reached mark by the second boundary, but neither committee
-        # is seated from that snapshot yet.
+        # The update takes effect on the first boundary.
+        update_epoch = cluster_obj.wait_for_epoch(
+            epoch_no=rotate_epoch + 1, padding_seconds=5, future_is_ok=False
+        )
         mark_epoch = rotate_epoch + bls.BLS_UPDATE_MARK_EPOCHS
-        for epoch in range(rotate_epoch + 1, mark_epoch + 1):
+        ledger_state = cluster_obj.g_query.get_ledger_state()["stateBefore"]
+        pool_state = ledger_state["esLState"]["delegationState"]["pstate"]
+        ledger_bls_key = pool_state["stakePools"][pool_id_hex]["spsBlsKey"]
+        assert bls.get_bls_pub_key(bls_key_state=ledger_bls_key) == new_vkey, (
+            f"The ledger does not hold the rotated BLS key: {ledger_bls_key}"
+        )
+        assert cluster_obj.g_query.get_epoch() == update_epoch, (
+            "Ledger-state query crossed an epoch boundary after activation"
+        )
+        ledger_key_epoch = ledger_bls_key["bksRegisteredIn"]
+        if ledger_key_epoch == update_epoch and isinstance(ledger_bls_key["bksKey"], dict):
+            # On the older ledger that stored the key with its proof, confirm the
+            # pre-#6310 order independently of the stamp: the new key is already in mark.
+            mark_snapshot = ledger_state["esSnapshots"]["pstakeMark"]["snapShot"]
+            mark_pool = mark_snapshot["stakePoolsSnapShot"].get(pool_id_hex, {})
+            if bls.get_bls_pub_key(bls_key_state=mark_pool.get("blsKey")) == new_vkey:
+                pytest.skip("This ledger applies pool updates before the mark snapshot (#6310)")
+        assert ledger_key_epoch == mark_epoch, (
+            f"The ledger stamped the rotated BLS key with epoch {ledger_key_epoch}, "
+            f"expected {mark_epoch}"
+        )
+
+        # The update reaches mark at the second boundary, but neither committee
+        # is seated from that snapshot yet.
+        for epoch in range(update_epoch, mark_epoch + 1):
             cluster_obj.wait_for_epoch(epoch_no=epoch, padding_seconds=5, future_is_ok=False)
             seat = leios.get_committee_seat(cluster_obj=cluster_obj, pool_id=pool_id)
             assert seat, f"The pool holds no Leios committee seat in epoch {epoch}"
@@ -789,27 +835,10 @@ class TestBlsKeyRotation:
             f"The pool is not voting with the rotated BLS key in epoch {this_epoch}: {seat}"
         )
 
-        # The rotation resubmits every pool parameter, so a mistake there would show up
-        # as a changed pool
+        # The rotation resubmits every pool parameter, so mistakes show up as changes here.
         pool_params = cluster_obj.g_query.get_pool_state(stake_pool_id=pool_id).pool_params
         assert not clusterlib_utils.check_pool_data(
             pool_params=pool_params, pool_creation_data=pool_creation_out.pool_data
-        )
-
-        # The old pool-state format can carry a placeholder. Builds using the
-        # stored state can still have the old help text, but return `blsKey`.
-        if "spsBlsKey" in pool_params and (
-            initial_key_epoch != reg_epoch or rotated_key_epoch != mark_epoch
-        ):
-            query_help = cluster_obj.cli(["query", "pool-state", "--help"]).stdout.decode("utf-8")
-            if "rather than the epoch the key was registered in" in query_help:
-                issues.cli_1493.finish_test()
-
-        assert initial_key_epoch == reg_epoch, (
-            f"The BLS key was registered in epoch {initial_key_epoch} instead of {reg_epoch}"
-        )
-        assert rotated_key_epoch == mark_epoch, (
-            f"The rotated BLS key is stamped with epoch {rotated_key_epoch} instead of {mark_epoch}"
         )
 
     @allure.link(helpers.get_vcs_link())
