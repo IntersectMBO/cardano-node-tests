@@ -20,6 +20,7 @@ from cardano_clusterlib import clusterlib
 from cardano_node_tests.cluster_management import cluster_management
 from cardano_node_tests.tests import addrs_common
 from cardano_node_tests.tests import common
+from cardano_node_tests.tests import issues
 from cardano_node_tests.tests import markers
 from cardano_node_tests.tests import plutus_common
 from cardano_node_tests.tests.tests_dijkstra import leios
@@ -48,13 +49,6 @@ MEMPOOL_BYTES = 8_000_000
 REFERENCE_CAP = 5 + 3 * 37
 CLOSURE_CAP = 44_000
 WIRE_LIMIT = 600_000
-# These main-based builds lack the prototype's startup guard.
-WIRE_GUARD_MISSING_NODE_REVS = frozenset(
-    {
-        "e03416909feecf583004640c7b914b40f780f95c",  # leios-main
-        "abef1282d116c90edf22b16b859412eb19dc345d",  # rc-2026w50
-    }
-)
 MEMORY_BUDGET = 100_000
 STEPS_BUDGET = 10_000_000
 SCRIPT = plutus_common.ALWAYS_SUCCEEDS["v2"]
@@ -727,8 +721,7 @@ class TestLeiosLimits:
             try:
                 status = node.wait(timeout=60)
             except subprocess.TimeoutExpired:
-                # leios-main lacks the prototype's startup guard. A timeout alone
-                # does not prove that the child accepted the invalid setting.
+                # A timeout alone does not prove that the child accepted the invalid setting.
                 child_pparams = json.loads(
                     cluster.cli(
                         [
@@ -742,10 +735,7 @@ class TestLeiosLimits:
                     ).stdout
                 )
                 assert child_pparams["maxEndorserBlockReferencesSize"] == WIRE_LIMIT + 1
-                message = f"Node {VERSIONS.git_rev} accepted reference cap {WIRE_LIMIT + 1}"
-                if VERSIONS.git_rev in WIRE_GUARD_MISSING_NODE_REVS:
-                    pytest.xfail(message)
-                pytest.fail(message)
+                issues.consensus_2603.finish_test()
             finally:
                 if node.poll() is None:
                     node.terminate()
