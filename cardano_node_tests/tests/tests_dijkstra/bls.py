@@ -149,6 +149,24 @@ def get_bls_pub_key(*, bls_key_state: dict | None) -> str | None:
     return (key or {}).get("blsPubKey")
 
 
+def get_pool_state_bls_key(*, pool_params: dict) -> dict | None:
+    """Read the BLS key and registration epoch from CLI pool-state parameters.
+
+    The CLI can emit ``key`` and ``registeredIn``. Normalize those fields to the
+    ledger-state names used by the BLS checks.
+
+    Args:
+        pool_params: Pool parameters returned by ``query pool-state``.
+
+    Returns:
+        The BLS key state in ledger format, or ``None`` if there is no key.
+    """
+    bls_key = helpers.get_pool_param("spsBlsKey", pool_params=pool_params)
+    if bls_key is not None and "key" in bls_key:
+        return {"bksKey": bls_key["key"], "bksRegisteredIn": bls_key["registeredIn"]}
+    return bls_key
+
+
 def get_registered_bls_key(*, cluster_obj: clusterlib.ClusterLib, pool_id: str) -> dict:
     """Return the BLS key state the ledger holds for a pool.
 
@@ -157,11 +175,11 @@ def get_registered_bls_key(*, cluster_obj: clusterlib.ClusterLib, pool_id: str) 
         pool_id: An ID of the stake pool (Bech32-encoded or hex-encoded).
 
     Returns:
-        dict: The ``spsBlsKey`` record, i.e. the key with the epoch it was registered
-            in, or an empty dict when the pool has no registered BLS key.
+        dict: The key and its registration epoch in ledger format, or an empty dict
+            when the pool has no registered BLS key.
     """
     pool_params = cluster_obj.g_query.get_pool_state(stake_pool_id=pool_id).pool_params
-    return helpers.get_pool_param("spsBlsKey", pool_params=pool_params) or {}
+    return get_pool_state_bls_key(pool_params=pool_params) or {}
 
 
 def get_max_key_age(*, cluster_obj: clusterlib.ClusterLib) -> int:
