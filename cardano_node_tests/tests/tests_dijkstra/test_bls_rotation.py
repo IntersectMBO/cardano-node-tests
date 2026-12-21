@@ -727,12 +727,13 @@ class TestBlsKeyRotation:
         # Test CLI #1493 independently of the rotation and committee capabilities.
         with subtests.test(node_key="pool-state BLS registration epoch"):
             pool_params = cluster_obj.g_query.get_pool_state(stake_pool_id=pool_id).pool_params
-            bls_key = helpers.get_pool_param("spsBlsKey", pool_params=pool_params)
+            bls_key = bls.get_pool_state_bls_key(pool_params=pool_params)
             assert cluster_obj.g_query.get_epoch() == rotate_epoch, (
                 "Pool-state query crossed an epoch boundary"
             )
             if "spsBlsKey" in pool_params and bls_key is None:
                 pytest.skip("Legacy pool-state does not expose the active BLS key on this ledger")
+            assert bls_key is not None, "Pool-state does not expose the active BLS key"
             assert bls.get_bls_pub_key(bls_key_state=bls_key) == orig_vkey, (
                 f"Unexpected BLS key in pool-state: {bls_key}"
             )
