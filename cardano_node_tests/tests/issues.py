@@ -114,7 +114,7 @@ cli_1023 = blockers.GH(
 cli_1199 = blockers.GH(
     issue=1199,
     repo="IntersectMBO/cardano-cli",
-    fixed_in="10.10.0.1",  # Fixed in release after 10.10.0.0
+    fixed_in="11.8.0.0",  # First CLI release requiring cardano-api 11.13 with the fix
     message="`build-estimate` fails to balance tx with no txouts.",
 )
 cli_1332 = blockers.GH(
