@@ -98,6 +98,8 @@ def _build_child(
     requirement: clusterlib.RequiredTopLevelGuard | None = None,
     script_txins: tuple[clusterlib.ScriptTxIn, ...] = (),
     reference_inputs: tuple[clusterlib.UTXOData, ...] = (),
+    current_treasury_value: int | None = None,
+    treasury_donation: int | None = None,
 ) -> sub_tx_utils.SignedChild:
     """Build and independently sign a child with optional local and enclosing guards."""
     output = cluster.g_sub_transaction.build_raw_tx_bare(
@@ -108,6 +110,8 @@ def _build_child(
         top_level_guards=[requirement] if requirement else [],
         script_txins=list(script_txins),
         readonly_reference_txins=list(reference_inputs),
+        current_treasury_value=current_treasury_value,
+        treasury_donation=treasury_donation,
     )
     signed = cluster.g_sub_transaction.sign_tx(
         sub_tx_file=output.out_file, tx_name=name, signing_key_files=[owner.skey_file]
@@ -130,12 +134,15 @@ def _build_parent(
     *,
     guard_script: pl.Path,
     redeemer: tp.Any,
+    treasury_donation: int = 0,
 ) -> tuple[clusterlib.TxRawOutput, pl.Path]:
     """Assemble via the CLI guard interface and sign with the sponsor and collateral keys."""
     body = pl.Path(f"{name}.body")
     redeemer_file = pl.Path(f"{name}_guard.cbor")
     redeemer_file.write_bytes(cbor2.dumps(redeemer))
-    change = clusterlib.TxOut(address=sponsor.address, amount=sponsor_input.amount - FEE)
+    change = clusterlib.TxOut(
+        address=sponsor.address, amount=sponsor_input.amount - FEE - treasury_donation
+    )
     tx_files = clusterlib.TxFiles(signing_key_files=[sponsor.skey_file, collateral_owner.skey_file])
     cluster.create_pparams_file()
     # The CLI supports parent guards before clusterlib's transaction builder does.
@@ -161,6 +168,8 @@ def _build_parent(
         "--out-file",
         str(body),
     ]
+    if treasury_donation:
+        args.extend(["--treasury-donation", str(treasury_donation)])
     for child in children:
         args.extend(["--signed-sub-tx-file", str(child.signed_file)])
     cluster.cli(args)
@@ -178,6 +187,7 @@ def _build_parent(
         era=cluster.era_in_use,
         collateral_txins=[collateral],
         signed_sub_tx_files=[child.signed_file for child in children],
+        treasury_donation=treasury_donation or None,
     )
     parent_cbor = json.loads(signed.read_text(encoding="utf-8"))["cborHex"]
     for child in children:
@@ -652,4 +662,107 @@ class TestPlutusSubTransactionGuards:
                         children,
                         spent=[first_in, second_in, locked],
                         unspent=[sponsor_in, reference, collateral],
+                    )
+
+
+@pytest.mark.usefixtures("require_sub_cli")
+class TestPlutusSubTransactionTreasury:
+    """Check the batch treasury information seen by a V4 top-level guard."""
+
+    @pytest.fixture
+    def cluster_plutus(
+        self, cluster_manager: cluster_management.ClusterManager
+    ) -> clusterlib.ClusterLib:
+        """Lock the treasury while using stable V4 execution parameters."""
+        for flag in ("--guard-script-file", "--treasury-donation"):
+            if not clusterlib_utils.cli_has(f"dijkstra transaction build-raw {flag}"):
+                pytest.skip(f"The Dijkstra parent builder does not support {flag}")
+        return cluster_manager.get(
+            lock_resources=[cluster_management.Resources.TREASURY],
+            use_resources=[cluster_management.Resources.PLUTUS],
+        )
+
+    @allure.link(helpers.get_vcs_link())
+    @pytest.mark.testnets
+    @pytest.mark.smoke
+    @pytest.mark.dbsync
+    def test_guard_sees_aggregate_treasury(
+        self,
+        cluster_plutus: clusterlib.ClusterLib,
+        participants: list[clusterlib.AddressRecord],
+        subtests: pytest_subtests.SubTests,
+    ):
+        """Read a child-only treasury declaration and sum all three donations.
+
+        Check that the guard rejects an incorrect treasury expectation and an
+        incorrect donation total, then confirm the same signed children and
+        check the exact per-level outputs and untouched collateral.
+        """
+        cluster = cluster_plutus
+        name = common.get_test_id(cluster)
+        first, second, sponsor, _, collateral_owner, _ = participants
+        first_in, second_in, sponsor_in, collateral = [
+            cluster.g_query.get_utxo_with_highest_amount(owner.address)
+            for owner in (first, second, sponsor, collateral_owner)
+        ]
+        clusterlib_utils.wait_for_epoch_interval(
+            cluster_obj=cluster, start=5, stop=common.get_epoch_stop_sec_buffer(cluster_obj=cluster)
+        )
+        treasury = cluster.g_query.get_treasury()
+        parent_donation = 3_000
+        donations = [1_000, 2_000]
+
+        # A declaration comes only from the first child, but all levels contribute donations.
+        children = [
+            _build_child(
+                cluster,
+                f"{name}_child_{ix}",
+                owner,
+                txin,
+                [clusterlib.TxOut(address=owner.address, amount=txin.amount - donations[ix])],
+                current_treasury_value=treasury if ix == 0 else None,
+                treasury_donation=donations[ix],
+            )
+            for ix, (owner, txin) in enumerate(((first, first_in), (second, second_in)))
+        ]
+        total = sum(donations) + parent_donation
+        for variant, expected_treasury, expected_total in (
+            ("wrong_declaration", treasury + 1, total),
+            ("wrong_donation_sum", treasury, sum(donations)),
+            ("correct", treasury, total),
+        ):
+            with subtests.test(variant=variant):
+                parent, signed = _build_parent(
+                    cluster,
+                    f"{name}_{variant}",
+                    sponsor,
+                    sponsor_in,
+                    collateral_owner,
+                    collateral,
+                    children,
+                    guard_script=CONTEXT_SCRIPT,
+                    redeemer=_constr(
+                        0,
+                        _constr(7, 0, [_constr(8, _constr(0, expected_treasury), expected_total)]),
+                        [],
+                    ),
+                    treasury_donation=parent_donation,
+                )
+                if variant == "correct":
+                    _check_confirmed(
+                        cluster,
+                        parent,
+                        signed,
+                        children,
+                        spent=[first_in, second_in],
+                        unspent=[collateral],
+                    )
+                else:
+                    _check_rejected(
+                        cluster,
+                        parent,
+                        signed,
+                        children,
+                        [first_in, second_in, sponsor_in, collateral],
+                        script_info="GuardingScript 0 (Just",
                     )
