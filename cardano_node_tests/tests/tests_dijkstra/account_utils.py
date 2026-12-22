@@ -32,14 +32,17 @@ def build_payment(
     payer: clusterlib.AddressRecord,
     txin: clusterlib.UTXOData,
     deposits: dict[str, int] | None = None,
+    withdrawals: dict[str, int] | None = None,
+    signing_keys: tuple[pl.Path, ...] = (),
     children: tuple[sub_tx_utils.SignedChild, ...] = (),
 ) -> tuple[clusterlib.TxRawOutput, pl.Path]:
     """Build and sign a payment with an exact change output and account credits."""
     deposits = deposits or {}
+    withdrawals = withdrawals or {}
     fee = 500_000
-    change = txin.amount - fee - sum(deposits.values())
+    change = txin.amount - fee - sum(deposits.values()) + sum(withdrawals.values())
     body = pl.Path(f"{name}.body")
-    tx_files = clusterlib.TxFiles(signing_key_files=[payer.skey_file])
+    tx_files = clusterlib.TxFiles(signing_key_files=[payer.skey_file, *signing_keys])
     args = [
         "transaction",
         "build-raw",
@@ -54,6 +57,8 @@ def build_payment(
     ]
     for address, amount in deposits.items():
         args.extend(["--direct-deposit", f"{address}+{amount}"])
+    for address, amount in withdrawals.items():
+        args.extend(["--withdrawal", f"{address}+{amount}"])
     for child in children:
         args.extend(["--signed-sub-tx-file", str(child.signed_file)])
 
@@ -71,6 +76,7 @@ def build_payment(
         fee=fee,
         build_args=args,
         era=cluster.era_in_use,
+        withdrawals=[clusterlib.TxOut(address=a, amount=n) for a, n in withdrawals.items()],
         signed_sub_tx_files=[child.signed_file for child in children],
     )
     return output, signed
@@ -136,6 +142,25 @@ def balance(cluster: clusterlib.ClusterLib, address: str) -> int:
     account = cluster.g_query.get_stake_addr_info(address)
     assert account, f"Account is not registered: {address}"
     return account.reward_account_balance
+
+
+def deposit_to_account(
+    cluster: clusterlib.ClusterLib,
+    payer: clusterlib.AddressRecord,
+    *,
+    name: str,
+    address: str,
+    amount: int,
+) -> None:
+    """Confirm a direct deposit before a test uses the credited balance."""
+    output, signed = build_payment(
+        cluster,
+        name=name,
+        payer=payer,
+        txin=get_payment_input(cluster, payer),
+        deposits={address: amount},
+    )
+    submit_payment(cluster, output, signed)
 
 
 def register_key_account(

@@ -18,6 +18,8 @@ pytestmark = pytest.mark.skipif(
     reason="Account payments require Dijkstra or later",
 )
 
+ACCOUNT_BALANCE = 1_000_000
+
 
 @pytest.fixture
 def payer(
@@ -32,6 +34,25 @@ def payer(
         min_amount=15_000_000,
         caching_key=helpers.get_current_line_str(),
     )
+
+
+@pytest.fixture
+def funded_account(
+    cluster: clusterlib.ClusterLib, payer: clusterlib.AddressRecord
+) -> clusterlib.AddressRecord:
+    """Register a fresh key account and seed it with a confirmed direct deposit."""
+    account_utils.require_cli_flag("--direct-deposit")
+    temp_template = common.get_test_id(cluster)
+    account = account_utils.register_key_account(cluster, payer, f"{temp_template}_receiver")
+    account_utils.deposit_to_account(
+        cluster,
+        payer,
+        name=f"{temp_template}_seed",
+        address=account.address,
+        amount=ACCOUNT_BALANCE,
+    )
+    assert account_utils.balance(cluster, account.address) == ACCOUNT_BALANCE
+    return account
 
 
 class TestAccountDeposits:
@@ -157,3 +178,34 @@ class TestAccountDeposits:
             else:
                 account_utils.submit_payment(cluster, output, signed, children=children)
                 assert account_utils.balance(cluster, registered.address) == amount
+
+
+class TestAccountWithdrawals:
+    """Check withdrawal bounds, accounting, and authorization."""
+
+    @allure.link(helpers.get_vcs_link())
+    @pytest.mark.testnets
+    @pytest.mark.smoke
+    @pytest.mark.dbsync
+    @pytest.mark.parametrize("amount", (0, 1, ACCOUNT_BALANCE - 1, ACCOUNT_BALANCE))
+    def test_key_withdrawal_amount(
+        self,
+        cluster: clusterlib.ClusterLib,
+        payer: clusterlib.AddressRecord,
+        funded_account: clusterlib.AddressRecord,
+        amount: int,
+    ):
+        """Withdraw a boundary amount and check the exact account balance and UTxO payout."""
+        temp_template = common.get_test_id(cluster)
+        output, signed = account_utils.build_payment(
+            cluster,
+            name=f"{temp_template}_withdraw",
+            payer=payer,
+            txin=account_utils.get_payment_input(cluster, payer),
+            withdrawals={funded_account.address: amount},
+            signing_keys=(funded_account.skey_file,),
+        )
+        account_utils.submit_payment(cluster, output, signed)
+
+        assert account_utils.balance(cluster, funded_account.address) == ACCOUNT_BALANCE - amount
+        dbsync_utils.check_tx(cluster_obj=cluster, tx_raw_output=output)
