@@ -536,7 +536,9 @@ class TestPlutusSubTransactionGuards:
 
         Independently sign a child with both a local guard and a requirement
         for the same enclosing guard. Reject a wrapper with no parent guard
-        and one with no parent redeemer. Confirm the parent containing both.
+        and one with no parent redeemer. Also reject a signed child that
+        declares the same Plutus requirement by hash without its argument.
+        Confirm the complete parent and child.
         """
         cluster = cluster_plutus
         name = common.get_test_id(cluster)
@@ -597,13 +599,39 @@ class TestPlutusSubTransactionGuards:
             tx_name=f"{name}_no_parent_redeemer",
             signing_key_files=keys,
         )
-        for parent, signed, expected in (
-            (no_guard, no_guard_signed, "MissingRequiredGuards"),
+
+        # A hash-only requirement can be built without identifying the script language.
+        # Once the enclosing guard supplies the program, the ledger requires the datum.
+        hash_only = _build_child(
+            cluster,
+            f"{name}_hash_only_child",
+            owner,
+            owner_input,
+            child.output.txouts,
+            requirement=clusterlib.RequiredTopLevelGuard(
+                script_hash=cluster.g_transaction.get_policyid(script_file=REDEEMER_GUARD)
+            ),
+        )
+        no_argument, no_argument_signed = _build_parent(
+            cluster,
+            f"{name}_no_argument",
+            sponsor,
+            sponsor_input,
+            collateral_owner,
+            collateral,
+            [hash_only],
+            guard_script=REDEEMER_GUARD,
+            redeemer=42,
+        )
+        for parent, signed, enclosed, expected in (
+            (no_guard, no_guard_signed, child, "MissingRequiredGuards"),
             (
                 dataclasses.replace(good, out_file=without_redeemer),
                 without_redeemer_signed,
+                child,
                 "MissingRedeemers",
             ),
+            (no_argument, no_argument_signed, hash_only, "MalformedGuardDatums"),
         ):
             with pytest.raises(clusterlib.CLIError) as excinfo:
                 cluster.g_transaction.submit_tx_bare(tx_file=signed)
@@ -614,7 +642,7 @@ class TestPlutusSubTransactionGuards:
             inputs = [owner_input, sponsor_input, collateral]
             assert sorted(cluster.g_query.get_utxo(utxo=inputs)) == sorted(inputs)
             assert not cluster.g_query.get_utxo(tx_raw_output=parent)
-            assert not cluster.g_query.get_utxo(txin=f"{child.txid}#0")
+            assert not cluster.g_query.get_utxo(txin=f"{enclosed.txid}#0")
 
         _check_confirmed(
             cluster, good, good_signed, [child], spent=[owner_input], unspent=[collateral]
