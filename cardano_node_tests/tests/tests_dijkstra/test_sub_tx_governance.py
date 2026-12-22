@@ -1,0 +1,244 @@
+"""Governance actions and votes processed in nested transaction order."""
+
+import pathlib as pl
+import typing as tp
+
+import allure
+import pytest
+from cardano_clusterlib import clusterlib
+
+from cardano_node_tests.cluster_management import cluster_management
+from cardano_node_tests.tests import addrs_common
+from cardano_node_tests.tests import common
+from cardano_node_tests.tests import markers
+from cardano_node_tests.tests.tests_dijkstra import account_utils
+from cardano_node_tests.tests.tests_dijkstra import sub_tx_utils
+from cardano_node_tests.utils import dbsync_utils
+from cardano_node_tests.utils import governance_utils
+from cardano_node_tests.utils import helpers
+from cardano_node_tests.utils import node_consistency
+from cardano_node_tests.utils.versions import VERSIONS
+
+pytestmark = [
+    markers.SKIPIF_ON_TESTNET,
+    pytest.mark.skipif(
+        VERSIONS.transaction_era < VERSIONS.DIJKSTRA_FIRST,
+        reason="Sub-transactions are available only in Dijkstra+ eras",
+    ),
+    pytest.mark.usefixtures("require_sub_cli"),
+]
+
+
+@pytest.fixture
+def governance_payers(
+    cluster_manager: cluster_management.ClusterManager, cluster: clusterlib.ClusterLib
+) -> list[clusterlib.AddressRecord]:
+    """Cache two privately funded proposers and two independent fee sponsors."""
+    deposit = cluster.g_query.get_gov_action_deposit()
+    return addrs_common.get_payment_addrs(
+        name_template=common.get_test_id(cluster),
+        cluster_manager=cluster_manager,
+        cluster_obj=cluster,
+        num=4,
+        amount=deposit + 20_000_000,
+        min_amount=deposit + 10_000_000,
+        caching_key=helpers.get_current_line_str(),
+    )
+
+
+@pytest.fixture
+def proposal_return_account(
+    cluster_manager: cluster_management.ClusterManager,
+    cluster: clusterlib.ClusterLib,
+    governance_payers: list[clusterlib.AddressRecord],
+) -> clusterlib.AddressRecord:
+    """Keep the test-owned deposit return account registered until proposal expiry."""
+    with cluster_manager.cache_fixture() as cache:
+        if cache.value is None:
+            cache.value = account_utils.register_key_account(
+                cluster, governance_payers[2], f"{common.get_test_id(cluster)}_return_account"
+            )
+        return cache.value
+
+
+@pytest.fixture
+def registered_drep(
+    cluster: clusterlib.ClusterLib,
+    governance_payers: list[clusterlib.AddressRecord],
+) -> tp.Iterator[governance_utils.DRepRegistration]:
+    """Register a private DRep and refund its deposit after the test."""
+    name = common.get_test_id(cluster)
+    payer = governance_payers[2]
+    drep = governance_utils.get_drep_reg_record(cluster_obj=cluster, name_template=f"{name}_drep")
+    keys = [payer.skey_file, drep.key_pair.skey_file]
+    retirement = cluster.g_governance.drep.gen_retirement_cert(
+        cert_name=f"{name}_retire", deposit_amt=drep.deposit, drep_vkey_file=drep.key_pair.vkey_file
+    )
+    cluster.g_transaction.send_tx(
+        src_address=payer.address,
+        tx_name=f"{name}_register",
+        tx_files=clusterlib.TxFiles(
+            certificate_files=[drep.registration_cert], signing_key_files=keys
+        ),
+        deposit=drep.deposit,
+    )
+    yield drep
+    cluster.g_transaction.send_tx(
+        src_address=payer.address,
+        tx_name=f"{name}_cleanup",
+        tx_files=clusterlib.TxFiles(certificate_files=[retirement], signing_key_files=keys),
+        deposit=-drep.deposit,
+    )
+
+
+class TestSubTransactionGovernance:
+    """Apply governance changes in child order and then process the parent."""
+
+    @allure.link(helpers.get_vcs_link())
+    @pytest.mark.dbsync
+    @pytest.mark.parametrize("replace_vote", (False, True), ids=("child_vote", "parent_replaces"))
+    def test_ordered_proposals_and_votes(
+        self,
+        cluster: clusterlib.ClusterLib,
+        governance_payers: list[clusterlib.AddressRecord],
+        proposal_return_account: clusterlib.AddressRecord,
+        registered_drep: governance_utils.DRepRegistration,
+        replace_vote: bool,
+    ):
+        """Resolve child proposal IDs and apply votes in order, exactly once.
+
+        Create one information action in each of two signed children. The
+        second child votes on the first action, and the parent votes on the
+        second. Reject the reverse child order. Confirm that proposal IDs use
+        the originating child and index zero, optionally replacing the first
+        vote in the parent. A new wrapper cannot replay those proposals or votes.
+        """
+        name = common.get_test_id(cluster)
+        first, second, sponsor, other_sponsor = governance_payers
+        first_in, second_in, sponsor_in, other_in = [
+            cluster.g_query.get_utxo_with_highest_amount(owner.address)
+            for owner in governance_payers
+        ]
+        deposit = cluster.g_query.get_gov_action_deposit()
+        anchor = governance_utils.get_default_anchor_data()
+        proposals = [
+            cluster.g_governance.action.create_info(
+                action_name=f"{name}_{ix}",
+                deposit_amt=deposit,
+                anchor_url=anchor.url,
+                anchor_data_hash=anchor.hash,
+                deposit_return_stake_vkey_file=proposal_return_account.vkey_file,
+            )
+            for ix in range(2)
+        ]
+        first_child = sub_tx_utils.build_child(
+            cluster=cluster,
+            name=f"{name}_first",
+            txins=[first_in],
+            txouts=[clusterlib.TxOut(address=first.address, amount=first_in.amount - deposit)],
+            signing_keys=[first.skey_file],
+            tx_files=clusterlib.TxFiles(proposal_files=[proposals[0].action_file]),
+        )
+        drep = registered_drep.key_pair
+        child_vote = cluster.g_governance.vote.create_drep(
+            vote_name=f"{name}_child",
+            action_txid=first_child.txid,
+            action_ix=0,
+            vote=clusterlib.Votes.YES,
+            drep_vkey_file=drep.vkey_file,
+        )
+        second_child = sub_tx_utils.build_child(
+            cluster=cluster,
+            name=f"{name}_second",
+            txins=[second_in],
+            txouts=[clusterlib.TxOut(address=second.address, amount=second_in.amount - deposit)],
+            signing_keys=[second.skey_file, drep.skey_file],
+            tx_files=clusterlib.TxFiles(
+                proposal_files=[proposals[1].action_file], vote_files=[child_vote.vote_file]
+            ),
+        )
+        parent_votes = [
+            cluster.g_governance.vote.create_drep(
+                vote_name=f"{name}_parent_second",
+                action_txid=second_child.txid,
+                action_ix=0,
+                vote=clusterlib.Votes.YES,
+                drep_vkey_file=drep.vkey_file,
+            ).vote_file
+        ]
+        if replace_vote:
+            parent_votes.append(
+                cluster.g_governance.vote.create_drep(
+                    vote_name=f"{name}_parent_first",
+                    action_txid=first_child.txid,
+                    action_ix=0,
+                    vote=clusterlib.Votes.NO,
+                    drep_vkey_file=drep.vkey_file,
+                ).vote_file
+            )
+
+        def _parent(
+            variant: str,
+            payer: clusterlib.AddressRecord,
+            txin: clusterlib.UTXOData,
+            children: list[sub_tx_utils.SignedChild],
+        ) -> tuple[clusterlib.TxRawOutput, pl.Path]:
+            return sub_tx_utils.build_parent(
+                cluster=cluster,
+                name=f"{name}_{variant}",
+                sponsor=payer,
+                txins=[txin],
+                txouts=[clusterlib.TxOut(address=payer.address, amount=txin.amount - 500_000)],
+                children=children,
+                signing_keys=[payer.skey_file, drep.skey_file],
+                tx_files=clusterlib.TxFiles(vote_files=parent_votes),
+            )
+
+        children = [first_child, second_child]
+        proposal_ids = [child.txid for child in children]
+
+        def _proposal_state() -> list[dict[str, tp.Any]]:
+            # `query proposals` can omit proposals not yet eligible for ratification.
+            state = cluster.g_query.get_gov_state()
+            return [
+                governance_utils.lookup_proposal(gov_state=state, action_txid=p, action_ix=0)
+                for p in proposal_ids
+            ]
+
+        assert not any(_proposal_state())
+        reverse, reverse_signed = _parent("reverse", sponsor, sponsor_in, children[::-1])
+        account_utils.reject_payment(
+            cluster,
+            reverse,
+            reverse_signed,
+            errors=("GovActionsDoNotExist",),
+            accounts=(),
+            children=tuple(children),
+        )
+        assert not any(_proposal_state())
+
+        valid, valid_signed = _parent("valid", sponsor, sponsor_in, children)
+        account_utils.submit_payment(cluster, valid, valid_signed, children=tuple(children))
+        observed = _proposal_state()
+        votes = ["VoteNo" if replace_vote else "VoteYes", "VoteYes"]
+        for txid, record, vote in zip(proposal_ids, observed, votes, strict=True):
+            assert record, f"Missing proposal {txid}#0"
+            assert record["actionId"] == {"txId": txid, "govActionIx": 0}
+            assert record["proposalProcedure"]["deposit"] == deposit
+            assert record["dRepVotes"] == {f"keyHash-{registered_drep.drep_id}": vote}
+
+        # A new sponsor's input is still unspent, but the children cannot be replayed.
+        replay, replay_signed = _parent("replay", other_sponsor, other_in, children)
+        account_utils.reject_payment(
+            cluster,
+            replay,
+            replay_signed,
+            errors=("BadInputsUTxO",),
+            accounts=(),
+        )
+        for child in children:
+            sub_tx_utils.check_child_outputs(cluster=cluster, child=child)
+        assert cluster.g_query.get_utxo(utxo=[other_in]) == [other_in]
+        assert _proposal_state() == observed
+        node_consistency.check_tx_on_all_nodes(cluster_obj=cluster, tx_raw_output=valid)
+        dbsync_utils.check_tx(cluster_obj=cluster, tx_raw_output=valid)
