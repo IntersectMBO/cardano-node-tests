@@ -84,6 +84,52 @@ class TestAccountDeposits:
     @pytest.mark.testnets
     @pytest.mark.smoke
     @pytest.mark.dbsync
+    def test_multiple_deposits_conserve_value(
+        self, cluster: clusterlib.ClusterLib, payer: clusterlib.AddressRecord
+    ):
+        """Credit distinct amounts to two accounts and reject the same map without funding."""
+        account_utils.require_cli_flag("--direct-deposit")
+        temp_template = common.get_test_id(cluster)
+        first = account_utils.register_key_account(cluster, payer, f"{temp_template}_first")
+        second = account_utils.register_key_account(cluster, payer, f"{temp_template}_second")
+        deposits = {first.address: 100_000, second.address: 200_000}
+        txin = cluster.g_query.get_utxo_with_highest_amount(payer.address)
+        seed, _ = account_utils.build_payment(
+            cluster, name=f"{temp_template}_seed", payer=payer, txin=txin
+        )
+
+        # Add the deposit map without subtracting it from change.
+        bad_body = sub_tx_utils.append_body_field(
+            tx_file=seed.out_file,
+            out_file=pl.Path(f"{temp_template}_unfunded.body"),
+            key=25,
+            value={bytes.fromhex(helpers.decode_bech32(a)): n for a, n in deposits.items()},
+        )
+        bad_signed = cluster.g_transaction.sign_tx(
+            tx_body_file=bad_body,
+            tx_name=f"{temp_template}_unfunded",
+            signing_key_files=[payer.skey_file],
+        )
+        account_utils.reject_payment(
+            cluster,
+            dataclasses.replace(seed, out_file=bad_body),
+            bad_signed,
+            errors=("ValueNotConservedUTxO",),
+            accounts=(first.address, second.address),
+        )
+
+        output, signed = account_utils.build_payment(
+            cluster, name=f"{temp_template}_funded", payer=payer, txin=txin, deposits=deposits
+        )
+        account_utils.submit_payment(cluster, output, signed)
+        for address, amount in deposits.items():
+            assert account_utils.balance(cluster, address) == amount
+        dbsync_utils.check_tx(cluster_obj=cluster, tx_raw_output=output)
+
+    @allure.link(helpers.get_vcs_link())
+    @pytest.mark.testnets
+    @pytest.mark.smoke
+    @pytest.mark.dbsync
     def test_direct_deposit_micropayments(
         self, cluster: clusterlib.ClusterLib, payer: clusterlib.AddressRecord
     ):
