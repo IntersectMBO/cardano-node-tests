@@ -1,5 +1,6 @@
 """Plutus execution and sponsorship in independently signed children."""
 
+import datetime
 import functools
 import json
 import pathlib as pl
@@ -434,6 +435,121 @@ class TestSubTransactionSponsorship:
 
 class TestSubTransactionPhaseOne:
     """Check observable phase-one rejection around child Plutus execution."""
+
+    @allure.link(helpers.get_vcs_link())
+    @markers.SKIPIF_ON_TESTNET
+    @markers.SKIPIF_PLUTUSV4_UNUSABLE
+    @pytest.mark.plutus
+    @pytest.mark.smoke
+    @pytest.mark.dbsync
+    @pytest.mark.parametrize("spender_level", ("parent", "child"))
+    def test_script_validity_forecast_horizon(
+        self,
+        cluster_plutus: clusterlib.ClusterLib,
+        payment_addrs: list[clusterlib.AddressRecord],
+        spender_level: str,
+    ):
+        """Reject a script context with a live interval extending past the available forecast.
+
+        Put the distant end slot in the executing component. The current slot
+        is inside the declared interval, but Plutus time translation cannot
+        build its context. Confirm an otherwise identical open-ended control
+        and check that the rejected attempt made no ordinary or collateral changes.
+        """
+        common.skip_unless_local_fast()
+        cluster = cluster_plutus
+        name = common.get_test_id(cluster)
+        user, sponsor, collateral_owner, recipient = payment_addrs
+        script = plutus_common.ALWAYS_SUCCEEDS_PLUTUS_V4
+        address = cluster.g_address.gen_payment_addr(
+            addr_name=f"{name}_script", payment_script_file=script
+        )
+        setup = cluster.g_transaction.send_tx(
+            src_address=user.address,
+            tx_name=f"{name}_lock",
+            tx_files=clusterlib.TxFiles(signing_key_files=[user.skey_file]),
+            txouts=[clusterlib.TxOut(address=address, amount=1_500_000, inline_datum_value="42")],
+        )
+        (locked,) = clusterlib.filter_utxos(
+            cluster.g_query.get_utxo(tx_raw_output=setup), address=address
+        )
+        user_in, sponsor_in, collateral = [
+            cluster.g_query.get_utxo_with_highest_amount(a.address)
+            for a in (user, sponsor, collateral_owner)
+        ]
+        future_seconds = 24 * 60 * 60
+        future_time = datetime.datetime.now(tz=datetime.UTC) + datetime.timedelta(
+            seconds=future_seconds
+        )
+        try:
+            cluster.g_query.get_slot_number(future_time)
+        except clusterlib.CLIError as exc:
+            if "PastHorizon" not in str(exc):
+                raise
+        else:
+            pytest.skip("The node can already translate a timestamp a day ahead")
+        distant_slot = cluster.g_query.get_slot_no() + int(future_seconds / cluster.slot_length)
+        spend = clusterlib.ScriptTxIn(
+            txins=[locked],
+            script_file=script,
+            inline_datum_present=True,
+            redeemer_value="0",
+            execution_units=(1_000_000, 10_000),
+        )
+        in_child = spender_level == "child"
+        unlocked = clusterlib.TxOut(address=recipient.address, amount=locked.amount)
+        for variant, end in (("beyond_forecast", distant_slot), ("open_ended", None)):
+            child_out = cluster.g_sub_transaction.build_raw_tx_bare(
+                out_file=f"{name}_{variant}_child.body",
+                txins=[user_in],
+                txouts=[clusterlib.TxOut(address=user.address, amount=user_in.amount)]
+                + ([unlocked] if in_child else []),
+                script_txins=[spend] if in_child else [],
+                invalid_hereafter=end if in_child else None,
+            )
+            child_file = cluster.g_sub_transaction.sign_tx(
+                sub_tx_file=child_out.out_file,
+                tx_name=f"{name}_{variant}_child",
+                signing_key_files=[user.skey_file],
+            )
+            child = sub_tx_utils.SignedChild(
+                output=child_out,
+                signed_file=child_file,
+                txid=cluster.g_sub_transaction.get_txid(signed_sub_tx_file=child_file),
+            )
+            parent = cluster.g_transaction.build_raw_tx(
+                src_address=sponsor.address,
+                tx_name=f"{name}_{variant}_parent",
+                txins=[sponsor_in],
+                txouts=[
+                    clusterlib.TxOut(address=sponsor.address, amount=sponsor_in.amount - 500_000)
+                ]
+                + ([] if in_child else [unlocked]),
+                script_txins=[] if in_child else [spend],
+                collateral_txins=[collateral],
+                invalid_hereafter=None if in_child else end,
+                sub_transaction_files=[child.signed_file],
+                fee=500_000,
+            )
+            signed = cluster.g_transaction.sign_tx(
+                tx_body_file=parent.out_file,
+                tx_name=f"{name}_{variant}_parent",
+                signing_key_files=[sponsor.skey_file, collateral_owner.skey_file],
+            )
+            if end is not None:
+                account_utils.reject_payment(
+                    cluster,
+                    parent,
+                    signed,
+                    errors=("TimeTranslationPastHorizon",),
+                    accounts=(),
+                    children=(child,),
+                )
+            else:
+                account_utils.submit_payment(cluster, parent, signed, children=(child,))
+                node_consistency.check_tx_on_all_nodes(cluster_obj=cluster, tx_raw_output=parent)
+                if db_tx := dbsync_utils.get_tx(cluster_obj=cluster, tx_raw_output=parent):
+                    assert db_tx.fee == parent.fee
 
     @allure.link(helpers.get_vcs_link())
     @markers.SKIPIF_PLUTUSV4_UNUSABLE
