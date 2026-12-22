@@ -13,6 +13,7 @@ from cardano_clusterlib import clusterlib
 from cardano_node_tests.cluster_management import cluster_management
 from cardano_node_tests.tests import addrs_common
 from cardano_node_tests.tests import common
+from cardano_node_tests.tests.tests_dijkstra import account_utils
 from cardano_node_tests.tests.tests_dijkstra import sub_tx_utils
 from cardano_node_tests.utils import clusterlib_utils
 from cardano_node_tests.utils import dbsync_utils
@@ -160,6 +161,105 @@ class TestSubTransactionValidity:
 @pytest.mark.usefixtures("require_sub_cli")
 class TestSubTransactionReplay:
     """Settle competing wrappers once and reject spent-child replays."""
+
+    @allure.link(helpers.get_vcs_link())
+    @pytest.mark.usefixtures("require_direct_deposit")
+    @pytest.mark.testnets
+    @pytest.mark.smoke
+    @pytest.mark.dbsync
+    def test_registration_and_credit_are_not_replayed(
+        self,
+        cluster: clusterlib.ClusterLib,
+        cluster_manager: cluster_management.ClusterManager,
+        request: pytest.FixtureRequest,
+    ):
+        """A new wrapper cannot repeat either a child registration or sibling credit.
+
+        Confirm a registration followed by a direct deposit, signed by
+        different participants. Retry the same children under an unused
+        sponsor. Require spent-input rejection and the exact original account
+        balance, registration deposit and child outputs.
+        """
+        name = common.get_test_id(cluster)
+        registrar, payer, sponsor, other_sponsor = addrs_common.get_payment_addrs(
+            name_template=name,
+            cluster_manager=cluster_manager,
+            cluster_obj=cluster,
+            num=4,
+            amount=8_000_000,
+            min_amount=5_000_000,
+            caching_key=helpers.get_current_line_str(),
+        )
+        stake = cluster.g_stake_address.gen_stake_addr_and_keys(name=f"{name}_stake")
+        deposit = cluster.g_query.get_address_deposit()
+        cert = cluster.g_stake_address.gen_stake_addr_registration_cert(
+            addr_name=name, stake_vkey_file=stake.vkey_file, deposit_amt=deposit
+        )
+        credit = 250_000
+
+        def _cleanup() -> None:
+            info = cluster.g_query.get_stake_addr_info(stake.address)
+            if not info:
+                return
+            final_cert = cluster.g_stake_address.gen_stake_addr_deregistration_cert(
+                addr_name=f"{name}_cleanup",
+                stake_vkey_file=stake.vkey_file,
+                deposit_amt=info.registration_deposit,
+            )
+            parent, signed = account_utils.build_payment(
+                cluster,
+                name=f"{name}_cleanup",
+                payer=sponsor,
+                txin=cluster.g_query.get_utxo_with_highest_amount(sponsor.address),
+                withdrawals={stake.address: info.reward_account_balance},
+                certificates=(final_cert,),
+                protocol_deposit=-info.registration_deposit,
+                signing_keys=(stake.skey_file,),
+            )
+            account_utils.submit_payment(cluster, parent, signed)
+
+        request.addfinalizer(_cleanup)
+        registrar_in, payer_in, sponsor_in, other_in = [
+            cluster.g_query.get_utxo_with_highest_amount(a.address)
+            for a in (registrar, payer, sponsor, other_sponsor)
+        ]
+        registration = account_utils.build_child_payment(
+            cluster,
+            name=f"{name}_registration",
+            payer=registrar,
+            txin=registrar_in,
+            certificates=(cert,),
+            protocol_deposit=deposit,
+            signing_keys=(stake.skey_file,),
+        )
+        payment = account_utils.build_child_payment(
+            cluster,
+            name=f"{name}_credit",
+            payer=payer,
+            txin=payer_in,
+            deposits={stake.address: credit},
+        )
+        children = (registration, payment)
+        parent, signed = account_utils.build_payment(
+            cluster, name=f"{name}_original", payer=sponsor, txin=sponsor_in, children=children
+        )
+        account_utils.submit_payment(cluster, parent, signed, children=children)
+        original = cluster.g_query.get_stake_addr_info(stake.address)
+        assert original.reward_account_balance == credit
+        assert original.registration_deposit == deposit
+
+        replay, replay_signed = account_utils.build_payment(
+            cluster, name=f"{name}_replay", payer=other_sponsor, txin=other_in, children=children
+        )
+        account_utils.reject_payment(
+            cluster, replay, replay_signed, errors=("BadInputsUTxO",), accounts=(stake.address,)
+        )
+        assert cluster.g_query.get_stake_addr_info(stake.address) == original
+        assert cluster.g_query.get_utxo(utxo=[other_in]) == [other_in]
+        for child in children:
+            sub_tx_utils.check_child_outputs(cluster=cluster, child=child)
+        node_consistency.check_tx_on_all_nodes(cluster_obj=cluster, tx_raw_output=parent)
+        dbsync_utils.check_tx(cluster_obj=cluster, tx_raw_output=parent)
 
     @pytest.fixture
     def replay_addrs(
