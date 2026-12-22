@@ -369,6 +369,51 @@ class TestAccountWithdrawals:
     @pytest.mark.testnets
     @pytest.mark.smoke
     @pytest.mark.dbsync
+    def test_deregistration_requires_empty_account(
+        self,
+        cluster: clusterlib.ClusterLib,
+        payer: clusterlib.AddressRecord,
+        funded_account: clusterlib.AddressRecord,
+    ):
+        """Reject a residual balance, then withdraw it all and refund the registration deposit."""
+        name = common.get_test_id(cluster)
+        address = funded_account.address
+        deposit = cluster.g_query.get_stake_addr_info(address).registration_deposit
+        cert = cluster.g_stake_address.gen_stake_addr_deregistration_cert(
+            addr_name=name, stake_vkey_file=funded_account.vkey_file, deposit_amt=deposit
+        )
+        txin = cluster.g_query.get_utxo_with_highest_amount(payer.address)
+        for remaining in (1, 0):
+            output, signed = account_utils.build_payment(
+                cluster,
+                name=f"{name}_remaining_{remaining}",
+                payer=payer,
+                txin=txin,
+                certificates=(cert,),
+                protocol_deposit=-deposit,
+                withdrawals={address: ACCOUNT_BALANCE - remaining},
+                signing_keys=(funded_account.skey_file,),
+            )
+            if remaining:
+                account_utils.reject_payment(
+                    cluster,
+                    output,
+                    signed,
+                    errors=(
+                        "StakeKeyHasNonZeroAccountBalanceDELEG",
+                        "StakeKeyNonZeroAccountBalanceDELEG",
+                    ),
+                    accounts=(address,),
+                )
+            else:
+                account_utils.submit_payment(cluster, output, signed)
+                assert not cluster.g_query.get_stake_addr_info(address)
+                dbsync_utils.check_tx(cluster_obj=cluster, tx_raw_output=output)
+
+    @allure.link(helpers.get_vcs_link())
+    @pytest.mark.testnets
+    @pytest.mark.smoke
+    @pytest.mark.dbsync
     @pytest.mark.parametrize("reverse", (False, True), ids=("forward", "reverse"))
     @pytest.mark.parametrize("excess", (0, 1), ids=("exact", "excess"))
     def test_independent_partial_withdrawals(
