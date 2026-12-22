@@ -2,6 +2,7 @@
 
 import dataclasses
 import json
+import math
 import pathlib as pl
 import typing as tp
 
@@ -85,22 +86,29 @@ class TestSubTransactionScriptSupply:
     @pytest.mark.testnets
     @pytest.mark.smoke
     @pytest.mark.dbsync
+    @pytest.mark.parametrize("timelock", ("after", "before"))
     def test_shared_native_timelock_uses_child_interval(
         self,
         cluster: clusterlib.ClusterLib,
         payment_addrs: list[clusterlib.AddressRecord],
+        timelock: str,
     ):
         """Evaluate a shared native timelock against the spending child's interval.
 
         Supply the script only through a pre-existing parent reference input.
-        Reject a child whose lower bound is one slot before the script's start,
-        even if the parent's lower bound satisfies the script. Swap the bounds
-        and confirm the batch. Both bounds are in the past at submission, so
-        ordinary transaction expiry or future validity cannot explain rejection.
+        Reject a child whose declared bound extends one slot beyond the script's
+        interval, even if the parent's bound satisfies it. Swap the bounds and
+        confirm the batch. Both intervals admit the submission slot in every
+        case, isolating script validation from ordinary transaction validity.
         """
         temp_template = common.get_test_id(cluster)
         owner, sponsor, _, recipient, _ = payment_addrs
-        lock_slot = max(2, cluster.g_query.get_slot_no())
+        is_start = timelock == "after"
+        tip_slot = cluster.g_query.get_slot_no()
+        lock_slot = (
+            max(2, tip_slot) if is_start else tip_slot + math.ceil(120 / cluster.slot_length)
+        )
+        outside_slot = lock_slot - 1 if is_start else lock_slot + 1
         key_hash = cluster.g_address.get_payment_vkey_hash(payment_vkey_file=owner.vkey_file)
         script_file = pl.Path(f"{temp_template}_timelock.script")
         script_file.write_text(
@@ -109,7 +117,7 @@ class TestSubTransactionScriptSupply:
                     "type": "all",
                     "scripts": [
                         {"type": "sig", "keyHash": key_hash},
-                        {"type": "after", "slot": lock_slot},
+                        {"type": timelock, "slot": lock_slot},
                     ],
                 }
             ),
@@ -144,16 +152,15 @@ class TestSubTransactionScriptSupply:
         script_inputs = clusterlib.filter_utxos(funded, address=script_address)
         reference_inputs = [u for u in funded if u.reference_script]
         assert len(script_inputs) == len(reference_inputs) == 1
-        assert cluster.g_query.get_slot_no() >= lock_slot
         sponsor_inputs = cluster.g_query.get_utxo(address=sponsor.address)
         sponsor_lovelace = clusterlib.calculate_utxos_balance(sponsor_inputs)
         inputs = [*script_inputs, *reference_inputs, *sponsor_inputs]
         before = cluster.g_query.get_utxo(utxo=inputs)
 
         # Build with no child script witness or reference; only the parent names the source.
-        for scenario, child_start, parent_start in (
-            ("parent_satisfies", lock_slot - 1, lock_slot),
-            ("child_satisfies", lock_slot, lock_slot - 1),
+        for scenario, child_bound, parent_bound in (
+            ("parent_satisfies", outside_slot, lock_slot),
+            ("child_satisfies", lock_slot, outside_slot),
         ):
             name = f"{temp_template}_{scenario}"
             child = sub_tx_utils.build_child(
@@ -162,7 +169,8 @@ class TestSubTransactionScriptSupply:
                 txins=script_inputs,
                 txouts=[clusterlib.TxOut(address=recipient.address, amount=payment_lovelace)],
                 signing_keys=[owner.skey_file],
-                invalid_before=child_start,
+                invalid_before=child_bound if is_start else None,
+                invalid_hereafter=None if is_start else child_bound,
             )
             parent_outputs = [
                 clusterlib.TxOut(address=sponsor.address, amount=sponsor_lovelace - fee_lovelace)
@@ -176,8 +184,11 @@ class TestSubTransactionScriptSupply:
                 children=[child],
                 fee_lovelace=fee_lovelace,
                 reference_inputs=reference_inputs,
-                invalid_before=parent_start,
+                invalid_before=parent_bound if is_start else None,
+                invalid_hereafter=None if is_start else parent_bound,
             )
+            submission_slot = cluster.g_query.get_slot_no()
+            assert (submission_slot >= lock_slot) == is_start
             if scenario == "parent_satisfies":
                 with pytest.raises(clusterlib.CLIError) as excinfo:
                     cluster.g_transaction.submit_tx_bare(tx_file=signed)
