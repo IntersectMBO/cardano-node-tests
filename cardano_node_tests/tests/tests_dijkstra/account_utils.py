@@ -26,6 +26,30 @@ def get_payment_input(
     return max(cluster.g_query.get_utxo(address=payer.address), key=lambda utxo: utxo.amount)
 
 
+def _script_withdrawal_args(
+    cluster: clusterlib.ClusterLib, withdrawal: clusterlib.ScriptWithdrawal
+) -> list[str]:
+    args = [
+        "--withdrawal",
+        f"{withdrawal.txout.address}+{withdrawal.txout.amount}",
+        "--withdrawal-script-file",
+        str(withdrawal.script_file),
+    ]
+    if withdrawal.redeemer_value:
+        cluster.create_pparams_file()
+        args.extend(
+            [
+                "--withdrawal-redeemer-value",
+                withdrawal.redeemer_value,
+                "--withdrawal-execution-units",
+                str(withdrawal.execution_units),
+                "--protocol-params-file",
+                str(cluster.pparams_file),
+            ]
+        )
+    return args
+
+
 def build_payment(
     cluster: clusterlib.ClusterLib,
     *,
@@ -40,13 +64,22 @@ def build_payment(
     starting_intervals: dict[str, str] | None = None,
     certificates: tuple[pl.Path, ...] = (),
     protocol_deposit: int = 0,
+    script_withdrawal: clusterlib.ScriptWithdrawal | None = None,
+    collateral: list[clusterlib.UTXOData] | None = None,
 ) -> tuple[clusterlib.TxRawOutput, pl.Path]:
     """Build and sign a payment with an exact change output and account credits."""
     deposits = deposits or {}
     withdrawals = withdrawals or {}
+    collateral = collateral or (list(script_withdrawal.collaterals) if script_withdrawal else [])
     fee = 500_000
+    script_amount = script_withdrawal.txout.amount if script_withdrawal else 0
     change = (
-        txin.amount - fee - sum(deposits.values()) + sum(withdrawals.values()) - protocol_deposit
+        txin.amount
+        - fee
+        - sum(deposits.values())
+        + sum(withdrawals.values())
+        + script_amount
+        - protocol_deposit
     )
     body = pl.Path(f"{name}.body")
     tx_files = clusterlib.TxFiles(
@@ -76,6 +109,10 @@ def build_payment(
         args.extend(["--starting-account-balance-interval", f"{address}{interval}"])
     for certificate in certificates:
         args.extend(["--certificate-file", str(certificate)])
+    if script_withdrawal:
+        args.extend(_script_withdrawal_args(cluster, script_withdrawal))
+    for txout in collateral:
+        args.extend(["--tx-in-collateral", f"{txout.utxo_hash}#{txout.utxo_ix}"])
 
     # The CLI exposes the account fields before clusterlib's top-level builder does.
     cluster.cli(args)
@@ -91,7 +128,12 @@ def build_payment(
         fee=fee,
         build_args=args,
         era=cluster.era_in_use,
-        withdrawals=[clusterlib.TxOut(address=a, amount=n) for a, n in withdrawals.items()],
+        withdrawals=[
+            *(clusterlib.TxOut(address=a, amount=n) for a, n in withdrawals.items()),
+            *([script_withdrawal.txout] if script_withdrawal else []),
+        ],
+        script_withdrawals=[script_withdrawal] if script_withdrawal else (),
+        collateral_txins=collateral,
         signed_sub_tx_files=[child.signed_file for child in children],
     )
     return output, signed
@@ -166,6 +208,8 @@ def submit_payment(
     """Confirm a payment and check the consumed input and exact change."""
     cluster.g_transaction.submit_tx(tx_file=signed, txins=output.txins)
     assert not cluster.g_query.get_utxo(utxo=output.txins)
+    if output.collateral_txins:
+        assert cluster.g_query.get_utxo(utxo=output.collateral_txins) == output.collateral_txins
     assert [(u.address, u.amount) for u in cluster.g_query.get_utxo(tx_raw_output=output)] == [
         (o.address, o.amount) for o in output.txouts
     ]

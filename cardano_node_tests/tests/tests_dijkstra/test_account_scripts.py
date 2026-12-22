@@ -11,6 +11,7 @@ from cardano_clusterlib import clusterlib
 from cardano_node_tests.cluster_management import cluster_management
 from cardano_node_tests.tests import addrs_common
 from cardano_node_tests.tests import common
+from cardano_node_tests.tests import markers
 from cardano_node_tests.tests import plutus_common
 from cardano_node_tests.tests.tests_dijkstra import account_utils
 from cardano_node_tests.utils import helpers
@@ -163,3 +164,41 @@ class TestScriptAccountDeposits:
             amount=1,
         )
         assert account_utils.balance(account.cluster, account.address) == 1
+
+
+class TestScriptAccountWithdrawals:
+    """Check account withdrawals against native and Plutus credentials."""
+
+    @allure.link(helpers.get_vcs_link())
+    @pytest.mark.testnets
+    @pytest.mark.smoke
+    @pytest.mark.parametrize(
+        "script_version",
+        (
+            "native",
+            pytest.param("v4", marks=(pytest.mark.plutus, markers.SKIPIF_PLUTUSV4_UNUSABLE)),
+        ),
+    )
+    def test_partial_script_withdrawal(self, script_account: ScriptAccount):
+        """Authorize a non-draining withdrawal using a native or V4 stake script."""
+        account = script_account
+        cluster = account.cluster
+        temp_template = common.get_test_id(cluster)
+        account_utils.deposit_to_account(
+            cluster,
+            account.payer,
+            name=f"{temp_template}_seed",
+            address=account.address,
+            amount=100,
+        )
+
+        output, signed = account_utils.build_payment(
+            cluster,
+            name=f"{temp_template}_withdraw",
+            payer=account.payer,
+            txin=account_utils.get_payment_input(cluster, account.payer),
+            script_withdrawal=account.withdrawal(40),
+            signing_keys=account.signing_keys,
+        )
+        account_utils.submit_payment(cluster, output, signed)
+        assert account_utils.balance(cluster, account.address) == 60
