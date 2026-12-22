@@ -369,6 +369,57 @@ class TestAccountWithdrawals:
     @pytest.mark.testnets
     @pytest.mark.smoke
     @pytest.mark.dbsync
+    @pytest.mark.parametrize("reverse", (False, True), ids=("forward", "reverse"))
+    @pytest.mark.parametrize("excess", (0, 1), ids=("exact", "excess"))
+    def test_independent_partial_withdrawals(
+        self,
+        cluster: clusterlib.ClusterLib,
+        child_payers: list[clusterlib.AddressRecord],
+        funded_account: clusterlib.AddressRecord,
+        reverse: bool,
+        excess: int,
+    ):
+        """Check two pre-signed withdrawals against the available balance in either order."""
+        name = common.get_test_id(cluster)
+        address = funded_account.address
+        payments = []
+        for i, (payer, amount) in enumerate(zip(child_payers, (400_000, 600_000 + excess))):
+            output, signed = account_utils.build_payment(
+                cluster,
+                name=f"{name}_{i}",
+                payer=payer,
+                txin=cluster.g_query.get_utxo_with_highest_amount(payer.address),
+                withdrawals={address: amount},
+                signing_keys=(funded_account.skey_file,),
+            )
+            payments.append((output, signed, amount))
+        if reverse:
+            payments.reverse()
+
+        first, second = payments
+        account_utils.submit_payment(cluster, first[0], first[1])
+        remaining = ACCOUNT_BALANCE - first[2]
+        assert account_utils.balance(cluster, address) == remaining
+        dbsync_utils.check_tx(cluster_obj=cluster, tx_raw_output=first[0])
+
+        if excess:
+            account_utils.reject_payment(
+                cluster,
+                second[0],
+                second[1],
+                errors=("WithdrawalAmountsExceedingOriginalBalance",),
+                accounts=(address,),
+            )
+        else:
+            account_utils.submit_payment(cluster, second[0], second[1])
+            remaining -= second[2]
+            dbsync_utils.check_tx(cluster_obj=cluster, tx_raw_output=second[0])
+        assert account_utils.balance(cluster, address) == remaining
+
+    @allure.link(helpers.get_vcs_link())
+    @pytest.mark.testnets
+    @pytest.mark.smoke
+    @pytest.mark.dbsync
     def test_signed_full_withdrawal_survives_deposit(
         self,
         cluster: clusterlib.ClusterLib,
