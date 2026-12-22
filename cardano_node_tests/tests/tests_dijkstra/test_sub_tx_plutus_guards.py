@@ -1,0 +1,655 @@
+"""Plutus V4 guard policies and script contexts in nested transactions."""
+
+import json
+import pathlib as pl
+import typing as tp
+
+import allure
+import cbor2
+import pytest
+import pytest_subtests
+from cardano_clusterlib import clusterlib
+
+from cardano_node_tests.cluster_management import cluster_management
+from cardano_node_tests.tests import addrs_common
+from cardano_node_tests.tests import common
+from cardano_node_tests.tests import markers
+from cardano_node_tests.tests import plutus_common
+from cardano_node_tests.tests.tests_dijkstra import sub_tx_utils
+from cardano_node_tests.utils import clusterlib_utils
+from cardano_node_tests.utils import dbsync_utils
+from cardano_node_tests.utils import helpers
+from cardano_node_tests.utils import node_consistency
+
+# These fixtures and their Plutus Data layouts come from PlutusScripts/Guard
+# in plutus-scripts-e2e. All four envelopes use Plutus Core 1.1.0.
+SETTLEMENT_GUARD = plutus_common.SCRIPTS_V4_DIR / "settlementGuardScript_V4_110.plutus"
+CONTEXT_SCRIPT = plutus_common.SCRIPTS_V4_DIR / "checkContextScript_V4_110.plutus"
+REDEEMER_GUARD = plutus_common.SCRIPTS_V4_DIR / "guardRedeemerScript_V4_110.plutus"
+GUARDED_SPEND = plutus_common.SCRIPTS_V4_DIR / "requireGuardSpendScript_V4_110.plutus"
+
+EXECUTION_UNITS = (200_000_000, 700_000)
+FEE = 700_000
+
+pytestmark = [markers.SKIPIF_PLUTUSV4_UNUSABLE, pytest.mark.plutus]
+
+
+@pytest.fixture
+def cluster_plutus(cluster_manager: cluster_management.ClusterManager) -> clusterlib.ClusterLib:
+    """Use a cluster with raw parent guard construction and stable Plutus parameters."""
+    if not clusterlib_utils.cli_has("dijkstra transaction build-raw --guard-script-file"):
+        pytest.skip("The Dijkstra CLI does not support Plutus guards in parent transactions")
+    return cluster_manager.get(use_resources=[cluster_management.Resources.PLUTUS])
+
+
+@pytest.fixture
+def participants(
+    cluster_manager: cluster_management.ClusterManager, cluster_plutus: clusterlib.ClusterLib
+) -> list[clusterlib.AddressRecord]:
+    """Cache two child owners, two assemblers, a collateral owner and a recipient."""
+    return addrs_common.get_payment_addrs(
+        name_template=common.get_test_id(cluster_plutus),
+        cluster_manager=cluster_manager,
+        cluster_obj=cluster_plutus,
+        num=6,
+        fund_idx=list(range(6)),
+        amount=20_000_000,
+        min_amount=10_000_000,
+        caching_key=helpers.get_current_line_str(),
+    )
+
+
+def _constr(index: int, *fields: tp.Any) -> cbor2.CBORTag:
+    """Encode the small Plutus Data constructors used by the guard fixtures."""
+    tag = 121 + index if index < 7 else 1280 + index - 7
+    return cbor2.CBORTag(tag, tuple(fields))
+
+
+def _input_ref(utxo: clusterlib.UTXOData) -> tuple[bytes, int]:
+    """Encode a Plutus V4 output reference."""
+    return bytes.fromhex(utxo.utxo_hash), utxo.utxo_ix
+
+
+def _cli_ref(utxo: clusterlib.UTXOData) -> str:
+    return f"{utxo.utxo_hash}#{utxo.utxo_ix}"
+
+
+def _key_address(
+    cluster: clusterlib.ClusterLib, owner: clusterlib.AddressRecord
+) -> list[cbor2.CBORTag]:
+    """Encode the full V4 address for a payment-only key address."""
+    key_hash = cluster.g_address.get_payment_vkey_hash(payment_vkey_file=owner.vkey_file)
+    return [_constr(0, bytes.fromhex(key_hash)), _constr(1)]
+
+
+def _ada_output(address: list[cbor2.CBORTag], amount: int) -> list[tp.Any]:
+    """Encode an ADA-only V4 output with no datum or reference script."""
+    return [address, {b"": {b"": amount}}, _constr(0), _constr(1)]
+
+
+def _build_child(
+    cluster: clusterlib.ClusterLib,
+    name: str,
+    owner: clusterlib.AddressRecord,
+    txin: clusterlib.UTXOData,
+    txouts: list[clusterlib.TxOut],
+    *,
+    guards: tuple[clusterlib.TxGuard, ...] = (),
+    requirement: clusterlib.RequiredTopLevelGuard | None = None,
+    script_txins: tuple[clusterlib.ScriptTxIn, ...] = (),
+    reference_inputs: tuple[clusterlib.UTXOData, ...] = (),
+) -> sub_tx_utils.SignedChild:
+    """Build and independently sign a child with optional local and enclosing guards."""
+    output = cluster.g_sub_transaction.build_raw_tx_bare(
+        out_file=f"{name}.body",
+        txins=[txin],
+        txouts=txouts,
+        guards=list(guards),
+        top_level_guards=[requirement] if requirement else [],
+        script_txins=list(script_txins),
+        readonly_reference_txins=list(reference_inputs),
+    )
+    signed = cluster.g_sub_transaction.sign_tx(
+        sub_tx_file=output.out_file, tx_name=name, signing_key_files=[owner.skey_file]
+    )
+    return sub_tx_utils.SignedChild(
+        output=output,
+        signed_file=signed,
+        txid=cluster.g_sub_transaction.get_txid(signed_sub_tx_file=signed),
+    )
+
+
+def _build_parent(
+    cluster: clusterlib.ClusterLib,
+    name: str,
+    sponsor: clusterlib.AddressRecord,
+    sponsor_input: clusterlib.UTXOData,
+    collateral_owner: clusterlib.AddressRecord,
+    collateral: clusterlib.UTXOData,
+    children: list[sub_tx_utils.SignedChild],
+    *,
+    guard_script: pl.Path,
+    redeemer: tp.Any,
+) -> tuple[clusterlib.TxRawOutput, pl.Path]:
+    """Assemble via the CLI guard interface and sign with the sponsor and collateral keys."""
+    body = pl.Path(f"{name}.body")
+    redeemer_file = pl.Path(f"{name}_guard.cbor")
+    redeemer_file.write_bytes(cbor2.dumps(redeemer))
+    change = clusterlib.TxOut(address=sponsor.address, amount=sponsor_input.amount - FEE)
+    tx_files = clusterlib.TxFiles(signing_key_files=[sponsor.skey_file, collateral_owner.skey_file])
+    cluster.create_pparams_file()
+    # The CLI supports parent guards before clusterlib's transaction builder does.
+    args = [
+        "transaction",
+        "build-raw",
+        "--tx-in",
+        _cli_ref(sponsor_input),
+        "--tx-in-collateral",
+        _cli_ref(collateral),
+        "--tx-out",
+        f"{change.address}+{change.amount}",
+        "--fee",
+        str(FEE),
+        "--guard-script-file",
+        str(guard_script),
+        "--guard-redeemer-cbor-file",
+        str(redeemer_file),
+        "--guard-execution-units",
+        str(EXECUTION_UNITS),
+        "--protocol-params-file",
+        str(cluster.pparams_file),
+        "--out-file",
+        str(body),
+    ]
+    for child in children:
+        args.extend(["--signed-sub-tx-file", str(child.signed_file)])
+    cluster.cli(args)
+    signed = cluster.g_transaction.sign_tx(
+        tx_body_file=body, tx_name=name, signing_key_files=tx_files.signing_key_files
+    )
+    output = clusterlib.TxRawOutput(
+        txins=[sponsor_input],
+        txouts=[change],
+        txouts_count=1,
+        tx_files=tx_files,
+        out_file=body,
+        fee=FEE,
+        build_args=args,
+        era=cluster.era_in_use,
+        collateral_txins=[collateral],
+        signed_sub_tx_files=[child.signed_file for child in children],
+    )
+    parent_cbor = json.loads(signed.read_text(encoding="utf-8"))["cborHex"]
+    for child in children:
+        assert json.loads(child.signed_file.read_text(encoding="utf-8"))["cborHex"] in parent_cbor
+    return output, signed
+
+
+def _check_rejected(
+    cluster: clusterlib.ClusterLib,
+    parent: clusterlib.TxRawOutput,
+    signed: pl.Path,
+    children: list[sub_tx_utils.SignedChild],
+    unspent: list[clusterlib.UTXOData],
+    *,
+    script_info: str,
+) -> None:
+    """Require the script's phase-2 failure and no attributable UTxO effects."""
+    with pytest.raises(clusterlib.CLIError) as excinfo:
+        cluster.g_transaction.submit_tx_bare(tx_file=signed)
+    error = str(excinfo.value)
+    # Node 11.3.0 reports the explicit script failure and purpose, but omits traceError logs.
+    with common.allow_unstable_error_messages():
+        assert "ValidationTagMismatch" in error and "Caused by: error" in error, error
+        assert f"ScriptInfo: {script_info}" in error, error
+
+    assert sorted(cluster.g_query.get_utxo(utxo=unspent)) == sorted(unspent)
+    assert not cluster.g_query.get_utxo(tx_raw_output=parent)
+    assert not cluster.g_query.get_utxo(
+        txin=[f"{child.txid}#{ix}" for child in children for ix in range(child.output.txouts_count)]
+    )
+
+
+def _check_confirmed(
+    cluster: clusterlib.ClusterLib,
+    parent: clusterlib.TxRawOutput,
+    signed: pl.Path,
+    children: list[sub_tx_utils.SignedChild],
+    *,
+    spent: list[clusterlib.UTXOData],
+    unspent: list[clusterlib.UTXOData],
+) -> None:
+    """Confirm exact originating outputs and ensure unused inputs and collateral remain."""
+    cluster.g_transaction.submit_tx(tx_file=signed, txins=parent.txins)
+    assert not cluster.g_query.get_utxo(utxo=[*parent.txins, *spent])
+    assert sorted(cluster.g_query.get_utxo(utxo=unspent)) == sorted(unspent)
+    for child in children:
+        sub_tx_utils.check_child_outputs(cluster=cluster, child=child)
+    assert [
+        (u.address, u.amount, u.coin) for u in cluster.g_query.get_utxo(tx_raw_output=parent)
+    ] == [(o.address, o.amount, o.coin) for o in parent.txouts]
+    node_consistency.check_tx_on_all_nodes(cluster_obj=cluster, tx_raw_output=parent)
+    if db_tx := dbsync_utils.get_tx(cluster_obj=cluster, tx_raw_output=parent):
+        assert db_tx.fee == parent.fee
+        assert [(u.address, u.amount, u.coin) for u in db_tx.txouts] == [
+            (o.address, o.amount, o.coin) for o in parent.txouts
+        ]
+
+
+@pytest.mark.usefixtures("require_sub_cli")
+class TestPlutusSubTransactionGuards:
+    """Exercise signed settlement terms and transaction-local V4 guards."""
+
+    @allure.link(helpers.get_vcs_link())
+    @pytest.mark.testnets
+    @pytest.mark.smoke
+    @pytest.mark.dbsync
+    def test_signed_settlement_terms(
+        self,
+        cluster_plutus: clusterlib.ClusterLib,
+        participants: list[clusterlib.AddressRecord],
+        subtests: pytest_subtests.SubTests,
+    ):
+        """Enforce the signed counterparty, payout and permitted inputs at settlement.
+
+        Prepare a signed child once and reuse it in balanced batches. Reject a
+        different counterparty input, a redirected payout and an extra funded
+        contribution. A second assembler can then settle the permitted batch.
+        """
+        cluster = cluster_plutus
+        name = common.get_test_id(cluster)
+        offerer, counterparty, assembler, other_assembler, collateral_owner, recipient = (
+            participants
+        )
+        offer_in, counterparty_in, assembler_in, other_in, collateral, extra_in = [
+            cluster.g_query.get_utxo_with_highest_amount(owner.address) for owner in participants
+        ]
+        payout = 2_000_000
+
+        # The offerer signs the exact payout, the counterparty's original input,
+        # and both eligible assemblers' fee inputs.
+        terms = pl.Path(f"{name}_terms.cbor")
+        terms.write_bytes(
+            cbor2.dumps(
+                _constr(
+                    0,
+                    2,
+                    [_input_ref(counterparty_in)],
+                    [_input_ref(u) for u in (offer_in, counterparty_in, assembler_in, other_in)],
+                    [_constr(0, _key_address(cluster, recipient), b"", b"", payout)],
+                )
+            )
+        )
+        offer = _build_child(
+            cluster,
+            f"{name}_offer",
+            offerer,
+            offer_in,
+            [clusterlib.TxOut(address=offerer.address, amount=offer_in.amount)],
+            requirement=clusterlib.RequiredTopLevelGuard(
+                script_file=SETTLEMENT_GUARD, datum_cbor_file=terms
+            ),
+        )
+        offer_bytes = offer.signed_file.read_bytes()
+        counter = _build_child(
+            cluster,
+            f"{name}_counter",
+            counterparty,
+            counterparty_in,
+            [
+                clusterlib.TxOut(address=recipient.address, amount=payout),
+                clusterlib.TxOut(
+                    address=counterparty.address, amount=counterparty_in.amount - payout
+                ),
+            ],
+        )
+        replacement = _build_child(
+            cluster,
+            f"{name}_replacement",
+            other_assembler,
+            other_in,
+            [
+                clusterlib.TxOut(address=recipient.address, amount=payout),
+                clusterlib.TxOut(address=other_assembler.address, amount=other_in.amount - payout),
+            ],
+        )
+        redirected = _build_child(
+            cluster,
+            f"{name}_redirected",
+            counterparty,
+            counterparty_in,
+            [
+                clusterlib.TxOut(address=assembler.address, amount=payout),
+                clusterlib.TxOut(
+                    address=counterparty.address, amount=counterparty_in.amount - payout
+                ),
+            ],
+        )
+        # This contribution is independently funded and does not change the required payout.
+        extra = _build_child(
+            cluster,
+            f"{name}_extra",
+            recipient,
+            extra_in,
+            [clusterlib.TxOut(address=other_assembler.address, amount=extra_in.amount)],
+        )
+        unspent = [offer_in, counterparty_in, assembler_in, other_in, collateral, extra_in]
+
+        # Each candidate has exact balance and valid signatures; only the terms differ.
+        for variant, children in (
+            ("replacement", [offer, replacement]),
+            ("redirected", [offer, redirected]),
+            ("extra", [offer, counter, extra]),
+        ):
+            with subtests.test(variant=variant):
+                parent, signed = _build_parent(
+                    cluster,
+                    f"{name}_{variant}_parent",
+                    assembler,
+                    assembler_in,
+                    collateral_owner,
+                    collateral,
+                    children,
+                    guard_script=SETTLEMENT_GUARD,
+                    redeemer=_constr(0),
+                )
+                _check_rejected(
+                    cluster, parent, signed, children, unspent, script_info="GuardingScript 0 (Just"
+                )
+
+        children = [offer, counter]
+        parent, signed = _build_parent(
+            cluster,
+            f"{name}_settlement",
+            other_assembler,
+            other_in,
+            collateral_owner,
+            collateral,
+            children,
+            guard_script=SETTLEMENT_GUARD,
+            redeemer=_constr(0),
+        )
+        _check_confirmed(
+            cluster,
+            parent,
+            signed,
+            children,
+            spent=[offer_in, counterparty_in],
+            unspent=[assembler_in, collateral, extra_in],
+        )
+        assert offer.signed_file.read_bytes() == offer_bytes
+
+    @allure.link(helpers.get_vcs_link())
+    @pytest.mark.testnets
+    @pytest.mark.smoke
+    @pytest.mark.dbsync
+    def test_spending_requires_local_guard(
+        self,
+        cluster_plutus: clusterlib.ClusterLib,
+        participants: list[clusterlib.AddressRecord],
+        subtests: pytest_subtests.SubTests,
+    ):
+        """Check that the spending and guarding scripts enforce their separate conditions.
+
+        Lock an output with the required guard hash. Reject spending with the
+        guard only in the parent and with the wrong child guard redeemer.
+        Settle with independent, correct guard executions at both levels.
+        """
+        cluster = cluster_plutus
+        name = common.get_test_id(cluster)
+        owner, _, sponsor, _, collateral_owner, recipient = participants
+        script_address = cluster.g_address.gen_payment_addr(
+            addr_name=f"{name}_script", payment_script_file=GUARDED_SPEND
+        )
+        guard_hash = cluster.g_transaction.get_policyid(script_file=REDEEMER_GUARD)
+        datum = pl.Path(f"{name}_guard_hash.cbor")
+        datum.write_bytes(cbor2.dumps(bytes.fromhex(guard_hash)))
+        funding = cluster.g_transaction.send_tx(
+            src_address=owner.address,
+            tx_name=f"{name}_lock",
+            tx_files=clusterlib.TxFiles(signing_key_files=[owner.skey_file]),
+            txouts=[
+                clusterlib.TxOut(
+                    address=script_address, amount=3_000_000, inline_datum_cbor_file=datum
+                )
+            ],
+        )
+        (locked,) = clusterlib.filter_utxos(
+            cluster.g_query.get_utxo(tx_raw_output=funding), address=script_address
+        )
+        owner_in, sponsor_in, collateral = [
+            cluster.g_query.get_utxo_with_highest_amount(a.address)
+            for a in (owner, sponsor, collateral_owner)
+        ]
+        outputs = [
+            clusterlib.TxOut(address=owner.address, amount=owner_in.amount),
+            clusterlib.TxOut(address=recipient.address, amount=locked.amount),
+        ]
+        spend = clusterlib.ScriptTxIn(
+            txins=[locked],
+            script_file=GUARDED_SPEND,
+            inline_datum_present=True,
+            redeemer_value="0",
+            execution_units=EXECUTION_UNITS,
+        )
+
+        for variant, redeemer, script_info in (
+            ("parent_only", None, "SpendingScript"),
+            ("wrong_redeemer", 43, "GuardingScript 0 Nothing"),
+            ("both_levels", 42, ""),
+        ):
+            with subtests.test(variant=variant):
+                guards = (
+                    (
+                        clusterlib.TxGuard(
+                            script_file=REDEEMER_GUARD,
+                            redeemer_value=str(redeemer),
+                            execution_units=EXECUTION_UNITS,
+                        ),
+                    )
+                    if redeemer is not None
+                    else ()
+                )
+                child = _build_child(
+                    cluster,
+                    f"{name}_{variant}_child",
+                    owner,
+                    owner_in,
+                    outputs,
+                    guards=guards,
+                    script_txins=(spend,),
+                )
+                parent, signed = _build_parent(
+                    cluster,
+                    f"{name}_{variant}_parent",
+                    sponsor,
+                    sponsor_in,
+                    collateral_owner,
+                    collateral,
+                    [child],
+                    guard_script=REDEEMER_GUARD,
+                    redeemer=42,
+                )
+                if script_info:
+                    _check_rejected(
+                        cluster,
+                        parent,
+                        signed,
+                        [child],
+                        [owner_in, locked, sponsor_in, collateral],
+                        script_info=script_info,
+                    )
+                else:
+                    _check_confirmed(
+                        cluster,
+                        parent,
+                        signed,
+                        [child],
+                        spent=[owner_in, locked],
+                        unspent=[collateral],
+                    )
+
+    @allure.link(helpers.get_vcs_link())
+    @pytest.mark.testnets
+    @pytest.mark.smoke
+    @pytest.mark.dbsync
+    def test_local_and_enclosing_guard_contexts(
+        self,
+        cluster_plutus: clusterlib.ClusterLib,
+        participants: list[clusterlib.AddressRecord],
+        subtests: pytest_subtests.SubTests,
+    ):
+        """Check child spending, child guarding and parent guarding with one V4 script.
+
+        Check the child's local inputs, reference inputs, outputs, inline datum
+        and index, plus the key/native guards preceding the V4 guard. The
+        parent checks ordered IDs, aggregate inputs, references and outputs,
+        and the distinct signed arguments associated with each child ID.
+        Reject swapped arguments and a moved child, then settle the unchanged
+        children through a different sponsor at their original indices.
+        """
+        cluster = cluster_plutus
+        name = common.get_test_id(cluster)
+        first, second, sponsor, other_sponsor, collateral_owner, _ = participants
+
+        # Create a unique script-controlled input. The reference stays unspent in every case.
+        script_address = cluster.g_address.gen_payment_addr(
+            addr_name=f"{name}_context", payment_script_file=CONTEXT_SCRIPT
+        )
+        funding = cluster.g_transaction.send_tx(
+            src_address=first.address,
+            tx_name=f"{name}_lock",
+            tx_files=clusterlib.TxFiles(signing_key_files=[first.skey_file]),
+            txouts=[
+                clusterlib.TxOut(address=script_address, amount=3_000_000, inline_datum_value="17")
+            ],
+        )
+        (locked,) = clusterlib.filter_utxos(
+            cluster.g_query.get_utxo(tx_raw_output=funding), address=script_address
+        )
+        first_in, second_in, sponsor_in, other_in, collateral, reference = [
+            cluster.g_query.get_utxo_with_highest_amount(owner.address) for owner in participants
+        ]
+        first_amount = first_in.amount + locked.amount
+        first_output = _ada_output(_key_address(cluster, first), first_amount)
+        second_output = _ada_output(_key_address(cluster, second), second_in.amount)
+        first_refs = sorted([_input_ref(first_in), _input_ref(locked)])
+        key_hash = cluster.g_address.get_payment_vkey_hash(payment_vkey_file=first.vkey_file)
+        native_guard = pl.Path(f"{name}_native.json")
+        native_guard.write_text(json.dumps({"type": "sig", "keyHash": key_hash}), encoding="utf-8")
+        native_hash = cluster.g_transaction.get_policyid(script_file=native_guard)
+        local_checks = [
+            _constr(0, _constr(0, 0)),  # Child index 0.
+            _constr(1, first_refs),
+            _constr(2, [_input_ref(reference)]),
+            _constr(3, [first_output]),
+            _constr(7, _constr(0, bytes.fromhex(key_hash)), _constr(1)),
+            _constr(7, _constr(1, bytes.fromhex(native_hash)), _constr(1)),
+        ]
+        spending_redeemer = pl.Path(f"{name}_spending.cbor")
+        spending_redeemer.write_bytes(
+            cbor2.dumps(_constr(0, _constr(1), [*local_checks, _constr(8, _constr(0, 17))]))
+        )
+        local_guard_redeemer = pl.Path(f"{name}_local_guard.cbor")
+        local_guard_redeemer.write_bytes(cbor2.dumps(_constr(0, _constr(6, 2), local_checks)))
+
+        first_child = _build_child(
+            cluster,
+            f"{name}_first",
+            first,
+            first_in,
+            [clusterlib.TxOut(address=first.address, amount=first_amount)],
+            reference_inputs=(reference,),
+            script_txins=(
+                clusterlib.ScriptTxIn(
+                    txins=[locked],
+                    script_file=CONTEXT_SCRIPT,
+                    inline_datum_present=True,
+                    redeemer_cbor_file=spending_redeemer,
+                    execution_units=EXECUTION_UNITS,
+                ),
+            ),
+            guards=(
+                clusterlib.TxGuard(verification_key_file=first.vkey_file),
+                clusterlib.TxGuard(script_file=native_guard),
+                clusterlib.TxGuard(
+                    script_file=CONTEXT_SCRIPT,
+                    redeemer_cbor_file=local_guard_redeemer,
+                    execution_units=EXECUTION_UNITS,
+                ),
+            ),
+            requirement=clusterlib.RequiredTopLevelGuard(
+                script_file=CONTEXT_SCRIPT, datum_value="31"
+            ),
+        )
+        second_child = _build_child(
+            cluster,
+            f"{name}_second",
+            second,
+            second_in,
+            [clusterlib.TxOut(address=second.address, amount=second_in.amount)],
+            requirement=clusterlib.RequiredTopLevelGuard(
+                script_file=CONTEXT_SCRIPT, datum_value="47"
+            ),
+        )
+        child_ids = [bytes.fromhex(child.txid) for child in (first_child, second_child)]
+
+        # Keep each child signed once. In the reordered case the parent expects the
+        # actual new order, leaving only the first child's local index expectation wrong.
+        signed_children = (first_child, second_child)
+        refs_by_child = (first_refs, [_input_ref(second_in)])
+        outputs_by_child = (first_output, second_output)
+        for variant, order, arguments, fee_payer, fee_input, script_info in (
+            ("swapped_arguments", (0, 1), (47, 31), sponsor, sponsor_in, "GuardingScript 0 (Just"),
+            ("moved_child", (1, 0), (31, 47), sponsor, sponsor_in, "SpendingScript"),
+            ("settled", (0, 1), (31, 47), other_sponsor, other_in, ""),
+        ):
+            with subtests.test(variant=variant):
+                children = [signed_children[ix] for ix in order]
+                local_input = _input_ref(fee_input)
+                local_output = _ada_output(_key_address(cluster, fee_payer), fee_input.amount - FEE)
+                batch_checks = [
+                    _constr(0, [child_ids[ix] for ix in order]),
+                    _constr(1, dict(zip(child_ids, arguments, strict=True))),
+                    _constr(2, [ref for ix in order for ref in refs_by_child[ix]] + [local_input]),
+                    _constr(3, [_input_ref(reference)]),
+                    _constr(4, [outputs_by_child[ix] for ix in order] + [local_output]),
+                ]
+                parent, signed = _build_parent(
+                    cluster,
+                    f"{name}_{variant}_parent",
+                    fee_payer,
+                    fee_input,
+                    collateral_owner,
+                    collateral,
+                    children,
+                    guard_script=CONTEXT_SCRIPT,
+                    redeemer=_constr(
+                        0,
+                        _constr(7, 0, batch_checks),
+                        [
+                            _constr(0, _constr(1)),  # No child index at the parent level.
+                            _constr(1, [local_input]),
+                            _constr(2, []),
+                            _constr(3, [local_output]),
+                        ],
+                    ),
+                )
+                if script_info:
+                    _check_rejected(
+                        cluster,
+                        parent,
+                        signed,
+                        children,
+                        [first_in, second_in, locked, reference, sponsor_in, other_in, collateral],
+                        script_info=script_info,
+                    )
+                else:
+                    _check_confirmed(
+                        cluster,
+                        parent,
+                        signed,
+                        children,
+                        spent=[first_in, second_in, locked],
+                        unspent=[sponsor_in, reference, collateral],
+                    )
