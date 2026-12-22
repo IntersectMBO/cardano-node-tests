@@ -325,12 +325,12 @@ class TestSubTransactionGovernance:
             tx_files=clusterlib.TxFiles(vote_files=[vote.vote_file]),
         )
 
-        def _votes() -> dict:
+        def _votes() -> dict[str, str]:
             record = governance_utils.lookup_proposal(
                 gov_state=cluster.g_query.get_gov_state(), action_txid=proposal_id, action_ix=0
             )
             assert record, f"Missing proposal {proposal_id}#0"
-            return record["dRepVotes"]
+            return tp.cast("dict[str, str]", record["dRepVotes"])
 
         assert not _drep_state()
         before_votes = _votes()
