@@ -253,6 +253,59 @@ class TestLegacyAccountWithdrawals:
     @allure.link(helpers.get_vcs_link())
     @pytest.mark.plutus
     @pytest.mark.testnets
+    @pytest.mark.smoke
+    @pytest.mark.parametrize("script_version", ("v1",))
+    def test_signed_zero_withdrawal_survives_deposit(
+        self, cluster_manager: cluster_management.ClusterManager, script_account: ScriptAccount
+    ):
+        """Sign at zero, credit the account independently, and execute the original withdrawal."""
+        account = script_account
+        cluster = account.cluster
+        temp_template = common.get_test_id(cluster)
+        depositor = addrs_common.get_payment_addr(
+            name_template=f"{temp_template}_depositor",
+            cluster_manager=cluster_manager,
+            cluster_obj=cluster,
+            amount=8_000_000,
+            min_amount=5_000_000,
+            caching_key=helpers.get_current_line_str(),
+        )
+        txin = account_utils.get_payment_input(cluster, account.payer)
+        good_output, good_signed = account_utils.build_payment(
+            cluster,
+            name=f"{temp_template}_good",
+            payer=account.payer,
+            txin=txin,
+            script_withdrawal=account.withdrawal(0),
+            signing_keys=account.signing_keys,
+        )
+        bad_output, bad_signed = account_utils.build_payment(
+            cluster,
+            name=f"{temp_template}_bad",
+            payer=account.payer,
+            txin=txin,
+            script_withdrawal=account.withdrawal(0, redeemer="43"),
+            signing_keys=account.signing_keys,
+        )
+        assert account_utils.balance(cluster, account.address) == 0
+        account_utils.deposit_to_account(
+            cluster, depositor, name=f"{temp_template}_credit", address=account.address, amount=1
+        )
+
+        # A wrong redeemer shows the script still runs when the requested amount is zero.
+        account_utils.reject_payment(
+            cluster,
+            bad_output,
+            bad_signed,
+            errors=("The PlutusV1 script failed",),
+            accounts=(account.address,),
+        )
+        account_utils.submit_payment(cluster, good_output, good_signed)
+        assert account_utils.balance(cluster, account.address) == 1
+
+    @allure.link(helpers.get_vcs_link())
+    @pytest.mark.plutus
+    @pytest.mark.testnets
     @pytest.mark.parametrize("script_version", LEGACY_VERSIONS)
     def test_legacy_withdrawal_amounts(self, script_account: ScriptAccount, script_version: str):
         """Accept zero or full withdrawals, and reject partial ones even for an unrelated script."""
