@@ -135,6 +135,7 @@ def _build_parent(
     guard_script: pl.Path,
     redeemer: tp.Any,
     treasury_donation: int = 0,
+    required_guard: clusterlib.RequiredTopLevelGuard | None = None,
 ) -> tuple[clusterlib.TxRawOutput, pl.Path]:
     """Assemble via the CLI guard interface and sign with the sponsor and collateral keys."""
     body = pl.Path(f"{name}.body")
@@ -173,6 +174,21 @@ def _build_parent(
     for child in children:
         args.extend(["--signed-sub-tx-file", str(child.signed_file)])
     cluster.cli(args)
+    if required_guard:
+        # The CLI only exposes required-guard construction on the child builder.
+        seed = cluster.g_sub_transaction.build_raw_tx_bare(
+            out_file=f"{name}_requirement_seed.body",
+            txins=[sponsor_input],
+            txouts=[change],
+            top_level_guards=[required_guard],
+        )
+        seed_fields = clusterlib_utils.load_envelope_cbor(envelope_file=seed.out_file)[0]
+        body = sub_tx_utils.append_body_field(
+            tx_file=body,
+            out_file=pl.Path(f"{name}_with_requirement.body"),
+            key=24,
+            value=seed_fields[24],
+        )
     signed = cluster.g_transaction.sign_tx(
         tx_body_file=body, tx_name=name, signing_key_files=tx_files.signing_key_files
     )
@@ -249,6 +265,81 @@ def _check_confirmed(
 @pytest.mark.usefixtures("require_sub_cli")
 class TestPlutusSubTransactionGuards:
     """Exercise signed settlement terms and transaction-local V4 guards."""
+
+    @allure.link(helpers.get_vcs_link())
+    @pytest.mark.testnets
+    @pytest.mark.smoke
+    @pytest.mark.dbsync
+    def test_guard_reads_parent_origin_argument(
+        self,
+        cluster_plutus: clusterlib.ClusterLib,
+        participants: list[clusterlib.AddressRecord],
+    ):
+        """Check that the guard can distinguish a parent argument from child arguments.
+
+        A child contributes one argument and the parent guard demands a
+        different argument originating from the parent ID. With only the
+        child's argument, the guard rejects the batch. Confirm the same child
+        after including the matching parent requirement.
+        """
+        cluster = cluster_plutus
+        name = common.get_test_id(cluster)
+        owner, _, sponsor, _, collateral_owner, _ = participants
+        owner_input, sponsor_input, collateral = [
+            cluster.g_query.get_utxo_with_highest_amount(a.address)
+            for a in (owner, sponsor, collateral_owner)
+        ]
+        child = _build_child(
+            cluster,
+            f"{name}_child",
+            owner,
+            owner_input,
+            [clusterlib.TxOut(address=owner.address, amount=owner_input.amount)],
+            requirement=clusterlib.RequiredTopLevelGuard(
+                script_file=CONTEXT_SCRIPT, datum_value="31"
+            ),
+        )
+        batch_checks = [
+            _constr(1, {bytes.fromhex(child.txid): 31}),
+            _constr(9, _constr(0, 47)),
+        ]
+        redeemer = _constr(0, _constr(7, 0, batch_checks), [])
+        rejected, rejected_signed = _build_parent(
+            cluster,
+            f"{name}_without_parent_argument",
+            sponsor,
+            sponsor_input,
+            collateral_owner,
+            collateral,
+            [child],
+            guard_script=CONTEXT_SCRIPT,
+            redeemer=redeemer,
+        )
+        _check_rejected(
+            cluster,
+            rejected,
+            rejected_signed,
+            [child],
+            [owner_input, sponsor_input, collateral],
+            script_info="GuardingScript 0 (Just",
+        )
+        output, signed = _build_parent(
+            cluster,
+            f"{name}_with_parent_argument",
+            sponsor,
+            sponsor_input,
+            collateral_owner,
+            collateral,
+            [child],
+            guard_script=CONTEXT_SCRIPT,
+            redeemer=redeemer,
+            required_guard=clusterlib.RequiredTopLevelGuard(
+                script_file=CONTEXT_SCRIPT, datum_value="47"
+            ),
+        )
+        _check_confirmed(
+            cluster, output, signed, [child], spent=[owner_input], unspent=[collateral]
+        )
 
     @allure.link(helpers.get_vcs_link())
     @pytest.mark.testnets
