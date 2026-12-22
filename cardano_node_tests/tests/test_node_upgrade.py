@@ -132,7 +132,7 @@ def _check_migrated_accounts(
             cluster,
             name=f"{name}_{label}_withdraw",
             payer=payer,
-            txin=account_utils.get_payment_input(cluster, payer),
+            txin=cluster.g_query.get_utxo_with_highest_amount(payer.address),
             withdrawals={address: withdrawal_amount} if is_key else None,
             script_withdrawal=None if is_key else script_withdrawal,
             signing_keys=(key.skey_file if is_key else accounts.script_signer,),

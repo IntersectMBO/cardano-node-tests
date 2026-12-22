@@ -22,13 +22,6 @@ def require_cli_flag(flag: str, *, child: bool = False) -> None:
         pytest.skip(f"The Dijkstra {command} builder does not support {flag}")
 
 
-def get_payment_input(
-    cluster: clusterlib.ClusterLib, payer: clusterlib.AddressRecord
-) -> clusterlib.UTXOData:
-    """Pick a single lovelace input from the funded test payer."""
-    return max(cluster.g_query.get_utxo(address=payer.address), key=lambda utxo: utxo.amount)
-
-
 def _script_withdrawal_args(
     cluster: clusterlib.ClusterLib, withdrawal: clusterlib.ScriptWithdrawal
 ) -> list[str]:
@@ -306,7 +299,7 @@ def deposit_to_account(
         cluster,
         name=name,
         payer=payer,
-        txin=get_payment_input(cluster, payer),
+        txin=cluster.g_query.get_utxo_with_highest_amount(payer.address),
         deposits={address: amount},
     )
     submit_payment(cluster, output, signed)
@@ -355,7 +348,7 @@ def register_script_account(
     cluster.g_transaction.send_tx(
         src_address=payer.address,
         tx_name=f"{name}_register",
-        txins=[get_payment_input(cluster, payer)],
+        txins=[cluster.g_query.get_utxo_with_highest_amount(payer.address)],
         tx_files=clusterlib.TxFiles(signing_key_files=[payer.skey_file, *signing_keys]),
         complex_certs=[
             clusterlib.ComplexCert(

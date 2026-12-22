@@ -98,7 +98,7 @@ class TestAccountDeposits:
 
         # A regular UTxO payment of one lovelace still violates minimum ADA.
         recipient = cluster.g_address.gen_payment_addr_and_keys(name=f"{temp_template}_payment")
-        txin = account_utils.get_payment_input(cluster, payer)
+        txin = cluster.g_query.get_utxo_with_highest_amount(payer.address)
         fee = 500_000
         tx_files = clusterlib.TxFiles(signing_key_files=[payer.skey_file])
         output = cluster.g_transaction.build_raw_tx_bare(
@@ -126,7 +126,7 @@ class TestAccountDeposits:
                 cluster,
                 name=f"{temp_template}_deposit_{amount}",
                 payer=payer,
-                txin=account_utils.get_payment_input(cluster, payer),
+                txin=cluster.g_query.get_utxo_with_highest_amount(payer.address),
                 deposits={account.address: amount},
             )
             account_utils.submit_payment(cluster, output, signed)
@@ -177,8 +177,8 @@ class TestAccountDeposits:
             else payer
         )
         amount = 100_000
-        parent_input = account_utils.get_payment_input(cluster, payer)
-        deposit_input = account_utils.get_payment_input(cluster, participant)
+        parent_input = cluster.g_query.get_utxo_with_highest_amount(payer.address)
+        deposit_input = cluster.g_query.get_utxo_with_highest_amount(participant.address)
 
         for label, address in (("bad", recipient), ("good", registered.address)):
             children: tuple[sub_tx_utils.SignedChild, ...] = ()
@@ -247,7 +247,7 @@ class TestAccountWithdrawals:
             cluster,
             name=f"{temp_template}_withdraw",
             payer=payer,
-            txin=account_utils.get_payment_input(cluster, payer),
+            txin=cluster.g_query.get_utxo_with_highest_amount(payer.address),
             withdrawals={funded_account.address: amount},
             signing_keys=(funded_account.skey_file,),
         )
@@ -296,7 +296,7 @@ class TestAccountWithdrawals:
             cluster,
             name=f"{temp_template}_withdraw",
             payer=payer,
-            txin=account_utils.get_payment_input(cluster, payer),
+            txin=cluster.g_query.get_utxo_with_highest_amount(payer.address),
             withdrawals={address: ACCOUNT_BALANCE + 1 if recipient == "excess" else 1},
             signing_keys=(account.skey_file,),
         )
@@ -325,7 +325,7 @@ class TestAccountWithdrawals:
             cluster,
             name=f"{temp_template}_missing",
             payer=payer,
-            txin=account_utils.get_payment_input(cluster, payer),
+            txin=cluster.g_query.get_utxo_with_highest_amount(payer.address),
             withdrawals={funded_account.address: amount},
         )
         wrong_witness = cluster.g_transaction.sign_tx(
@@ -387,7 +387,7 @@ class TestAccountBalanceIntervals:
             cluster,
             name=f"{temp_template}_assert",
             payer=payer,
-            txin=account_utils.get_payment_input(cluster, payer),
+            txin=cluster.g_query.get_utxo_with_highest_amount(payer.address),
             intervals={address: interval},
         )
         if valid:
@@ -424,9 +424,9 @@ class TestAccountBalanceIntervals:
         temp_template = common.get_test_id(cluster)
         address = funded_account.address
         first_payer, second_payer = child_payers
-        first_input = account_utils.get_payment_input(cluster, first_payer)
-        second_input = account_utils.get_payment_input(cluster, second_payer)
-        parent_input = account_utils.get_payment_input(cluster, payer)
+        first_input = cluster.g_query.get_utxo_with_highest_amount(first_payer.address)
+        second_input = cluster.g_query.get_utxo_with_highest_amount(second_payer.address)
+        parent_input = cluster.g_query.get_utxo_with_highest_amount(payer.address)
         initial = ACCOUNT_BALANCE
         cases = (
             ("first_after", initial + 30, initial + 30, initial + 10, initial, False),
@@ -528,7 +528,7 @@ class TestAccountBalanceIntervals:
             after -= amount
 
         # A check for the resulting state fails; the pre-state check passes.
-        txin = account_utils.get_payment_input(cluster, payer)
+        txin = cluster.g_query.get_utxo_with_highest_amount(payer.address)
         for label, intervals in (
             ("after", {account.address: f"={after}"}),
             ("before", {} if certificates else {account.address: f"={ACCOUNT_BALANCE}"}),
@@ -570,7 +570,7 @@ class TestAccountBalanceIntervals:
             cluster, payer, name=f"{temp_template}_script", script=script, signing_keys=(signer,)
         )
         key_account = funded_account.address
-        txin = account_utils.get_payment_input(cluster, payer)
+        txin = cluster.g_query.get_utxo_with_highest_amount(payer.address)
         amount = 100_000
 
         # An otherwise valid third-party credit must not be applied if one assertion fails.
@@ -631,7 +631,7 @@ class TestAccountBalanceIntervals:
             cluster,
             name=f"{temp_template}_assert",
             payer=payer,
-            txin=account_utils.get_payment_input(cluster, payer),
+            txin=cluster.g_query.get_utxo_with_highest_amount(payer.address),
             intervals={account.address: interval} if interval else None,
         )
         if raw_bounds is not None:
@@ -685,8 +685,8 @@ class TestAccountBalanceIntervals:
         address = funded_account.address
         missing = cluster.g_stake_address.gen_stake_addr_and_keys(name=f"{temp_template}_missing")
         participant = child_payers[0]
-        child_input = account_utils.get_payment_input(cluster, participant)
-        parent_input = account_utils.get_payment_input(cluster, payer)
+        child_input = cluster.g_query.get_utxo_with_highest_amount(participant.address)
+        parent_input = cluster.g_query.get_utxo_with_highest_amount(payer.address)
         cases = (
             ("network", account_utils.other_network(address), ACCOUNT_BALANCE, "WrongNetworkIn"),
             ("registration", missing.address, 0, "MissingAccountsIn"),
@@ -758,13 +758,13 @@ class TestNestedAccounts:
                 cluster,
                 name=f"{temp_template}_child",
                 payer=participant,
-                txin=account_utils.get_payment_input(cluster, participant),
+                txin=cluster.g_query.get_utxo_with_highest_amount(participant.address),
                 deposits={address: 30},
                 withdrawals={address: 60},
                 signing_keys=signers,
             ),
         )
-        parent_input = account_utils.get_payment_input(cluster, payer)
+        parent_input = cluster.g_query.get_utxo_with_highest_amount(payer.address)
         for excess in (1, 0):
             output, signed = account_utils.build_payment(
                 cluster,
@@ -808,9 +808,9 @@ class TestNestedAccounts:
             addr_name=temp_template, stake_vkey_file=account.vkey_file, deposit_amt=deposit
         )
         first_payer, second_payer = child_payers
-        first_input = account_utils.get_payment_input(cluster, first_payer)
-        second_input = account_utils.get_payment_input(cluster, second_payer)
-        parent_input = account_utils.get_payment_input(cluster, payer)
+        first_input = cluster.g_query.get_utxo_with_highest_amount(first_payer.address)
+        second_input = cluster.g_query.get_utxo_with_highest_amount(second_payer.address)
+        parent_input = cluster.g_query.get_utxo_with_highest_amount(payer.address)
         assertion = {account.address: "=0"}
 
         for label in ("registering_child", "starting", "valid"):
@@ -894,7 +894,7 @@ class TestAccountWireFormat:
                 cluster,
                 name=f"{temp_template}_child",
                 payer=participant,
-                txin=account_utils.get_payment_input(cluster, participant),
+                txin=cluster.g_query.get_utxo_with_highest_amount(participant.address),
                 deposits={second: 2},
                 intervals={first: f">={ACCOUNT_BALANCE},<{ACCOUNT_BALANCE + 1}"},
             ),
@@ -903,7 +903,7 @@ class TestAccountWireFormat:
             cluster,
             name=f"{temp_template}_parent",
             payer=payer,
-            txin=account_utils.get_payment_input(cluster, payer),
+            txin=cluster.g_query.get_utxo_with_highest_amount(payer.address),
             deposits={first: 1},
             withdrawals={first: 0},
             signing_keys=(funded_account.skey_file,),

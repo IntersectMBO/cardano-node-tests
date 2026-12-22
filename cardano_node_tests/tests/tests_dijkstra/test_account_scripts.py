@@ -105,7 +105,12 @@ def script_account(
     needs_funding = [
         payee
         for payee in (payer, collateral_owner)
-        if not any(u.amount >= 10_000_000 for u in cluster.g_query.get_utxo(address=payee.address))
+        if not any(
+            u.amount >= 10_000_000
+            for u in cluster.g_query.get_utxo(
+                address=payee.address, coins=[clusterlib.DEFAULT_COIN]
+            )
+        )
     ]
     if needs_funding:
         faucet.fund_from_faucet(
@@ -123,7 +128,7 @@ def script_account(
         script, signer = account_utils.native_account_script(cluster, f"{temp_template}_native")
         native_signers = (signer,)
     else:
-        collateral = [account_utils.get_payment_input(cluster, collateral_owner)]
+        collateral = [cluster.g_query.get_utxo_with_highest_amount(collateral_owner.address)]
         redeemer = "42"
 
     # The registration may execute the script; the test's deposit must not.
@@ -153,7 +158,7 @@ def script_account(
             cluster.g_transaction.send_tx(
                 src_address=payer.address,
                 tx_name=f"{temp_template}_cleanup",
-                txins=[account_utils.get_payment_input(cluster, payer)],
+                txins=[cluster.g_query.get_utxo_with_highest_amount(payer.address)],
                 tx_files=clusterlib.TxFiles(
                     signing_key_files=[payer.skey_file, *account.signing_keys]
                 ),
@@ -245,7 +250,7 @@ class TestScriptAccountWithdrawals:
             cluster,
             name=f"{temp_template}_withdraw",
             payer=account.payer,
-            txin=account_utils.get_payment_input(cluster, account.payer),
+            txin=cluster.g_query.get_utxo_with_highest_amount(account.payer.address),
             script_withdrawal=account.withdrawal(40),
             signing_keys=account.signing_keys,
         )
@@ -263,7 +268,7 @@ class TestScriptAccountWithdrawals:
         account = script_account
         cluster = account.cluster
         temp_template = common.get_test_id(cluster)
-        txin = account_utils.get_payment_input(cluster, account.payer)
+        txin = cluster.g_query.get_utxo_with_highest_amount(account.payer.address)
         output, signed = account_utils.build_payment(
             cluster,
             name=f"{temp_template}_missing",
@@ -344,7 +349,7 @@ class TestLegacyAccountWithdrawals:
                     cluster,
                     name=f"{temp_template}_child_{withdrawal}",
                     payer=independent_payer,
-                    txin=account_utils.get_payment_input(cluster, independent_payer),
+                    txin=cluster.g_query.get_utxo_with_highest_amount(independent_payer.address),
                     withdrawals={address: 30},
                     signing_keys=(key_account.skey_file,),
                 ),
@@ -353,7 +358,7 @@ class TestLegacyAccountWithdrawals:
                 cluster,
                 name=f"{temp_template}_parent_{withdrawal}",
                 payer=account.payer,
-                txin=account_utils.get_payment_input(cluster, account.payer),
+                txin=cluster.g_query.get_utxo_with_highest_amount(account.payer.address),
                 withdrawals={address: withdrawal},
                 script_withdrawal=account.withdrawal(0),
                 signing_keys=(key_account.skey_file, *account.signing_keys),
@@ -402,8 +407,8 @@ class TestLegacyAccountWithdrawals:
             address=key_account.address,
             amount=100,
         )
-        txin = account_utils.get_payment_input(cluster, account.payer)
-        child_input = account_utils.get_payment_input(cluster, independent_payer)
+        txin = cluster.g_query.get_utxo_with_highest_amount(account.payer.address)
+        child_input = cluster.g_query.get_utxo_with_highest_amount(independent_payer.address)
         accounts = (account.address, key_account.address)
 
         # The child builder rejects legacy scripts locally. Transfer the script
@@ -526,7 +531,7 @@ class TestLegacyAccountWithdrawals:
             min_amount=5_000_000,
             caching_key=helpers.get_current_line_str(),
         )
-        txin = account_utils.get_payment_input(cluster, account.payer)
+        txin = cluster.g_query.get_utxo_with_highest_amount(account.payer.address)
         good_output, good_signed = account_utils.build_payment(
             cluster,
             name=f"{temp_template}_good",
@@ -635,7 +640,7 @@ class TestLegacyAccountWithdrawals:
                 cluster,
                 name=f"{temp_template}_withdraw_{withdrawal}",
                 payer=account.payer,
-                txin=account_utils.get_payment_input(cluster, account.payer),
+                txin=cluster.g_query.get_utxo_with_highest_amount(account.payer.address),
                 script_withdrawal=account.withdrawal(withdrawal),
                 signing_keys=account.signing_keys,
             )
@@ -705,7 +710,7 @@ class TestAccountScriptContext:
                 cluster.g_query.get_utxo(tx_raw_output=funding), address=script_address
             )
             assert len(script_inputs) == 1
-            txin = account_utils.get_payment_input(cluster, account.payer)
+            txin = cluster.g_query.get_utxo_with_highest_amount(account.payer.address)
 
             # The constructor tags are independent of the wire representation in the body.
             forms = {
