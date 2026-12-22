@@ -83,6 +83,96 @@ class TestAccountDeposits:
     @allure.link(helpers.get_vcs_link())
     @pytest.mark.testnets
     @pytest.mark.smoke
+    @pytest.mark.parametrize("placement", ("same_parent", "same_child", "next_child", "parent"))
+    def test_registration_before_direct_deposit(
+        self,
+        cluster: clusterlib.ClusterLib,
+        payer: clusterlib.AddressRecord,
+        child_payers: list[clusterlib.AddressRecord],
+        placement: str,
+    ):
+        """Check registration before a credit at the same or a later batch level."""
+        account_utils.require_cli_flag("--direct-deposit")
+        if placement != "same_parent":
+            account_utils.require_cli_flag("--direct-deposit", child=True)
+        name = common.get_test_id(cluster)
+        account = cluster.g_stake_address.gen_stake_addr_and_keys(name=f"{name}_receiver")
+        cost = cluster.g_query.get_address_deposit()
+        cert = cluster.g_stake_address.gen_stake_addr_registration_cert(
+            addr_name=name, stake_vkey_file=account.vkey_file, deposit_amt=cost
+        )
+        amount = 100_000
+        deposits = {account.address: amount}
+        parent_input = cluster.g_query.get_utxo_with_highest_amount(payer.address)
+        child_inputs = [
+            cluster.g_query.get_utxo_with_highest_amount(p.address) for p in child_payers
+        ]
+        orders = (True, False) if placement in ("next_child", "parent") else (False,)
+
+        for reversed_order in orders:
+            label = f"{name}_{'reverse' if reversed_order else 'forward'}"
+            parent_registers = placement == "same_parent" or (
+                placement == "parent" and reversed_order
+            )
+            parent_credits = placement == "same_parent" or (
+                placement == "parent" and not reversed_order
+            )
+            children = []
+            if not parent_registers:
+                children.append(
+                    account_utils.build_child_payment(
+                        cluster,
+                        name=f"{label}_register",
+                        payer=child_payers[0],
+                        txin=child_inputs[0],
+                        signing_keys=(account.skey_file,),
+                        certificates=(cert,),
+                        protocol_deposit=cost,
+                        deposits=deposits if placement == "same_child" else None,
+                    )
+                )
+            if not parent_credits and placement != "same_child":
+                children.append(
+                    account_utils.build_child_payment(
+                        cluster,
+                        name=f"{label}_credit",
+                        payer=child_payers[1],
+                        txin=child_inputs[1],
+                        deposits=deposits,
+                    )
+                )
+            if reversed_order:
+                children.reverse()
+
+            output, signed = account_utils.build_payment(
+                cluster,
+                name=f"{label}_parent",
+                payer=payer,
+                txin=parent_input,
+                certificates=(cert,) if parent_registers else (),
+                protocol_deposit=cost if parent_registers else 0,
+                signing_keys=(account.skey_file,) if parent_registers else (),
+                deposits=deposits if parent_credits else None,
+                children=tuple(children),
+            )
+            if reversed_order:
+                account_utils.reject_payment(
+                    cluster,
+                    output,
+                    signed,
+                    errors=("DirectDepositAccountsMissing", "MissingAccountsInDirectDeposits"),
+                    accounts=(account.address,),
+                    children=tuple(children),
+                )
+            else:
+                account_utils.submit_payment(cluster, output, signed, children=tuple(children))
+                info = cluster.g_query.get_stake_addr_info(account.address)
+                assert info.registration_deposit == cost
+                assert info.reward_account_balance == amount
+
+    @allure.link(helpers.get_vcs_link())
+    @pytest.mark.testnets
+    @pytest.mark.smoke
     @pytest.mark.dbsync
     def test_multiple_deposits_conserve_value(
         self, cluster: clusterlib.ClusterLib, payer: clusterlib.AddressRecord
