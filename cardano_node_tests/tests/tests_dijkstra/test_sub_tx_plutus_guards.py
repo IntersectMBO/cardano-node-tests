@@ -373,6 +373,146 @@ class TestPlutusSubTransactionGuards:
     @pytest.mark.testnets
     @pytest.mark.smoke
     @pytest.mark.dbsync
+    def test_ordinary_spending_datum_contexts_are_local(
+        self,
+        cluster_plutus: clusterlib.ClusterLib,
+        participants: list[clusterlib.AddressRecord],
+    ):
+        """Check the datum maps of ordinary parent and child spending scripts.
+
+        Fund two distinct hash-locked inputs and include a sibling with a
+        supplemental datum. Each spending purpose checks its own datum and
+        requires both remote hashes to be absent. Reject a child expecting
+        the parent's datum, then confirm both correct executions in one batch.
+        """
+        cluster = cluster_plutus
+        name = common.get_test_id(cluster)
+        owner, sibling_owner, sponsor, _, collateral_owner, _ = participants
+        address = cluster.g_address.gen_payment_addr(
+            addr_name=f"{name}_script", payment_script_file=CONTEXT_SCRIPT
+        )
+        funding = cluster.g_transaction.send_tx(
+            src_address=owner.address,
+            tx_name=f"{name}_lock",
+            tx_files=clusterlib.TxFiles(signing_key_files=[owner.skey_file]),
+            txouts=[
+                clusterlib.TxOut(address=address, amount=2_000_000, datum_hash_value=str(value))
+                for value in (17, 23)
+            ],
+        )
+        child_locked, parent_locked = sorted(
+            clusterlib.filter_utxos(
+                cluster.g_query.get_utxo(tx_raw_output=funding), address=address
+            )
+        )
+        child_in, sibling_in, sponsor_in, collateral = [
+            cluster.g_query.get_utxo_with_highest_amount(a.address)
+            for a in (owner, sibling_owner, sponsor, collateral_owner)
+        ]
+        sibling = sub_tx_utils.build_child(
+            cluster=cluster,
+            name=f"{name}_sibling",
+            txins=[sibling_in],
+            txouts=[
+                clusterlib.TxOut(
+                    address=sibling_owner.address, amount=sibling_in.amount, datum_embed_value="47"
+                )
+            ],
+            signing_keys=[sibling_owner.skey_file],
+        )
+        sibling_fields = clusterlib_utils.load_envelope_cbor(envelope_file=sibling.signed_file)[0]
+        sibling_hash = sibling_fields[1][0][2]
+        if isinstance(sibling_hash, list):
+            _, sibling_hash = sibling_hash
+        fee = FEE
+
+        def _spend(
+            label: str,
+            locked: clusterlib.UTXOData,
+            other: clusterlib.UTXOData,
+            value: int,
+            expected_remote: cbor2.CBORTag,
+            expected_index: cbor2.CBORTag,
+        ) -> clusterlib.ScriptTxIn:
+            local = [
+                _constr(0, expected_index),
+                _constr(4, bytes.fromhex(locked.datum_hash), _constr(0, value)),
+                _constr(4, bytes.fromhex(other.datum_hash), expected_remote),
+                _constr(4, sibling_hash, _constr(1)),
+                _constr(8, _constr(0, value)),
+            ]
+            redeemer = pl.Path(f"{name}_{label}.cbor")
+            redeemer.write_bytes(cbor2.dumps(_constr(0, _constr(1), local)))
+            return clusterlib.ScriptTxIn(
+                txins=[locked],
+                script_file=CONTEXT_SCRIPT,
+                datum_value=str(value),
+                redeemer_cbor_file=redeemer,
+                execution_units=EXECUTION_UNITS,
+            )
+
+        parent_spend = _spend("parent", parent_locked, child_locked, 23, _constr(1), _constr(1))
+        for variant, expected_remote in (("remote", _constr(0, 23)), ("local", _constr(1))):
+            child = _build_child(
+                cluster,
+                f"{name}_{variant}_child",
+                owner,
+                child_in,
+                [
+                    clusterlib.TxOut(
+                        address=owner.address, amount=child_in.amount + child_locked.amount
+                    )
+                ],
+                script_txins=(
+                    _spend(
+                        variant, child_locked, parent_locked, 17, expected_remote, _constr(0, 0)
+                    ),
+                ),
+            )
+            children = [child, sibling]
+            output = cluster.g_transaction.build_raw_tx(
+                src_address=sponsor.address,
+                tx_name=f"{name}_{variant}_parent",
+                txins=[sponsor_in],
+                txouts=[
+                    clusterlib.TxOut(
+                        address=sponsor.address,
+                        amount=sponsor_in.amount + parent_locked.amount - fee,
+                    )
+                ],
+                script_txins=[parent_spend],
+                collateral_txins=[collateral],
+                sub_transaction_files=[c.signed_file for c in children],
+                fee=fee,
+            )
+            signed = cluster.g_transaction.sign_tx(
+                tx_body_file=output.out_file,
+                tx_name=f"{name}_{variant}_signed",
+                signing_key_files=[sponsor.skey_file, collateral_owner.skey_file],
+            )
+            if variant == "remote":
+                _check_rejected(
+                    cluster,
+                    output,
+                    signed,
+                    children,
+                    [child_in, sibling_in, sponsor_in, child_locked, parent_locked, collateral],
+                    script_info="SpendingScript",
+                )
+            else:
+                _check_confirmed(
+                    cluster,
+                    output,
+                    signed,
+                    children,
+                    spent=[child_in, sibling_in, child_locked, parent_locked],
+                    unspent=[collateral],
+                )
+
+    @allure.link(helpers.get_vcs_link())
+    @pytest.mark.testnets
+    @pytest.mark.smoke
+    @pytest.mark.dbsync
     def test_guard_reads_parent_origin_argument(
         self,
         cluster_plutus: clusterlib.ClusterLib,
