@@ -209,3 +209,55 @@ class TestAccountWithdrawals:
 
         assert account_utils.balance(cluster, funded_account.address) == ACCOUNT_BALANCE - amount
         dbsync_utils.check_tx(cluster_obj=cluster, tx_raw_output=output)
+
+    @allure.link(helpers.get_vcs_link())
+    @pytest.mark.testnets
+    @pytest.mark.smoke
+    @pytest.mark.parametrize("recipient", ("excess", "empty", "unregistered", "wrong_network"))
+    def test_invalid_key_withdrawal(
+        self,
+        cluster: clusterlib.ClusterLib,
+        payer: clusterlib.AddressRecord,
+        funded_account: clusterlib.AddressRecord,
+        recipient: str,
+    ):
+        """Reject balanced transactions that cannot withdraw the specified account funds."""
+        temp_template = common.get_test_id(cluster)
+        account = funded_account
+        if recipient == "unregistered":
+            account = cluster.g_stake_address.gen_stake_addr_and_keys(
+                name=f"{temp_template}_missing"
+            )
+        elif recipient == "empty":
+            account = account_utils.register_key_account(cluster, payer, f"{temp_template}_empty")
+
+        # Older Dijkstra builds used Conway-derived names for these errors.
+        errors_by_case = {
+            "excess": (
+                "WithdrawalAmountsExceedingOriginalBalance",
+                "ExceededBalancesInWithdrawals",
+            ),
+            "empty": ("WithdrawalAmountsExceedingOriginalBalance", "ExceededBalancesInWithdrawals"),
+            "unregistered": ("WithdrawalAccountsMissing", "WithdrawalsMissingAccounts"),
+            "wrong_network": ("WithdrawalAddressesWithWrongNetwork", "WrongNetworkInWithdrawals"),
+        }
+        address = (
+            account_utils.other_network(account.address)
+            if recipient == "wrong_network"
+            else account.address
+        )
+        output, signed = account_utils.build_payment(
+            cluster,
+            name=f"{temp_template}_withdraw",
+            payer=payer,
+            txin=account_utils.get_payment_input(cluster, payer),
+            withdrawals={address: ACCOUNT_BALANCE + 1 if recipient == "excess" else 1},
+            signing_keys=(account.skey_file,),
+        )
+        account_utils.reject_payment(
+            cluster,
+            output,
+            signed,
+            errors=errors_by_case[recipient],
+            accounts=(account.address, funded_account.address),
+        )
