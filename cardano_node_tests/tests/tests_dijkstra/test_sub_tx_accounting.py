@@ -410,7 +410,7 @@ class TestSubTransactionAtomicity:
 
         Omit a required key witness in either child position or the parent.
         Separately, put a fully authorized output one lovelace below its
-        minimum in the later child or parent while preserving batch balance.
+        minimum in either child position or the parent while preserving batch balance.
         Check owned inputs (including separate collateral), absent outputs and
         an unregistered stake credential after each rejection. Then confirm the
         fully authorized batch with exact-minimum outputs and refund the deposit.
@@ -477,6 +477,7 @@ class TestSubTransactionAtomicity:
             ("first_child_witness", [missing_child, state_child]),
             ("last_child_witness", [state_child, missing_child]),
             ("parent_witness", [state_child, valid_child]),
+            ("first_child_output", [small_child, state_child]),
             ("last_child_output", [state_child, small_child]),
             ("parent_output", [state_child, valid_child]),
             ("authorized", [state_child, valid_child]),
