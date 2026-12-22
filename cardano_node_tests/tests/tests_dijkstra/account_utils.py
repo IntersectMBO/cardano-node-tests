@@ -103,22 +103,32 @@ def build_child_payment(
     name: str,
     payer: clusterlib.AddressRecord,
     txin: clusterlib.UTXOData,
-    intervals: dict[str, str],
+    intervals: dict[str, str] | None = None,
+    deposits: dict[str, int] | None = None,
+    withdrawals: dict[str, int] | None = None,
+    signing_keys: tuple[pl.Path, ...] = (),
 ) -> sub_tx_utils.SignedChild:
-    """Build and independently sign a child's account assertions."""
+    """Build and independently sign a child's account changes and assertions."""
+    deposits = deposits or {}
+    withdrawals = withdrawals or {}
+    change = txin.amount - sum(deposits.values()) + sum(withdrawals.values())
     body = pl.Path(f"{name}.body")
-    tx_files = clusterlib.TxFiles(signing_key_files=[payer.skey_file])
+    tx_files = clusterlib.TxFiles(signing_key_files=[payer.skey_file, *signing_keys])
     args = [
         "sub-transaction",
         "build-raw",
         "--tx-in",
         f"{txin.utxo_hash}#{txin.utxo_ix}",
         "--tx-out",
-        f"{payer.address}+{txin.amount}",
+        f"{payer.address}+{change}",
         "--out-file",
         str(body),
     ]
-    for address, interval in intervals.items():
+    for address, amount in deposits.items():
+        args.extend(["--direct-deposit", f"{address}+{amount}"])
+    for address, amount in withdrawals.items():
+        args.extend(["--withdrawal", f"{address}+{amount}"])
+    for address, interval in (intervals or {}).items():
         args.extend(["--account-balance-interval", f"{address}{interval}"])
     cluster.cli(args)
     signed = cluster.g_sub_transaction.sign_tx(
@@ -127,11 +137,13 @@ def build_child_payment(
     return sub_tx_utils.SignedChild(
         output=clusterlib.SubTxRawOutput(
             txins=[txin],
-            txouts=[clusterlib.TxOut(address=payer.address, amount=txin.amount)],
+            txouts=[clusterlib.TxOut(address=payer.address, amount=change)],
             txouts_count=1,
             tx_files=tx_files,
             out_file=body,
             build_args=args,
+            direct_deposits=[clusterlib.TxOut(address=a, amount=n) for a, n in deposits.items()],
+            withdrawals=[clusterlib.TxOut(address=a, amount=n) for a, n in withdrawals.items()],
         ),
         signed_file=signed,
         txid=cluster.g_sub_transaction.get_txid(signed_sub_tx_file=signed),

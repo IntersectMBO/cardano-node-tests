@@ -375,6 +375,94 @@ class TestAccountBalanceIntervals:
 
     @allure.link(helpers.get_vcs_link())
     @pytest.mark.testnets
+    @pytest.mark.dbsync
+    def test_intervals_follow_nested_order(
+        self,
+        cluster: clusterlib.ClusterLib,
+        payer: clusterlib.AddressRecord,
+        child_payers: list[clusterlib.AddressRecord],
+        funded_account: clusterlib.AddressRecord,
+        subtests: pytest_subtests.SubTests,
+    ):
+        """Check child order, parent entry state, and whole-transaction starting state.
+
+        Build a credit followed by a debit and a parent credit. Move one
+        interval at a time to the wrong state and require atomic rejection.
+        """
+        account_utils.require_cli_flag("--starting-account-balance-interval")
+        account_utils.require_cli_flag("--account-balance-interval", child=True)
+        account_utils.require_cli_flag("--direct-deposit", child=True)
+        temp_template = common.get_test_id(cluster)
+        address = funded_account.address
+        first_payer, second_payer = child_payers
+        first_input = account_utils.get_payment_input(cluster, first_payer)
+        second_input = account_utils.get_payment_input(cluster, second_payer)
+        parent_input = account_utils.get_payment_input(cluster, payer)
+        initial = ACCOUNT_BALANCE
+        cases = (
+            ("first_after", initial + 30, initial + 30, initial + 10, initial, False),
+            ("second_start", initial, initial, initial + 10, initial, False),
+            ("second_after", initial, initial + 10, initial + 10, initial, False),
+            ("parent_start", initial, initial + 30, initial, initial, False),
+            ("parent_after", initial, initial + 30, initial + 15, initial, False),
+            ("starting_after_children", initial, initial + 30, initial + 10, initial + 10, False),
+            ("reverse_order", initial, initial + 30, initial + 10, initial, True),
+            ("valid", initial, initial + 30, initial + 10, initial, False),
+        )
+        for label, first, second, parent, starting, reverse_order in cases:
+            with subtests.test(ordering=label):
+                children = (
+                    account_utils.build_child_payment(
+                        cluster,
+                        name=f"{temp_template}_{label}_credit",
+                        payer=first_payer,
+                        txin=first_input,
+                        deposits={address: 30},
+                        intervals={address: f"={first}"},
+                    ),
+                    account_utils.build_child_payment(
+                        cluster,
+                        name=f"{temp_template}_{label}_debit",
+                        payer=second_payer,
+                        txin=second_input,
+                        withdrawals={address: 20},
+                        signing_keys=(funded_account.skey_file,),
+                        intervals={address: f"={second}"},
+                    ),
+                )
+                if reverse_order:
+                    children = (children[1], children[0])
+                output, signed = account_utils.build_payment(
+                    cluster,
+                    name=f"{temp_template}_{label}_parent",
+                    payer=payer,
+                    txin=parent_input,
+                    deposits={address: 5},
+                    intervals={address: f"={parent}"},
+                    starting_intervals={address: f"={starting}"},
+                    children=children,
+                )
+                if label == "valid":
+                    account_utils.submit_payment(cluster, output, signed, children=children)
+                    assert account_utils.balance(cluster, address) == initial + 15
+                    dbsync_utils.check_tx(cluster_obj=cluster, tx_raw_output=output)
+                else:
+                    error = (
+                        "BalancesOutsideStartingAccountBalanceIntervals"
+                        if label == "starting_after_children"
+                        else "BalancesOutsideAccountBalanceIntervals"
+                    )
+                    account_utils.reject_payment(
+                        cluster,
+                        output,
+                        signed,
+                        errors=(error,),
+                        accounts=(address,),
+                        children=children,
+                    )
+
+    @allure.link(helpers.get_vcs_link())
+    @pytest.mark.testnets
     @pytest.mark.smoke
     @pytest.mark.parametrize("operation", ("deposit", "withdrawal", "registration"))
     def test_interval_precedes_own_account_changes(
