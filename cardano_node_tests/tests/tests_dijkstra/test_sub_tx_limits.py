@@ -19,6 +19,7 @@ from cardano_node_tests.tests import markers
 from cardano_node_tests.tests import plutus_common
 from cardano_node_tests.tests.tests_dijkstra import account_utils
 from cardano_node_tests.tests.tests_dijkstra import sub_tx_utils
+from cardano_node_tests.utils import cluster_nodes
 from cardano_node_tests.utils import clusterlib_utils
 from cardano_node_tests.utils import dbsync_utils
 from cardano_node_tests.utils import helpers
@@ -52,6 +53,29 @@ def payment_addrs(
 
 class TestSubTransactionLimits:
     """Measure actual serialized batches rather than sum guessed child sizes."""
+
+    @pytest.fixture
+    def reference_limit_cluster(
+        self,
+        cluster_manager: cluster_management.ClusterManager,
+        tmp_path_factory: pytest.TempPathFactory,
+        request: pytest.FixtureRequest,
+    ) -> tuple[clusterlib.ClusterLib, bool]:
+        """Enable a nonzero reference price only in an isolated managed cluster."""
+        if not request.param:
+            return cluster_manager.get(), False
+        common.skip_unless_local_fast()
+        scripts_dir = tmp_path_factory.mktemp("reference_fee") / "scripts"
+        cluster_nodes.get_cluster_type().cluster_scripts.copy_scripts_files(destdir=scripts_dir)
+        genesis = scripts_dir / "genesis.conway.spec.json"
+        parameters = json.loads(genesis.read_text(encoding="utf-8"))
+        parameters["minFeeRefScriptCostPerByte"] = 1
+        helpers.write_json(out_file=genesis, content=parameters)
+        return cluster_manager.get(
+            lock_resources=[cluster_management.Resources.CLUSTER],
+            cleanup=True,
+            scriptsdir=scripts_dir,
+        ), True
 
     @allure.link(helpers.get_vcs_link())
     @pytest.mark.testnets
@@ -220,12 +244,15 @@ class TestSubTransactionLimits:
 
     @allure.link(helpers.get_vcs_link())
     @markers.SKIPIF_ON_TESTNET
+    @pytest.mark.usefixtures("require_sub_cli")
     @pytest.mark.dbsync
+    @pytest.mark.parametrize(
+        "reference_limit_cluster", (False, True), indirect=True, ids=("default_fee", "priced")
+    )
     def test_batch_reference_script_byte_limit(
         self,
-        cluster: clusterlib.ClusterLib,
+        reference_limit_cluster: tuple[clusterlib.ClusterLib, bool],
         cluster_manager: cluster_management.ClusterManager,
-        payment_addrs: list[clusterlib.AddressRecord],
     ):
         """Count a repeated reference in every child and enforce the exact byte limit.
 
@@ -235,8 +262,16 @@ class TestSubTransactionLimits:
         or one byte above it. Also check the minimum fee for the exact-size
         batch, including any nonzero reference-script fee on this cluster.
         """
+        cluster, priced = reference_limit_cluster
         name = common.get_test_id(cluster)
-        first, second, _ = payment_addrs
+        first, second = addrs_common.get_payment_addrs(
+            name_template=f"{name}_owners",
+            cluster_manager=cluster_manager,
+            cluster_obj=cluster,
+            num=2,
+            fund_idx=[],
+            caching_key=helpers.get_current_line_str(),
+        )
         sponsor = addrs_common.get_payment_addr(
             name_template=f"{name}_funding",
             cluster_manager=cluster_manager,
@@ -335,6 +370,8 @@ class TestSubTransactionLimits:
         stride = int(params["refScriptCostStride"])
         multiplier = fractions.Fraction(str(params["refScriptCostMultiplier"]))
         base_price = fractions.Fraction(str(params["minFeeRefScriptCostPerByte"]))
+        if priced:
+            assert base_price == 1
 
         def _reference_fee(size: int) -> int:
             return math.floor(
