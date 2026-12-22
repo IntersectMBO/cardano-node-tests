@@ -96,6 +96,30 @@ class TestAccountDeposits:
         temp_template = common.get_test_id(cluster)
         account = account_utils.register_key_account(cluster, payer, f"{temp_template}_receiver")
 
+        # A regular UTxO payment of one lovelace still violates minimum ADA.
+        recipient = cluster.g_address.gen_payment_addr_and_keys(name=f"{temp_template}_payment")
+        txin = account_utils.get_payment_input(cluster, payer)
+        fee = 500_000
+        tx_files = clusterlib.TxFiles(signing_key_files=[payer.skey_file])
+        output = cluster.g_transaction.build_raw_tx_bare(
+            out_file=f"{temp_template}_tiny_utxo.body",
+            txouts=[
+                clusterlib.TxOut(address=payer.address, amount=txin.amount - fee - 1),
+                clusterlib.TxOut(address=recipient.address, amount=1),
+            ],
+            tx_files=tx_files,
+            txins=[txin],
+            fee=fee,
+        )
+        signed = cluster.g_transaction.sign_tx(
+            tx_body_file=output.out_file,
+            signing_key_files=tx_files.signing_key_files,
+            tx_name=f"{temp_template}_tiny_utxo",
+        )
+        account_utils.reject_payment(
+            cluster, output, signed, errors=("OutputTooSmallUTxO",), accounts=(account.address,)
+        )
+
         expected_balance = 0
         for amount in (1, 100_000):
             output, signed = account_utils.build_payment(
