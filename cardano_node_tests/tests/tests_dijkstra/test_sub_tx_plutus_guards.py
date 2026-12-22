@@ -294,6 +294,140 @@ class TestPlutusSubTransactionGuards:
     @pytest.mark.testnets
     @pytest.mark.smoke
     @pytest.mark.dbsync
+    def test_shared_script_checks_child_key_guard(
+        self, cluster_plutus: clusterlib.ClusterLib, participants: list[clusterlib.AddressRecord]
+    ):
+        """Check child key authorization when the parent supplies the spending script.
+
+        The parent references the script and is always signed by the key the
+        validator requires. Reject a child lacking the key guard declaration
+        and a child declaring it without a local signature. Confirm only when
+        the child declares the guard and carries the matching witness.
+        """
+        cluster = cluster_plutus
+        name = common.get_test_id(cluster)
+        owner, _, sponsor, _, collateral_owner, recipient = participants
+        script_address = cluster.g_address.gen_payment_addr(
+            addr_name=f"{name}_script", payment_script_file=CONTEXT_SCRIPT
+        )
+        reference_out = clusterlib.TxOut(
+            address=recipient.address, amount=3_000_000, reference_script_file=CONTEXT_SCRIPT
+        )
+        reference_minimum = cluster.g_transaction.calculate_min_req_utxo(
+            txouts=[reference_out]
+        ).value
+        funding = cluster.g_transaction.send_tx(
+            src_address=owner.address,
+            tx_name=f"{name}_fund",
+            tx_files=clusterlib.TxFiles(signing_key_files=[owner.skey_file]),
+            txouts=[
+                clusterlib.TxOut(address=script_address, amount=3_000_000, inline_datum_value="42"),
+                dataclasses.replace(reference_out, amount=reference_minimum),
+            ],
+        )
+        funded = cluster.g_query.get_utxo(tx_raw_output=funding)
+        (locked,) = clusterlib.filter_utxos(funded, address=script_address)
+        (reference,) = [u for u in funded if u.reference_script]
+        sponsor_input = cluster.g_query.get_utxo_with_highest_amount(sponsor.address)
+        collateral = cluster.g_query.get_utxo_with_highest_amount(collateral_owner.address)
+
+        # The spending script checks the actual declaration in its own guard list.
+        key_hash = cluster.g_address.get_payment_vkey_hash(payment_vkey_file=sponsor.vkey_file)
+        redeemer = pl.Path(f"{name}_spend.cbor")
+        redeemer.write_bytes(
+            cbor2.dumps(
+                _constr(
+                    0, _constr(1), [_constr(7, _constr(0, bytes.fromhex(key_hash)), _constr(1))]
+                )
+            )
+        )
+        spend = clusterlib.ScriptTxIn(
+            txins=[locked],
+            script_file=CONTEXT_SCRIPT,
+            inline_datum_present=True,
+            redeemer_cbor_file=redeemer,
+            execution_units=EXECUTION_UNITS,
+        )
+        children = {}
+        for declared in (False, True):
+            output = cluster.g_sub_transaction.build_raw_tx_bare(
+                out_file=f"{name}_{declared}_child_seed.body",
+                txouts=[clusterlib.TxOut(address=recipient.address, amount=locked.amount)],
+                script_txins=[spend],
+                guards=[clusterlib.TxGuard(verification_key_file=sponsor.vkey_file)]
+                if declared
+                else [],
+            )
+            # Keep the child redeemer, but supply the program only from the parent reference.
+            _, witnesses, _ = clusterlib_utils.load_envelope_cbor(envelope_file=output.out_file)
+            assert witnesses.pop(8), "Expected a Plutus V4 script witness in the seed"
+            body = sub_tx_utils.replace_witnesses(
+                tx_file=output.out_file,
+                out_file=pl.Path(f"{name}_{declared}_child.body"),
+                witnesses=witnesses,
+            )
+            children[declared] = (output, body)
+
+        for label in ("no_guard", "parent_signature", "local_signature"):
+            output, body = children[label != "no_guard"]
+            child_file = cluster.g_sub_transaction.sign_tx(
+                sub_tx_file=body,
+                tx_name=f"{name}_{label}_child",
+                signing_key_files=[sponsor.skey_file] if label == "local_signature" else [],
+            )
+            child = sub_tx_utils.SignedChild(
+                output=output,
+                signed_file=child_file,
+                txid=cluster.g_sub_transaction.get_txid(signed_sub_tx_file=child_file),
+            )
+            parent, signed = sub_tx_utils.build_parent(
+                cluster=cluster,
+                name=f"{name}_{label}_parent",
+                sponsor=sponsor,
+                txins=[sponsor_input],
+                txouts=[
+                    clusterlib.TxOut(address=sponsor.address, amount=sponsor_input.amount - FEE)
+                ],
+                children=[child],
+                fee_lovelace=FEE,
+                reference_inputs=[reference],
+                collateral_inputs=[collateral],
+                signing_keys=[sponsor.skey_file, collateral_owner.skey_file],
+            )
+            if label == "no_guard":
+                _check_rejected(
+                    cluster,
+                    parent,
+                    signed,
+                    [child],
+                    [locked, sponsor_input, collateral, reference],
+                    script_info="SpendingScript",
+                )
+            elif label == "parent_signature":
+                account_utils.reject_payment(
+                    cluster,
+                    parent,
+                    signed,
+                    errors=("SubMissingVKeyWitnessesUTXOW",),
+                    accounts=(),
+                    children=(child,),
+                )
+                assert cluster.g_query.get_utxo(utxo=[reference]) == [reference]
+            else:
+                _check_confirmed(
+                    cluster,
+                    parent,
+                    signed,
+                    [child],
+                    spent=[locked],
+                    unspent=[collateral, reference],
+                )
+
+
+    @allure.link(helpers.get_vcs_link())
+    @pytest.mark.testnets
+    @pytest.mark.smoke
+    @pytest.mark.dbsync
     def test_ordinary_mint_contexts_are_local(
         self, cluster_plutus: clusterlib.ClusterLib, participants: list[clusterlib.AddressRecord]
     ):
