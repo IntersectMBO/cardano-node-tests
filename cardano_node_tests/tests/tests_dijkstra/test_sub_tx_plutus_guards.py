@@ -17,6 +17,7 @@ from cardano_node_tests.tests import addrs_common
 from cardano_node_tests.tests import common
 from cardano_node_tests.tests import markers
 from cardano_node_tests.tests import plutus_common
+from cardano_node_tests.tests.tests_dijkstra import account_utils
 from cardano_node_tests.tests.tests_dijkstra import sub_tx_utils
 from cardano_node_tests.utils import clusterlib_utils
 from cardano_node_tests.utils import dbsync_utils
@@ -1363,3 +1364,214 @@ class TestPlutusSubTransactionTreasury:
                         [first_in, second_in, sponsor_in, collateral],
                         script_info="GuardingScript 0 (Just",
                     )
+
+
+@pytest.mark.usefixtures("require_sub_cli")
+class TestPlutusSubTransactionAccountPurposes:
+    """Keep distinct script purposes in a child that drains and closes an account."""
+
+    @pytest.fixture
+    def cluster_plutus(
+        self, cluster_manager: cluster_management.ClusterManager
+    ) -> clusterlib.ClusterLib:
+        """Lock the script account credential and use stable Plutus parameters."""
+        account_utils.require_cli_flag("--direct-deposit")
+        return cluster_manager.get(
+            lock_resources=[helpers.checksum(CONTEXT_SCRIPT)],
+            use_resources=[cluster_management.Resources.PLUTUS],
+        )
+
+    @allure.link(helpers.get_vcs_link())
+    @pytest.mark.testnets
+    @pytest.mark.smoke
+    @pytest.mark.dbsync
+    @pytest.mark.parametrize("by_reference", (False, True), ids=("witness", "reference"))
+    def test_child_script_withdrawal_and_certificate(
+        self,
+        cluster_plutus: clusterlib.ClusterLib,
+        participants: list[clusterlib.AddressRecord],
+        request: pytest.FixtureRequest,
+        by_reference: bool,
+    ):
+        """Use separate V4 redeemers for withdrawal and deregistration in one child.
+
+        Fund a script-backed account and have the child drain its balance
+        and refund the registration deposit. The same script checks both
+        purposes and its child index. Swapping the redeemers fails phase two
+        locally without changing the account, inputs or collateral.
+        """
+        cluster = cluster_plutus
+        name = common.get_test_id(cluster)
+        owner, ref_owner, sponsor, _, collateral_owner, _ = participants
+        collateral = cluster.g_query.get_utxo_with_highest_amount(collateral_owner.address)
+        account = cluster.g_stake_address.gen_stake_addr(
+            addr_name=f"{name}_account", stake_script_file=CONTEXT_SCRIPT
+        )
+        deposit = cluster.g_query.get_address_deposit()
+        registration = cluster.g_stake_address.gen_stake_addr_registration_cert(
+            addr_name=f"{name}_register", stake_script_file=CONTEXT_SCRIPT, deposit_amt=deposit
+        )
+        deregistration = cluster.g_stake_address.gen_stake_addr_deregistration_cert(
+            addr_name=f"{name}_deregister", stake_script_file=CONTEXT_SCRIPT, deposit_amt=deposit
+        )
+        reference = None
+        if by_reference:
+            for flag in ("--certificate-tx-in-reference", "--withdrawal-tx-in-reference"):
+                account_utils.require_cli_flag(flag, child=True)
+            template = clusterlib.TxOut(
+                address=ref_owner.address, amount=3_000_000, reference_script_file=CONTEXT_SCRIPT
+            )
+            minimum = cluster.g_transaction.calculate_min_req_utxo(txouts=[template]).value
+            setup = cluster.g_transaction.send_tx(
+                src_address=ref_owner.address,
+                tx_name=f"{name}_reference",
+                tx_files=clusterlib.TxFiles(signing_key_files=[ref_owner.skey_file]),
+                txouts=[dataclasses.replace(template, amount=minimum)],
+            )
+            (reference,) = [
+                u for u in cluster.g_query.get_utxo(tx_raw_output=setup) if u.reference_script
+            ]
+
+        def _redeemer(label: str, purpose: int, *, child: bool) -> pl.Path:
+            index = _constr(0, 0) if child else _constr(1)
+            local = [_constr(0, index)]
+            if child:
+                local.append(_constr(2, [_input_ref(reference)] if reference else []))
+            path = pl.Path(f"{name}_{label}.cbor")
+            path.write_bytes(cbor2.dumps(_constr(0, _constr(purpose), local)))
+            return path
+
+        parent_cert = _redeemer("parent_cert", 3, child=False)
+        parent_withdrawal = _redeemer("parent_withdraw", 2, child=False)
+        payer_keys = [sponsor.skey_file, collateral_owner.skey_file]
+        cluster.g_transaction.send_tx(
+            src_address=sponsor.address,
+            tx_name=f"{name}_register",
+            tx_files=clusterlib.TxFiles(signing_key_files=payer_keys),
+            complex_certs=[
+                clusterlib.ComplexCert(
+                    certificate_file=registration,
+                    script_file=CONTEXT_SCRIPT,
+                    collaterals=[collateral],
+                    redeemer_cbor_file=parent_cert,
+                    execution_units=EXECUTION_UNITS,
+                )
+            ],
+            deposit=deposit,
+            fee=FEE,
+        )
+
+        def _cleanup() -> None:
+            info = cluster.g_query.get_stake_addr_info(account)
+            if not info:
+                return
+            withdrawals = []
+            if info.reward_account_balance:
+                withdrawals = [
+                    clusterlib.ScriptWithdrawal(
+                        txout=clusterlib.TxOut(address=account, amount=info.reward_account_balance),
+                        script_file=CONTEXT_SCRIPT,
+                        collaterals=[collateral],
+                        redeemer_cbor_file=parent_withdrawal,
+                        execution_units=EXECUTION_UNITS,
+                    )
+                ]
+            cluster.g_transaction.send_tx(
+                src_address=sponsor.address,
+                tx_name=f"{name}_cleanup",
+                tx_files=clusterlib.TxFiles(signing_key_files=payer_keys),
+                complex_certs=[
+                    clusterlib.ComplexCert(
+                        certificate_file=deregistration,
+                        script_file=CONTEXT_SCRIPT,
+                        collaterals=[collateral],
+                        redeemer_cbor_file=parent_cert,
+                        execution_units=EXECUTION_UNITS,
+                    )
+                ],
+                script_withdrawals=withdrawals,
+                deposit=-deposit,
+                fee=FEE,
+            )
+
+        request.addfinalizer(_cleanup)
+        balance = 400_000
+        account_utils.deposit_to_account(
+            cluster, sponsor, name=f"{name}_balance", address=account, amount=balance
+        )
+        before = cluster.g_query.get_stake_addr_info(account)
+        assert before.reward_account_balance == balance
+        owner_in = cluster.g_query.get_utxo_with_highest_amount(owner.address)
+        sponsor_in = cluster.g_query.get_utxo_with_highest_amount(sponsor.address)
+        cert_redeemer = _redeemer("child_cert", 3, child=True)
+        withdrawal_redeemer = _redeemer("child_withdraw", 2, child=True)
+
+        for variant, cert_data, withdrawal_data in (
+            ("swapped", withdrawal_redeemer, cert_redeemer),
+            ("authorized", cert_redeemer, withdrawal_redeemer),
+        ):
+            cert = clusterlib.ComplexCert(
+                certificate_file=deregistration,
+                script_file="" if reference else CONTEXT_SCRIPT,
+                reference_txin=reference,
+                reference_type=clusterlib.ScriptTypes.PLUTUS_V4 if reference else "",
+                execution_units=EXECUTION_UNITS,
+                redeemer_cbor_file=cert_data,
+            )
+            withdrawal = clusterlib.ScriptWithdrawal(
+                txout=clusterlib.TxOut(address=account, amount=balance),
+                script_file=cert.script_file,
+                reference_txin=cert.reference_txin,
+                reference_type=cert.reference_type,
+                execution_units=EXECUTION_UNITS,
+                redeemer_cbor_file=withdrawal_data,
+            )
+            child_out = cluster.g_sub_transaction.build_raw_tx_bare(
+                out_file=f"{name}_{variant}_child.body",
+                txins=[owner_in],
+                txouts=[
+                    clusterlib.TxOut(
+                        address=owner.address, amount=owner_in.amount + deposit + balance
+                    )
+                ],
+                complex_certs=[cert],
+                script_withdrawals=[withdrawal],
+            )
+            child_signed = cluster.g_sub_transaction.sign_tx(
+                sub_tx_file=child_out.out_file,
+                tx_name=f"{name}_{variant}_child",
+                signing_key_files=[owner.skey_file],
+            )
+            child = sub_tx_utils.SignedChild(
+                output=child_out,
+                signed_file=child_signed,
+                txid=cluster.g_sub_transaction.get_txid(signed_sub_tx_file=child_signed),
+            )
+            parent, signed = sub_tx_utils.build_parent(
+                cluster=cluster,
+                name=f"{name}_{variant}_parent",
+                sponsor=sponsor,
+                txins=[sponsor_in],
+                txouts=[clusterlib.TxOut(address=sponsor.address, amount=sponsor_in.amount - FEE)],
+                children=[child],
+                fee_lovelace=FEE,
+                collateral_inputs=[collateral],
+                signing_keys=payer_keys,
+            )
+            unspent = [collateral, reference] if reference else [collateral]
+            if variant == "swapped":
+                account_utils.reject_payment(
+                    cluster,
+                    parent,
+                    signed,
+                    errors=("ValidationTagMismatch",),
+                    accounts=(account,),
+                    children=(child,),
+                )
+                assert cluster.g_query.get_stake_addr_info(account) == before
+                assert sorted(cluster.g_query.get_utxo(utxo=unspent)) == sorted(unspent)
+            else:
+                _check_confirmed(
+                    cluster, parent, signed, [child], spent=[owner_in], unspent=unspent
+                )
+                assert not cluster.g_query.get_stake_addr_info(account)
