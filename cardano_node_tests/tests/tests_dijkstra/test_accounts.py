@@ -685,6 +685,61 @@ class TestNestedAccounts:
     @allure.link(helpers.get_vcs_link())
     @pytest.mark.testnets
     @pytest.mark.smoke
+    def test_parent_withdrawal_respects_original_balance(
+        self,
+        cluster: clusterlib.ClusterLib,
+        payer: clusterlib.AddressRecord,
+        child_payers: list[clusterlib.AddressRecord],
+        funded_account: clusterlib.AddressRecord,
+    ):
+        """Bound combined child and parent withdrawals by the original balance.
+
+        The child debits 60 and credits 30. The parent sees enough for either
+        withdrawal, but only the smaller amount keeps the aggregate in bounds.
+        """
+        account_utils.require_cli_flag("--direct-deposit", child=True)
+        temp_template = common.get_test_id(cluster)
+        participant = child_payers[0]
+        address = funded_account.address
+        signers = (funded_account.skey_file,)
+        children = (
+            account_utils.build_child_payment(
+                cluster,
+                name=f"{temp_template}_child",
+                payer=participant,
+                txin=account_utils.get_payment_input(cluster, participant),
+                deposits={address: 30},
+                withdrawals={address: 60},
+                signing_keys=signers,
+            ),
+        )
+        parent_input = account_utils.get_payment_input(cluster, payer)
+        for excess in (1, 0):
+            output, signed = account_utils.build_payment(
+                cluster,
+                name=f"{temp_template}_parent_{excess}",
+                payer=payer,
+                txin=parent_input,
+                withdrawals={address: ACCOUNT_BALANCE - 60 + excess},
+                signing_keys=signers,
+                children=children,
+            )
+            if excess:
+                account_utils.reject_payment(
+                    cluster,
+                    output,
+                    signed,
+                    errors=("WithdrawalAmountsExceedingOriginalBalance",),
+                    accounts=(address,),
+                    children=children,
+                )
+            else:
+                account_utils.submit_payment(cluster, output, signed, children=children)
+        assert account_utils.balance(cluster, address) == 30
+
+    @allure.link(helpers.get_vcs_link())
+    @pytest.mark.testnets
+    @pytest.mark.smoke
     def test_intervals_see_earlier_registration(
         self,
         cluster: clusterlib.ClusterLib,
