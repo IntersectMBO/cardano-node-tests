@@ -218,6 +218,189 @@ class TestSubTransactionLimits:
         node_consistency.check_tx_on_all_nodes(cluster_obj=cluster, tx_raw_output=accepted_output)
         dbsync_utils.check_tx(cluster_obj=cluster, tx_raw_output=accepted_output)
 
+    @allure.link(helpers.get_vcs_link())
+    @markers.SKIPIF_ON_TESTNET
+    @pytest.mark.dbsync
+    def test_batch_reference_script_byte_limit(
+        self,
+        cluster: clusterlib.ClusterLib,
+        cluster_manager: cluster_management.ClusterManager,
+        payment_addrs: list[clusterlib.AddressRecord],
+    ):
+        """Count a repeated reference in every child and enforce the exact byte limit.
+
+        Fund one large script reference and two smaller parent reference
+        scripts. Reuse the large reference across children, and set the
+        parent reference to bring the measured batch total to the live limit
+        or one byte above it. Also check the minimum fee for the exact-size
+        batch, including any nonzero reference-script fee on this cluster.
+        """
+        name = common.get_test_id(cluster)
+        first, second, _ = payment_addrs
+        sponsor = addrs_common.get_payment_addr(
+            name_template=f"{name}_funding",
+            cluster_manager=cluster_manager,
+            cluster_obj=cluster,
+            amount=350_000_000,
+            min_amount=275_000_000,
+            caching_key=helpers.get_current_line_str(),
+        )
+        reference_holder = cluster.g_address.gen_payment_addr_and_keys(
+            name=f"{name}_reference_holder"
+        )
+        params = cluster.g_query.get_protocol_params()
+        max_bytes = params["maxRefScriptSizePerTx"]
+        large_script = (
+            plutus_common.SCRIPTS_V4_DIR
+            / "batch7"
+            / "1.1.0"
+            / "succeedingValueKeepOverlong256EmptyPolicyScript_V4_110.plutus"
+        )
+
+        def _reference(label: str, script: pl.Path) -> tuple[clusterlib.UTXOData, int]:
+            output = clusterlib.TxOut(
+                address=reference_holder.address, amount=50_000_000, reference_script_file=script
+            )
+            minimum = cluster.g_transaction.calculate_min_req_utxo(txouts=[output]).value
+            funded = cluster.g_transaction.send_tx(
+                src_address=sponsor.address,
+                tx_name=f"{name}_{label}",
+                tx_files=clusterlib.TxFiles(signing_key_files=[sponsor.skey_file]),
+                txouts=[dataclasses.replace(output, amount=minimum + 1_000_000)],
+            )
+            (ref,) = [
+                u for u in cluster.g_query.get_utxo(tx_raw_output=funded) if u.reference_script
+            ]
+            return ref, cluster.g_query.get_ref_script_size(utxo=ref)["refInputScriptSize"]
+
+        large_ref, large_size = _reference("large_reference", large_script)
+        count = (max_bytes - 20) // large_size
+        if not 2 <= count <= 50:
+            pytest.skip(f"Cannot fit at least two and at most 50 references of {large_size} bytes")
+        remainder = max_bytes - count * large_size
+
+        def _padding(label: str, target: int) -> clusterlib.UTXOData:
+            # A native "all" script with short after clauses has a controllable
+            # size. Widen one clause's slot encoding to fill the final bytes.
+            for clauses in range(target // 3, target // 3 - 4, -1):
+                # The ledger uses an indefinite list above 23 clauses.
+                list_overhead = 1 if clauses <= 23 else 2
+                smallest = 2 + list_overhead + 3 * clauses
+                extra = target - smallest
+                if 0 <= extra <= 2:
+                    break
+            else:
+                pytest.fail(f"Cannot construct a reference script of {target} bytes")
+            scripts = [
+                {"type": "after", "slot": slot}
+                for slot in [0] * (clauses - 1) + [(0, 24, 256)[extra]]
+            ]
+            script = pl.Path(f"{name}_{label}.json")
+            script.write_text(json.dumps({"type": "all", "scripts": scripts}), encoding="utf-8")
+            ref, measured = _reference(label, script)
+            assert measured == target
+            return ref
+
+        exact_ref = _padding("exact_reference", remainder)
+        above_ref = _padding("above_reference", remainder + 1)
+        owners = [first, second] * ((count + 1) // 2)
+        payment_amount = 2_000_000
+        funding = cluster.g_transaction.send_tx(
+            src_address=sponsor.address,
+            tx_name=f"{name}_child_funding",
+            tx_files=clusterlib.TxFiles(signing_key_files=[sponsor.skey_file]),
+            txouts=[
+                clusterlib.TxOut(address=owner.address, amount=payment_amount)
+                for owner in owners[:count]
+            ],
+            join_txouts=False,
+        )
+        child_inputs = [
+            u for u in sorted(cluster.g_query.get_utxo(tx_raw_output=funding)) if u.utxo_ix < count
+        ]
+        assert len(child_inputs) == count
+        children = [
+            sub_tx_utils.build_child(
+                cluster=cluster,
+                name=f"{name}_child_{i}",
+                txins=[utxo],
+                txouts=[clusterlib.TxOut(address=owner.address, amount=payment_amount)],
+                signing_keys=[owner.skey_file],
+                reference_inputs=[large_ref],
+            )
+            for i, (owner, utxo) in enumerate(zip(owners[:count], child_inputs, strict=True))
+        ]
+        sponsor_input = cluster.g_query.get_utxo_with_highest_amount(sponsor.address)
+        assert not sponsor_input.reference_script
+        stride = int(params["refScriptCostStride"])
+        multiplier = fractions.Fraction(str(params["refScriptCostMultiplier"]))
+        base_price = fractions.Fraction(str(params["minFeeRefScriptCostPerByte"]))
+
+        def _reference_fee(size: int) -> int:
+            return math.floor(
+                sum(
+                    min(stride, size - start) * base_price * multiplier**tier
+                    for tier, start in enumerate(range(0, size, stride))
+                )
+            )
+
+        def _candidate(
+            variant: str, ref: clusterlib.UTXOData, fee: int
+        ) -> tuple[clusterlib.TxRawOutput, pl.Path, int]:
+            out, signed = sub_tx_utils.build_parent(
+                cluster=cluster,
+                name=f"{name}_{variant}",
+                sponsor=sponsor,
+                txins=[sponsor_input],
+                txouts=[
+                    clusterlib.TxOut(address=sponsor.address, amount=sponsor_input.amount - fee)
+                ],
+                children=children,
+                fee_lovelace=fee,
+                reference_inputs=[ref],
+            )
+            size = len(bytes.fromhex(json.loads(signed.read_text(encoding="utf-8"))["cborHex"]))
+            assert size <= params["maxTxSize"]
+            return out, signed, size
+
+        funded_fee = (
+            params["txFeeFixed"]
+            + params["txFeePerByte"] * params["maxTxSize"]
+            + _reference_fee(max_bytes + 1)
+        )
+        references = [large_ref, exact_ref, above_ref]
+        above, above_signed, _ = _candidate("above", above_ref, funded_fee)
+        account_utils.reject_payment(
+            cluster,
+            above,
+            above_signed,
+            errors=("DijkstraTxRefScriptsSizeTooBig",),
+            accounts=(),
+            children=tuple(children),
+        )
+        assert sorted(cluster.g_query.get_utxo(utxo=references)) == sorted(references)
+
+        _, _, size = _candidate("measure", exact_ref, funded_fee)
+        minimum_fee = (
+            params["txFeeFixed"] + params["txFeePerByte"] * size + _reference_fee(max_bytes)
+        )
+        below, below_signed, below_size = _candidate("low_fee", exact_ref, minimum_fee - 1)
+        assert below_size == size
+        account_utils.reject_payment(
+            cluster,
+            below,
+            below_signed,
+            errors=("FeeTooSmallUTxO",),
+            accounts=(),
+            children=tuple(children),
+        )
+        exact, exact_signed, exact_size = _candidate("exact", exact_ref, minimum_fee)
+        assert exact_size == size
+        account_utils.submit_payment(cluster, exact, exact_signed, children=tuple(children))
+        assert sorted(cluster.g_query.get_utxo(utxo=references)) == sorted(references)
+        node_consistency.check_tx_on_all_nodes(cluster_obj=cluster, tx_raw_output=exact)
+        dbsync_utils.check_tx(cluster_obj=cluster, tx_raw_output=exact)
+
 
 @pytest.mark.usefixtures("require_sub_cli")
 class TestSubTransactionPlutusLimits:
