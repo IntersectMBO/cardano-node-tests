@@ -11,13 +11,16 @@ import pytest
 from cardano_clusterlib import clusterlib
 
 from cardano_node_tests.cluster_management import cluster_management
+from cardano_node_tests.cluster_management import resources_management
 from cardano_node_tests.tests import addrs_common
 from cardano_node_tests.tests import common
 from cardano_node_tests.tests import markers
 from cardano_node_tests.tests import plutus_common
 from cardano_node_tests.tests.tests_dijkstra import account_utils
 from cardano_node_tests.tests.tests_dijkstra import sub_tx_utils
+from cardano_node_tests.utils import cluster_nodes
 from cardano_node_tests.utils import clusterlib_utils
+from cardano_node_tests.utils import dbsync_utils
 from cardano_node_tests.utils import faucet
 from cardano_node_tests.utils import helpers
 from cardano_node_tests.utils.versions import VERSIONS
@@ -720,6 +723,142 @@ class TestLegacyAccountWithdrawals:
 
 class TestAccountScriptContext:
     """Check the account fields delivered to an ordinary Plutus V4 script."""
+
+    @allure.link(helpers.get_vcs_link())
+    @markers.SKIPIF_ON_TESTNET
+    @markers.SKIPIF_PLUTUSV4_UNUSABLE
+    @pytest.mark.plutus
+    @pytest.mark.dbsync
+    def test_account_validation_and_collateral(
+        self, cluster_manager: cluster_management.ClusterManager
+    ):
+        """Check Phase 1 rejection and Phase 2 collateral settlement for a nested batch.
+
+        CIP-0167 removes the author-supplied validity flag from Dijkstra
+        submissions. Use peer submission to let a block producer classify
+        the failing transaction and include it with collateral-only effects.
+        """
+        account_utils.require_cli_flag("--account-balance-interval")
+        account_utils.require_cli_flag("--direct-deposit", child=True)
+        submit_cmd = common.require_test_app("cardano-n2n-submit")
+        pools = cluster_management.Resources.ALL_POOLS
+        cluster = cluster_manager.get(
+            use_resources=[
+                cluster_management.Resources.PLUTUS,
+                resources_management.OneOf(resources=pools),
+            ]
+        )
+        pool = cluster_manager.get_used_resources(from_set=pools)[0]
+        ports = cluster_nodes.get_cluster_type().cluster_scripts.get_instance_ports(
+            instance_num=cluster_manager.cluster_instance_num
+        )
+        peer = f"127.0.0.1:{ports.node_ports[int(pool.removeprefix('node-pool'))].node}"
+        name = common.get_test_id(cluster)
+        payer, participant, collateral_owner = addrs_common.get_payment_addrs(
+            name_template=name, cluster_manager=cluster_manager, cluster_obj=cluster, num=3
+        )
+        parent_account = account_utils.register_key_account(cluster, payer, f"{name}_parent")
+        child_account = account_utils.register_key_account(cluster, payer, f"{name}_child")
+        address = parent_account.address
+        script_address = cluster.g_address.gen_payment_addr(
+            addr_name=f"{name}_context", payment_script_file=CONTEXT_SCRIPT
+        )
+        locked = cluster.g_transaction.send_tx(
+            src_address=payer.address,
+            tx_name=f"{name}_lock",
+            tx_files=clusterlib.TxFiles(signing_key_files=[payer.skey_file]),
+            txouts=[
+                clusterlib.TxOut(address=script_address, amount=2_000_000, inline_datum_value="0")
+            ],
+        )
+        script_inputs = clusterlib.filter_utxos(
+            cluster.g_query.get_utxo(tx_raw_output=locked), address=script_address
+        )
+        assert len(script_inputs) == 1
+        children = (
+            account_utils.build_child_payment(
+                cluster,
+                name=f"{name}_child",
+                payer=participant,
+                txin=cluster.g_query.get_utxo_with_highest_amount(participant.address),
+                deposits={child_account.address: 10},
+            ),
+        )
+        credential = _credential_data(address)
+        txin = cluster.g_query.get_utxo_with_highest_amount(payer.address)
+        collateral = [cluster.g_query.get_utxo_with_highest_amount(collateral_owner.address)]
+        cases = (
+            ("interval", 1, 5, "BalancesOutsideAccountBalanceIntervals"),
+            ("script", 0, 6, "The PlutusV4 script failed"),
+        )
+
+        for label, asserted_balance, expected_deposit, error in cases:
+            redeemer = pl.Path(f"{name}_{label}.redeemer.cbor")
+            redeemer.write_bytes(
+                cbor2.dumps(
+                    [
+                        {},
+                        {credential: expected_deposit},
+                        {credential: cbor2.CBORTag(124, [asserted_balance])},
+                    ]
+                )
+            )
+            output, signed = account_utils.build_payment(
+                cluster,
+                name=f"{name}_{label}",
+                payer=payer,
+                txin=txin,
+                deposits={address: 5},
+                intervals={address: f"={asserted_balance}"},
+                children=children,
+                script_spend=clusterlib.ScriptTxIn(
+                    txins=script_inputs,
+                    script_file=CONTEXT_SCRIPT,
+                    inline_datum_present=True,
+                    redeemer_cbor_file=redeemer,
+                    execution_units=(20_000_000, 100_000),
+                ),
+                collateral=collateral,
+                signing_keys=(collateral_owner.skey_file,),
+            )
+            account_utils.reject_payment(
+                cluster,
+                output,
+                signed,
+                errors=(error,),
+                accounts=(address, child_account.address),
+                children=children,
+            )
+
+        # Send only the Phase 2 failure to the peer. An acknowledgement alone
+        # does not prove that the transaction was included in a block.
+        txid = cluster.g_transaction.get_txid(tx_file=signed)
+        response = json.loads(
+            helpers.run_command(
+                [
+                    *submit_cmd,
+                    "--peer",
+                    peer,
+                    "--network-magic",
+                    cluster.network_magic,
+                    "--tx-file",
+                    signed,
+                ]
+            )
+        )
+        assert response == {"tx_id": txid, "status": "acknowledged"}, response
+        clusterlib_utils.check_txins_spent(cluster_obj=cluster, txins=collateral)
+
+        ordinary_inputs = [txin, *script_inputs, *children[0].output.txins]
+        assert sorted(cluster.g_query.get_utxo(utxo=ordinary_inputs)) == sorted(ordinary_inputs)
+        assert not cluster.g_query.get_utxo(tx_raw_output=output)
+        assert not cluster.g_query.get_utxo(txin=f"{children[0].txid}#0")
+        assert not cluster.g_query.get_utxo(txin=f"{txid}#{output.txouts_count}")
+        assert account_utils.balance(cluster, address) == 0
+        assert account_utils.balance(cluster, child_account.address) == 0
+        if db_tx := dbsync_utils.get_tx(cluster_obj=cluster, tx_raw_output=output):
+            assert not db_tx.txouts
+            assert db_tx.fee == collateral[0].amount
 
     @allure.link(helpers.get_vcs_link())
     @markers.SKIPIF_PLUTUSV4_UNUSABLE
