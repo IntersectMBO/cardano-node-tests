@@ -1,16 +1,22 @@
 """Measured transaction-size and fee boundaries for complete nested batches."""
 
+import fractions
 import json
+import math
 import pathlib as pl
 
 import allure
 import cbor2
 import pytest
+import pytest_subtests
 from cardano_clusterlib import clusterlib
 
 from cardano_node_tests.cluster_management import cluster_management
 from cardano_node_tests.tests import addrs_common
 from cardano_node_tests.tests import common
+from cardano_node_tests.tests import markers
+from cardano_node_tests.tests import plutus_common
+from cardano_node_tests.tests.tests_dijkstra import account_utils
 from cardano_node_tests.tests.tests_dijkstra import sub_tx_utils
 from cardano_node_tests.utils import clusterlib_utils
 from cardano_node_tests.utils import dbsync_utils
@@ -210,3 +216,175 @@ class TestSubTransactionLimits:
         ]
         node_consistency.check_tx_on_all_nodes(cluster_obj=cluster, tx_raw_output=accepted_output)
         dbsync_utils.check_tx(cluster_obj=cluster, tx_raw_output=accepted_output)
+
+
+@pytest.mark.usefixtures("require_sub_cli")
+class TestSubTransactionPlutusLimits:
+    """Measure the parent limits for child-only Plutus execution."""
+
+    @pytest.fixture
+    def cluster_plutus(
+        self, cluster_manager: cluster_management.ClusterManager
+    ) -> clusterlib.ClusterLib:
+        """Protect the execution and fee parameters used by the boundary tests."""
+        return cluster_manager.get(use_resources=[cluster_management.Resources.PLUTUS])
+
+    @pytest.fixture
+    def plutus_addrs(
+        self,
+        cluster_manager: cluster_management.ClusterManager,
+        cluster_plutus: clusterlib.ClusterLib,
+    ) -> list[clusterlib.AddressRecord]:
+        """Cache two child owners, a fee sponsor and a collateral owner."""
+        return addrs_common.get_payment_addrs(
+            name_template=common.get_test_id(cluster_plutus),
+            cluster_manager=cluster_manager,
+            cluster_obj=cluster_plutus,
+            num=4,
+            amount=15_000_000,
+            min_amount=10_000_000,
+            caching_key=helpers.get_current_line_str(),
+        )
+
+    @allure.link(helpers.get_vcs_link())
+    @markers.SKIPIF_PLUTUSV4_UNUSABLE
+    @pytest.mark.plutus
+    @pytest.mark.testnets
+    @pytest.mark.smoke
+    @pytest.mark.dbsync
+    def test_aggregate_child_execution_limits(
+        self,
+        cluster_plutus: clusterlib.ClusterLib,
+        plutus_addrs: list[clusterlib.AddressRecord],
+        subtests: pytest_subtests.SubTests,
+    ):
+        """Check exact aggregate memory, steps, and script fee for child-only executions.
+
+        Fund two spending actions whose individual declarations fit. Reject
+        budgets one unit over either transaction limit, with sufficient fees.
+        Then reject one lovelace below the minimum fee for the exact-limit
+        batch, and confirm the same children at the minimum with no parent
+        redeemers and no collateral effects.
+        """
+        cluster = cluster_plutus
+        name = common.get_test_id(cluster)
+        first, second, sponsor, collateral_owner = plutus_addrs
+        script = plutus_common.ALWAYS_SUCCEEDS_PLUTUS_V4
+        address = cluster.g_address.gen_payment_addr(
+            addr_name=f"{name}_script", payment_script_file=script
+        )
+        funding = cluster.g_transaction.send_tx(
+            src_address=first.address,
+            tx_name=f"{name}_lock",
+            tx_files=clusterlib.TxFiles(signing_key_files=[first.skey_file]),
+            txouts=[
+                clusterlib.TxOut(address=address, amount=2_000_000, inline_datum_value=str(ix))
+                for ix in range(2)
+            ],
+            join_txouts=False,
+        )
+        locked = clusterlib.filter_utxos(
+            cluster.g_query.get_utxo(tx_raw_output=funding), address=address
+        )
+        first_input, second_input, sponsor_input, collateral = [
+            cluster.g_query.get_utxo_with_highest_amount(owner.address) for owner in plutus_addrs
+        ]
+        params = cluster.g_query.get_protocol_params()
+        max_steps = params["maxTxExecutionUnits"]["steps"]
+        max_memory = params["maxTxExecutionUnits"]["memory"]
+        first_budget = (max_steps // 2, max_memory // 2)
+        second_budget = (max_steps - first_budget[0], max_memory - first_budget[1])
+        steps_price = fractions.Fraction(str(params["executionUnitPrices"]["priceSteps"]))
+        memory_price = fractions.Fraction(str(params["executionUnitPrices"]["priceMemory"]))
+        script_fee = math.ceil(max_steps * steps_price + max_memory * memory_price)
+        # A fee at the maximum serialized size cannot hide an over-budget result.
+        funded_fee = (
+            params["txFeeFixed"] + params["txFeePerByte"] * params["maxTxSize"] + script_fee + 1
+        )
+        first_locked, second_locked = locked
+
+        def _spend(txin: clusterlib.UTXOData, budget: tuple[int, int]) -> clusterlib.ScriptTxIn:
+            return clusterlib.ScriptTxIn(
+                txins=[txin],
+                script_file=script,
+                inline_datum_present=True,
+                redeemer_cbor_file=plutus_common.REDEEMER_42_CBOR,
+                execution_units=budget,
+            )
+
+        first_child = account_utils.build_child_payment(
+            cluster,
+            name=f"{name}_first",
+            payer=first,
+            txin=first_input,
+            script_spend=_spend(first_locked, first_budget),
+        )
+
+        def _build(
+            variant: str,
+            children: tuple[sub_tx_utils.SignedChild, sub_tx_utils.SignedChild],
+            fee: int,
+        ) -> tuple[clusterlib.TxRawOutput, pl.Path]:
+            return sub_tx_utils.build_parent(
+                cluster=cluster,
+                name=f"{name}_{variant}_parent",
+                sponsor=sponsor,
+                txins=[sponsor_input],
+                txouts=[
+                    clusterlib.TxOut(address=sponsor.address, amount=sponsor_input.amount - fee)
+                ],
+                children=list(children),
+                fee_lovelace=fee,
+                collateral_inputs=[collateral],
+                signing_keys=[sponsor.skey_file, collateral_owner.skey_file],
+            )
+
+        for variant, extra_steps, extra_memory in (
+            ("steps", 1, 0),
+            ("memory", 0, 1),
+            ("exact", 0, 0),
+        ):
+            second_child = account_utils.build_child_payment(
+                cluster,
+                name=f"{name}_{variant}_second",
+                payer=second,
+                txin=second_input,
+                script_spend=_spend(
+                    second_locked, (second_budget[0] + extra_steps, second_budget[1] + extra_memory)
+                ),
+            )
+            children = (first_child, second_child)
+            output, signed = _build(variant, children, funded_fee)
+            if variant != "exact":
+                with subtests.test(limit=variant):
+                    account_utils.reject_payment(
+                        cluster,
+                        output,
+                        signed,
+                        errors=("ExUnitsTooBigUTxO",),
+                        accounts=(),
+                        children=children,
+                    )
+
+        def _signed_size(tx_file: pl.Path) -> int:
+            return len(bytes.fromhex(json.loads(tx_file.read_text(encoding="utf-8"))["cborHex"]))
+
+        # Signed parent and child witnesses count toward the linear part of the fee.
+        size = _signed_size(signed)
+        minimum_fee = params["txFeeFixed"] + params["txFeePerByte"] * size + script_fee
+        below_output, below_signed = _build("below_fee", children, minimum_fee - 1)
+        assert _signed_size(below_signed) == size
+        account_utils.reject_payment(
+            cluster,
+            below_output,
+            below_signed,
+            errors=("FeeTooSmallUTxO",),
+            accounts=(),
+            children=children,
+        )
+        exact_output, exact_signed = _build("exact_fee", children, minimum_fee)
+        assert _signed_size(exact_signed) == size
+        account_utils.submit_payment(cluster, exact_output, exact_signed, children=children)
+        node_consistency.check_tx_on_all_nodes(cluster_obj=cluster, tx_raw_output=exact_output)
+        if db_tx := dbsync_utils.get_tx(cluster_obj=cluster, tx_raw_output=exact_output):
+            assert db_tx.fee == minimum_fee
