@@ -63,6 +63,7 @@ def build_payment(
     script_withdrawal: clusterlib.ScriptWithdrawal | None = None,
     collateral: list[clusterlib.UTXOData] | None = None,
     script_spend: clusterlib.ScriptTxIn | None = None,
+    invalid_hereafter: int | None = None,
 ) -> tuple[clusterlib.TxRawOutput, pl.Path]:
     """Build and sign a payment with an exact change output and account credits."""
     deposits = deposits or {}
@@ -110,6 +111,8 @@ def build_payment(
         args.extend(["--starting-account-balance-interval", f"{address}{interval}"])
     for certificate in certificates:
         args.extend(["--certificate-file", str(certificate)])
+    if invalid_hereafter is not None:
+        args.extend(["--invalid-hereafter", str(invalid_hereafter)])
     if script_withdrawal:
         args.extend(_script_withdrawal_args(cluster, script_withdrawal))
     for txout in collateral:
@@ -155,6 +158,7 @@ def build_payment(
         script_txins=[script_spend] if script_spend else (),
         collateral_txins=collateral,
         signed_sub_tx_files=[child.signed_file for child in children],
+        invalid_hereafter=invalid_hereafter,
     )
     return output, signed
 

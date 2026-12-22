@@ -369,6 +369,39 @@ class TestAccountWithdrawals:
     @pytest.mark.testnets
     @pytest.mark.smoke
     @pytest.mark.dbsync
+    def test_signed_full_withdrawal_survives_deposit(
+        self,
+        cluster: clusterlib.ClusterLib,
+        payer: clusterlib.AddressRecord,
+        child_payers: list[clusterlib.AddressRecord],
+        funded_account: clusterlib.AddressRecord,
+    ):
+        """A third-party deposit can turn a signed full withdrawal into a partial one."""
+        name = common.get_test_id(cluster)
+        address = funded_account.address
+        credit = 100_000
+        output, signed = account_utils.build_payment(
+            cluster,
+            name=f"{name}_withdraw",
+            payer=payer,
+            txin=cluster.g_query.get_utxo_with_highest_amount(payer.address),
+            withdrawals={address: ACCOUNT_BALANCE},
+            signing_keys=(funded_account.skey_file,),
+            invalid_hereafter=cluster.g_query.get_slot_no() + 1_000,
+        )
+        account_utils.deposit_to_account(
+            cluster, child_payers[0], name=f"{name}_credit", address=address, amount=credit
+        )
+        assert account_utils.balance(cluster, address) == ACCOUNT_BALANCE + credit
+
+        account_utils.submit_payment(cluster, output, signed)
+        assert account_utils.balance(cluster, address) == credit
+        dbsync_utils.check_tx(cluster_obj=cluster, tx_raw_output=output)
+
+    @allure.link(helpers.get_vcs_link())
+    @pytest.mark.testnets
+    @pytest.mark.smoke
+    @pytest.mark.dbsync
     @pytest.mark.parametrize("amount", (0, 1, ACCOUNT_BALANCE - 1, ACCOUNT_BALANCE))
     def test_key_withdrawal_amount(
         self,
