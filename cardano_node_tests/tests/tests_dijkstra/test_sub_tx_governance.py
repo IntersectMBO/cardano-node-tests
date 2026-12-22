@@ -13,6 +13,7 @@ from cardano_node_tests.tests import common
 from cardano_node_tests.tests import markers
 from cardano_node_tests.tests.tests_dijkstra import account_utils
 from cardano_node_tests.tests.tests_dijkstra import sub_tx_utils
+from cardano_node_tests.utils import clusterlib_utils
 from cardano_node_tests.utils import dbsync_utils
 from cardano_node_tests.utils import governance_utils
 from cardano_node_tests.utils import helpers
@@ -93,6 +94,139 @@ def registered_drep(
 
 class TestSubTransactionGovernance:
     """Apply governance changes in child order and then process the parent."""
+
+    @allure.link(helpers.get_vcs_link())
+    @pytest.mark.dbsync
+    @pytest.mark.parametrize("update_in_parent", (False, True), ids=("child", "parent"))
+    def test_pool_update_does_not_repeat_deposit(
+        self,
+        cluster: clusterlib.ClusterLib,
+        cluster_manager: cluster_management.ClusterManager,
+        governance_payers: list[clusterlib.AddressRecord],
+        proposal_return_account: clusterlib.AddressRecord,
+        request: pytest.FixtureRequest,
+        update_in_parent: bool,
+    ):
+        """Charge a new pool's deposit once when it is updated later in the batch.
+
+        Fund registration in a child and put a changed cost in a sibling or
+        the parent. Underpay or overpay the deposit and require rejection.
+        Confirm the exact single deposit and both pool parameter sets, then
+        schedule retirement of the test-owned pool.
+        """
+        name = common.get_test_id(cluster)
+        params = cluster.g_query.get_protocol_params()
+        deposit = params["stakePoolDeposit"]
+        initial_cost = params["minPoolCost"] + 1
+        payer = addrs_common.get_payment_addr(
+            name_template=f"{name}_registration_payer",
+            cluster_manager=cluster_manager,
+            cluster_obj=cluster,
+            amount=deposit + 20_000_000,
+            min_amount=deposit + 10_000_000,
+            caching_key=helpers.get_current_line_str(),
+        )
+        updater, _, sponsor, _ = governance_payers
+        pool_owner = proposal_return_account
+        cold = cluster.g_node.gen_cold_key_pair_and_counter(node_name=name)
+        vrf = cluster.g_node.gen_vrf_key_pair(node_name=name)
+        bls = clusterlib_utils.gen_bls_skey_file(cluster_obj=cluster, node_name=name)
+        pool_id = cluster.g_stake_pool.get_stake_pool_id(cold_vkey_file=cold.vkey_file)
+        register, update = [
+            cluster.g_stake_pool.gen_pool_registration_cert(
+                pool_data=clusterlib.PoolData(
+                    pool_name=f"{name}_{label}", pool_pledge=0, pool_cost=cost, pool_margin=0.01
+                ),
+                vrf_vkey_file=vrf.vkey_file,
+                cold_vkey_file=cold.vkey_file,
+                owner_stake_vkey_files=[pool_owner.vkey_file],
+                reward_account_vkey_file=pool_owner.vkey_file,
+                bls_skey_file=bls,
+            )
+            for label, cost in (("register", initial_cost), ("update", initial_cost + 1))
+        ]
+        pool_signers = [cold.skey_file, pool_owner.skey_file]
+
+        def _retire() -> None:
+            if not cluster.g_query.get_pool_state(pool_id).pool_params:
+                return
+            cert = cluster.g_stake_pool.gen_pool_deregistration_cert(
+                pool_name=name, cold_vkey_file=cold.vkey_file, epoch=cluster.g_query.get_epoch() + 1
+            )
+            cluster.g_transaction.send_tx(
+                src_address=sponsor.address,
+                tx_name=f"{name}_cleanup",
+                tx_files=clusterlib.TxFiles(
+                    certificate_files=[cert], signing_key_files=[sponsor.skey_file, cold.skey_file]
+                ),
+            )
+
+        request.addfinalizer(_retire)
+        payer_in, updater_in, sponsor_in = [
+            cluster.g_query.get_utxo_with_highest_amount(a.address)
+            for a in (payer, updater, sponsor)
+        ]
+        fee = 650_000
+        clusterlib_utils.wait_for_epoch_interval(
+            cluster_obj=cluster, start=5, stop=common.get_epoch_stop_sec_buffer(cluster_obj=cluster)
+        )
+        for variant, charge in (
+            ("underpaid", deposit - 1),
+            ("overpaid", deposit + 1),
+            ("once", deposit),
+        ):
+            registration = sub_tx_utils.build_child(
+                cluster=cluster,
+                name=f"{name}_{variant}_registration",
+                txins=[payer_in],
+                txouts=[clusterlib.TxOut(address=payer.address, amount=payer_in.amount - charge)],
+                signing_keys=[payer.skey_file, *pool_signers],
+                tx_files=clusterlib.TxFiles(certificate_files=[register]),
+            )
+            children = [registration]
+            if not update_in_parent:
+                children.append(
+                    sub_tx_utils.build_child(
+                        cluster=cluster,
+                        name=f"{name}_{variant}_update",
+                        txins=[updater_in],
+                        txouts=[
+                            clusterlib.TxOut(address=updater.address, amount=updater_in.amount)
+                        ],
+                        signing_keys=[updater.skey_file, *pool_signers],
+                        tx_files=clusterlib.TxFiles(certificate_files=[update]),
+                    )
+                )
+            parent, signed = sub_tx_utils.build_parent(
+                cluster=cluster,
+                name=f"{name}_{variant}_parent",
+                sponsor=sponsor,
+                txins=[sponsor_in],
+                txouts=[clusterlib.TxOut(address=sponsor.address, amount=sponsor_in.amount - fee)],
+                children=children,
+                signing_keys=[sponsor.skey_file, *pool_signers] if update_in_parent else None,
+                tx_files=clusterlib.TxFiles(certificate_files=[update])
+                if update_in_parent
+                else None,
+                fee_lovelace=fee,
+            )
+            if variant != "once":
+                account_utils.reject_payment(
+                    cluster,
+                    parent,
+                    signed,
+                    errors=("ValueNotConservedUTxO",),
+                    accounts=(),
+                    children=tuple(children),
+                )
+                assert not cluster.g_query.get_pool_state(pool_id).pool_params
+            else:
+                account_utils.submit_payment(cluster, parent, signed, children=tuple(children))
+                state = cluster.g_query.get_pool_state(pool_id)
+                assert state.pool_params["cost"] == initial_cost
+                assert state.future_pool_params["cost"] == initial_cost + 1
+                node_consistency.check_tx_on_all_nodes(cluster_obj=cluster, tx_raw_output=parent)
+                dbsync_utils.check_tx(cluster_obj=cluster, tx_raw_output=parent)
 
     @allure.link(helpers.get_vcs_link())
     @pytest.mark.dbsync
