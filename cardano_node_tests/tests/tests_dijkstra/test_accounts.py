@@ -303,3 +303,55 @@ class TestAccountWithdrawals:
         )
         account_utils.submit_payment(cluster, output, authorized)
         assert account_utils.balance(cluster, funded_account.address) == ACCOUNT_BALANCE - amount
+
+
+class TestAccountBalanceIntervals:
+    """Check exact and ranged assertions against registered account balances."""
+
+    @allure.link(helpers.get_vcs_link())
+    @pytest.mark.testnets
+    @pytest.mark.smoke
+    @pytest.mark.parametrize(
+        ("interval", "valid"),
+        (
+            (f"={ACCOUNT_BALANCE}", True),
+            (f">={ACCOUNT_BALANCE},<{ACCOUNT_BALANCE + 1}", True),
+            (f">={ACCOUNT_BALANCE}", True),
+            (f"<{ACCOUNT_BALANCE + 1}", True),
+            (f"={ACCOUNT_BALANCE - 1}", False),
+            (f"={ACCOUNT_BALANCE + 1}", False),
+            (f">={ACCOUNT_BALANCE + 1}", False),
+            (f"<{ACCOUNT_BALANCE}", False),
+            (f">={ACCOUNT_BALANCE - 1},<{ACCOUNT_BALANCE}", False),
+        ),
+    )
+    def test_balance_interval_boundaries(
+        self,
+        cluster: clusterlib.ClusterLib,
+        payer: clusterlib.AddressRecord,
+        funded_account: clusterlib.AddressRecord,
+        interval: str,
+        valid: bool,
+    ):
+        """Check exact, lower-inclusive, and upper-exclusive assertions without a witness."""
+        address = funded_account.address
+        account_utils.require_cli_flag("--account-balance-interval")
+        temp_template = common.get_test_id(cluster)
+        output, signed = account_utils.build_payment(
+            cluster,
+            name=f"{temp_template}_assert",
+            payer=payer,
+            txin=account_utils.get_payment_input(cluster, payer),
+            intervals={address: interval},
+        )
+        if valid:
+            account_utils.submit_payment(cluster, output, signed)
+        else:
+            account_utils.reject_payment(
+                cluster,
+                output,
+                signed,
+                errors=("BalancesOutsideAccountBalanceIntervals",),
+                accounts=(address,),
+            )
+        assert account_utils.balance(cluster, address) == ACCOUNT_BALANCE

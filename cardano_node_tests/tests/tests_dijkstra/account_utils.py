@@ -35,6 +35,7 @@ def build_payment(
     withdrawals: dict[str, int] | None = None,
     signing_keys: tuple[pl.Path, ...] = (),
     children: tuple[sub_tx_utils.SignedChild, ...] = (),
+    intervals: dict[str, str] | None = None,
 ) -> tuple[clusterlib.TxRawOutput, pl.Path]:
     """Build and sign a payment with an exact change output and account credits."""
     deposits = deposits or {}
@@ -61,6 +62,8 @@ def build_payment(
         args.extend(["--withdrawal", f"{address}+{amount}"])
     for child in children:
         args.extend(["--signed-sub-tx-file", str(child.signed_file)])
+    for address, interval in (intervals or {}).items():
+        args.extend(["--account-balance-interval", f"{address}{interval}"])
 
     # The CLI exposes the account fields before clusterlib's top-level builder does.
     cluster.cli(args)
