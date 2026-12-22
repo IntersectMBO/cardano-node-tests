@@ -270,6 +270,68 @@ class TestLegacyAccountWithdrawals:
     @pytest.mark.plutus
     @pytest.mark.testnets
     @pytest.mark.parametrize("script_version", LEGACY_VERSIONS)
+    def test_legacy_full_balance_after_child(
+        self, script_account: ScriptAccount, independent_payer: clusterlib.AddressRecord
+    ):
+        """Check legacy full-or-zero withdrawals against the balance left by the child."""
+        account = script_account
+        cluster = account.cluster
+        temp_template = common.get_test_id(cluster)
+        key_account = account_utils.register_key_account(
+            cluster, account.payer, f"{temp_template}_receiver"
+        )
+        address = key_account.address
+        account_utils.deposit_to_account(
+            cluster, account.payer, name=f"{temp_template}_seed", address=address, amount=100
+        )
+
+        # Restore the starting balance between the two accepted batches.
+        for withdrawal in (69, 0, 70):
+            children = (
+                account_utils.build_child_payment(
+                    cluster,
+                    name=f"{temp_template}_child_{withdrawal}",
+                    payer=independent_payer,
+                    txin=account_utils.get_payment_input(cluster, independent_payer),
+                    withdrawals={address: 30},
+                    signing_keys=(key_account.skey_file,),
+                ),
+            )
+            output, signed = account_utils.build_payment(
+                cluster,
+                name=f"{temp_template}_parent_{withdrawal}",
+                payer=account.payer,
+                txin=account_utils.get_payment_input(cluster, account.payer),
+                withdrawals={address: withdrawal},
+                script_withdrawal=account.withdrawal(0),
+                signing_keys=(key_account.skey_file, *account.signing_keys),
+                children=children,
+            )
+            if withdrawal == 69:
+                account_utils.reject_payment(
+                    cluster,
+                    output,
+                    signed,
+                    errors=LEGACY_PARTIAL_ERRORS,
+                    accounts=(address, account.address),
+                    children=children,
+                )
+                continue
+            account_utils.submit_payment(cluster, output, signed, children=children)
+            assert account_utils.balance(cluster, address) == 70 - withdrawal
+            if withdrawal == 0:
+                account_utils.deposit_to_account(
+                    cluster,
+                    account.payer,
+                    name=f"{temp_template}_restore",
+                    address=address,
+                    amount=30,
+                )
+
+    @allure.link(helpers.get_vcs_link())
+    @pytest.mark.plutus
+    @pytest.mark.testnets
+    @pytest.mark.parametrize("script_version", LEGACY_VERSIONS)
     def test_isolate_deposits_from_legacy_context(
         self, script_account: ScriptAccount, independent_payer: clusterlib.AddressRecord
     ):
