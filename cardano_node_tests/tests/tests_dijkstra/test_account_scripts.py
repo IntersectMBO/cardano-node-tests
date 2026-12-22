@@ -5,6 +5,7 @@ import pathlib as pl
 import typing as tp
 
 import allure
+import cbor2
 import pytest
 from cardano_clusterlib import clusterlib
 
@@ -14,6 +15,7 @@ from cardano_node_tests.tests import common
 from cardano_node_tests.tests import markers
 from cardano_node_tests.tests import plutus_common
 from cardano_node_tests.tests.tests_dijkstra import account_utils
+from cardano_node_tests.utils import faucet
 from cardano_node_tests.utils import helpers
 from cardano_node_tests.utils.versions import VERSIONS
 
@@ -33,6 +35,14 @@ LEGACY_PARTIAL_ERRORS = (
     "WithdrawalPositiveNonDrainingAmountsInLegacyMode",
     "WithdrawalAmountsInexactInLegacyMode",
 )
+CONTEXT_SCRIPT = plutus_common.SCRIPTS_V4_DIR / "check-account-fields.plutus"
+
+
+def _credential_data(address: str) -> cbor2.CBORTag:
+    """Encode the credential only, using the Plutus credential constructors."""
+    reward_account = bytes.fromhex(helpers.decode_bech32(address))
+    is_script = reward_account[0] >> 4 == 15
+    return cbor2.CBORTag(122 if is_script else 121, (reward_account[1:],))
 
 
 @dataclasses.dataclass(frozen=True)
@@ -86,10 +96,24 @@ def script_account(
         cluster_manager=cluster_manager,
         cluster_obj=cluster,
         num=2,
-        amount=20_000_000,
-        min_amount=10_000_000,
+        fund_idx=[],
         caching_key=helpers.get_current_line_str(),
     )
+    # Raw account payments spend one input at a time, so total balance is not enough.
+    needs_funding = [
+        payee
+        for payee in (payer, collateral_owner)
+        if not any(u.amount >= 10_000_000 for u in cluster.g_query.get_utxo(address=payee.address))
+    ]
+    if needs_funding:
+        faucet.fund_from_faucet(
+            *needs_funding,
+            cluster_obj=cluster,
+            all_faucets=cluster_manager.cache.addrs_data,
+            amount=20_000_000,
+            tx_name=f"{temp_template}_script_funds",
+            force=True,
+        )
     native_signers = ()
     redeemer = ""
     collateral = []
@@ -564,3 +588,131 @@ class TestLegacyAccountWithdrawals:
             else:
                 account_utils.submit_payment(cluster, output, signed)
                 assert account_utils.balance(cluster, account.address) == amount - withdrawal
+
+
+class TestAccountScriptContext:
+    """Check the account fields delivered to an ordinary Plutus V4 script."""
+
+    @allure.link(helpers.get_vcs_link())
+    @markers.SKIPIF_PLUTUSV4_UNUSABLE
+    @pytest.mark.plutus
+    @pytest.mark.testnets
+    @pytest.mark.parametrize("script_version", ("v4",))
+    def test_account_fields_in_v4_context(self, script_account: ScriptAccount):
+        """Check ADA deltas, credential keys, absent maps, and all interval constructors.
+
+        The fixture's UPLC source compares just the three account fields of
+        the local TxInfo to the redeemer. Its text envelope is produced with
+        uplc 1.3.3 using flatten(parse(source)), with no optimizer.
+        """
+        account = script_account
+        cluster = account.cluster
+        account_utils.require_cli_flag("--account-balance-interval")
+        temp_template = common.get_test_id(cluster)
+        key_account = account_utils.register_key_account(
+            cluster, account.payer, f"{temp_template}_receiver"
+        )
+        key_address = key_account.address
+        key_balance = 100
+        script_balance = 0
+        account_utils.deposit_to_account(
+            cluster,
+            account.payer,
+            name=f"{temp_template}_seed",
+            address=key_address,
+            amount=key_balance,
+        )
+        script_address = cluster.g_address.gen_payment_addr(
+            addr_name=f"{temp_template}_context", payment_script_file=CONTEXT_SCRIPT
+        )
+        key_credential = _credential_data(key_address)
+        script_credential = _credential_data(account.address)
+
+        for label in ("absent", "exact", "lower", "upper", "range"):
+            funding = cluster.g_transaction.send_tx(
+                src_address=account.payer.address,
+                tx_name=f"{temp_template}_{label}_lock",
+                tx_files=clusterlib.TxFiles(signing_key_files=[account.payer.skey_file]),
+                txouts=[
+                    clusterlib.TxOut(
+                        address=script_address, amount=2_000_000, inline_datum_value="0"
+                    )
+                ],
+            )
+            script_inputs = clusterlib.filter_utxos(
+                cluster.g_query.get_utxo(tx_raw_output=funding), address=script_address
+            )
+            assert len(script_inputs) == 1
+            txin = account_utils.get_payment_input(cluster, account.payer)
+
+            # The constructor tags are independent of the wire representation in the body.
+            forms = {
+                "exact": (key_address, f"={key_balance}", 124, [key_balance]),
+                "lower": (account.address, f">={script_balance}", 121, [script_balance]),
+                "upper": (account.address, f"<{script_balance + 1}", 122, [script_balance + 1]),
+                "range": (
+                    key_address,
+                    f">={key_balance},<{key_balance + 1}",
+                    123,
+                    [key_balance, key_balance + 1],
+                ),
+            }
+            if label == "absent":
+                intervals = {}
+                withdrawals = {}
+                deposits = {}
+                expected: list[dict] = [{}, {}, {}]
+            else:
+                address, interval, tag, bounds = forms[label]
+                intervals = {address: interval}
+                withdrawals = {key_address: 1}
+                deposits = {account.address: 3}
+                credential = key_credential if address == key_address else script_credential
+                expected = [
+                    {key_credential: 1},
+                    {script_credential: 3},
+                    {credential: cbor2.CBORTag(tag, bounds)},
+                ]
+
+            # A range and exact coin can both hold, but the wrong constructor must fail.
+            if label == "range":
+                wrong = [*expected[:2], {key_credential: cbor2.CBORTag(124, [key_balance])}]
+                expectations = (("wrong", wrong), ("right", expected))
+            else:
+                expectations = (("right", expected),)
+            for check, redeemer in expectations:
+                name = f"{temp_template}_{label}_{check}"
+                redeemer_file = pl.Path(f"{name}.redeemer.cbor")
+                redeemer_file.write_bytes(cbor2.dumps(redeemer))
+                output, signed = account_utils.build_payment(
+                    cluster,
+                    name=name,
+                    payer=account.payer,
+                    txin=txin,
+                    deposits=deposits,
+                    withdrawals=withdrawals,
+                    intervals=intervals,
+                    script_spend=clusterlib.ScriptTxIn(
+                        txins=script_inputs,
+                        script_file=CONTEXT_SCRIPT,
+                        inline_datum_present=True,
+                        redeemer_cbor_file=redeemer_file,
+                        execution_units=(20_000_000, 100_000),
+                    ),
+                    collateral=account.collateral,
+                    signing_keys=(key_account.skey_file, *account.signing_keys),
+                )
+                if check == "wrong":
+                    account_utils.reject_payment(
+                        cluster,
+                        output,
+                        signed,
+                        errors=("The PlutusV4 script failed",),
+                        accounts=(key_address, account.address),
+                    )
+                else:
+                    account_utils.submit_payment(cluster, output, signed)
+            key_balance -= withdrawals.get(key_address, 0)
+            script_balance += deposits.get(account.address, 0)
+            assert account_utils.balance(cluster, key_address) == key_balance
+            assert account_utils.balance(cluster, account.address) == script_balance

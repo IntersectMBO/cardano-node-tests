@@ -1,0 +1,5 @@
+{
+    "type": "PlutusScriptV4",
+    "description": "Compare local withdrawal, direct deposit, and interval fields with the redeemer",
+    "cborHex": "584f0101002323232325333573466ebcdd399aba030040013357406008600600266ae80c010c00cc00c0052f5c0600860060042930b18011801180118011801180118011bac30030013758006ae895d081"
+}
