@@ -1057,6 +1057,60 @@ class TestNestedAccounts:
     @allure.link(helpers.get_vcs_link())
     @pytest.mark.testnets
     @pytest.mark.smoke
+    def test_child_credit_visible_to_assertion_only(
+        self,
+        cluster: clusterlib.ClusterLib,
+        payer: clusterlib.AddressRecord,
+        child_payers: list[clusterlib.AddressRecord],
+    ):
+        """A child can assert a prior credit even when it cannot withdraw that credit."""
+        account_utils.require_cli_flag("--direct-deposit", child=True)
+        account_utils.require_cli_flag("--account-balance-interval", child=True)
+        name = common.get_test_id(cluster)
+        account = account_utils.register_key_account(cluster, payer, f"{name}_receiver")
+        address = account.address
+        amount = 100_000
+        depositor, observer = child_payers
+        credit = account_utils.build_child_payment(
+            cluster,
+            name=f"{name}_credit",
+            payer=depositor,
+            txin=cluster.g_query.get_utxo_with_highest_amount(depositor.address),
+            deposits={address: amount},
+        )
+        observer_input = cluster.g_query.get_utxo_with_highest_amount(observer.address)
+        parent_input = cluster.g_query.get_utxo_with_highest_amount(payer.address)
+        for withdraw in (True, False):
+            label = f"{name}_{'withdraw' if withdraw else 'observe'}"
+            assertion = account_utils.build_child_payment(
+                cluster,
+                name=f"{label}_child",
+                payer=observer,
+                txin=observer_input,
+                intervals={address: f"={amount}"},
+                withdrawals={address: 1} if withdraw else None,
+                signing_keys=(account.skey_file,) if withdraw else (),
+            )
+            children = (credit, assertion)
+            output, signed = account_utils.build_payment(
+                cluster, name=label, payer=payer, txin=parent_input, children=children
+            )
+            if withdraw:
+                account_utils.reject_payment(
+                    cluster,
+                    output,
+                    signed,
+                    errors=("WithdrawalAmountsExceedingOriginalBalance",),
+                    accounts=(address,),
+                    children=children,
+                )
+            else:
+                account_utils.submit_payment(cluster, output, signed, children=children)
+        assert account_utils.balance(cluster, address) == amount
+
+    @allure.link(helpers.get_vcs_link())
+    @pytest.mark.testnets
+    @pytest.mark.smoke
     def test_parent_withdrawal_respects_original_balance(
         self,
         cluster: clusterlib.ClusterLib,
