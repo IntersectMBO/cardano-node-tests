@@ -13,6 +13,8 @@ from cardano_clusterlib import clusterlib
 from cardano_node_tests.cluster_management import cluster_management
 from cardano_node_tests.tests import addrs_common
 from cardano_node_tests.tests import common
+from cardano_node_tests.tests import markers
+from cardano_node_tests.tests import plutus_common
 from cardano_node_tests.tests.tests_dijkstra import sub_tx_utils
 from cardano_node_tests.utils import dbsync_utils
 from cardano_node_tests.utils import helpers
@@ -140,6 +142,166 @@ class TestSubTransactionIdentity:
 class TestSubTransactionCanonicalWorkflows:
     """Build canonical children before signing and preserve them through parent tooling."""
 
+    @pytest.fixture
+    def cluster_plutus(
+        self, cluster_manager: cluster_management.ClusterManager
+    ) -> clusterlib.ClusterLib:
+        """Stabilize Plutus limits and cost models during script serialization tests."""
+        return cluster_manager.get(use_resources=[cluster_management.Resources.PLUTUS])
+
+    @allure.link(helpers.get_vcs_link())
+    @markers.SKIPIF_PLUTUSV4_UNUSABLE
+    @pytest.mark.plutus
+    @pytest.mark.testnets
+    @pytest.mark.smoke
+    @pytest.mark.dbsync
+    @pytest.mark.parametrize("component", ("datum", "redeemer", "native_script"))
+    def test_canonical_output_preserves_hashed_child_witnesses(
+        self,
+        cluster_plutus: clusterlib.ClusterLib,
+        cluster_manager: cluster_management.ClusterManager,
+        component: str,
+    ):
+        """Do not canonicalize a datum, redeemer, or native script behind an existing hash.
+
+        Prepare a supported child spend whose body is already canonical but
+        whose witness contains a valid noncanonical encoding. Check that the
+        child builder and parent signer refuse canonical output. Confirm the
+        unchanged witness through ordinary parent assembly and node submission.
+        """
+        cluster = cluster_plutus
+        name = common.get_test_id(cluster)
+        owner, sponsor, collateral_owner = addrs_common.get_payment_addrs(
+            name_template=name,
+            cluster_manager=cluster_manager,
+            cluster_obj=cluster,
+            num=3,
+            amount=8_000_000,
+            min_amount=5_000_000,
+            caching_key=helpers.get_current_line_str(),
+        )
+        data = pl.Path(f"{name}_data.cbor")
+        # A legal Plutus Data list encoded with an indefinite container.
+        data.write_bytes(b"\x9f\x00\xff")
+        native_spend = component == "native_script"
+        script = plutus_common.ALWAYS_SUCCEEDS_PLUTUS_V4
+        if native_spend:
+            script = pl.Path(f"{name}_native.json")
+            key_hash = cluster.g_address.get_payment_vkey_hash(payment_vkey_file=owner.vkey_file)
+            script.write_text(
+                json.dumps({"type": "all", "scripts": [{"type": "sig", "keyHash": key_hash}] * 25}),
+                encoding="utf-8",
+            )
+        script_address = cluster.g_address.gen_payment_addr(
+            addr_name=f"{name}_script", payment_script_file=script
+        )
+        locked_output = clusterlib.TxOut(
+            address=script_address,
+            amount=2_000_000,
+            datum_hash_cbor_file=data if component == "datum" else "",
+            inline_datum_value="42" if component == "redeemer" else "",
+        )
+        funding = cluster.g_transaction.send_tx(
+            src_address=owner.address,
+            tx_name=f"{name}_lock",
+            txouts=[locked_output],
+            tx_files=clusterlib.TxFiles(signing_key_files=[owner.skey_file]),
+        )
+        (locked,) = clusterlib.filter_utxos(
+            cluster.g_query.get_utxo(tx_raw_output=funding), address=script_address
+        )
+        spend = clusterlib.ScriptTxIn(
+            txins=[locked],
+            script_file=script,
+            datum_cbor_file=data if component == "datum" else "",
+            inline_datum_present=component == "redeemer",
+            redeemer_cbor_file=data if component == "redeemer" else "",
+            redeemer_value="0" if component == "datum" else "",
+            execution_units=None if native_spend else (1_000_000, 10_000),
+        )
+        txouts = [clusterlib.TxOut(address=owner.address, amount=locked.amount)]
+        expected = {"datum": "datums", "redeemer": "redeemers", "native_script": "native script"}[
+            component
+        ]
+        refused_child = pl.Path(f"{name}_canonical_child.body")
+        with pytest.raises(clusterlib.CLIError) as excinfo:
+            cluster.g_sub_transaction.build_raw_tx_bare(
+                out_file=refused_child, txouts=txouts, script_txins=[spend], out_canonical_cbor=True
+            )
+        error = str(excinfo.value)
+        with common.allow_unstable_error_messages():
+            assert "non-canonical" in error and expected in error, error
+        assert not refused_child.exists()
+
+        output = cluster.g_sub_transaction.build_raw_tx_bare(
+            out_file=f"{name}_ordinary_child.body", txouts=txouts, script_txins=[spend]
+        )
+        child_file = cluster.g_sub_transaction.sign_tx(
+            sub_tx_file=output.out_file,
+            tx_name=f"{name}_child",
+            signing_key_files=[owner.skey_file] if native_spend else [],
+        )
+        child_bytes = child_file.read_bytes()
+        child = sub_tx_utils.SignedChild(
+            output=output,
+            signed_file=child_file,
+            txid=cluster.g_sub_transaction.get_txid(signed_sub_tx_file=child_file),
+        )
+        sponsor_input = cluster.g_query.get_utxo_with_highest_amount(sponsor.address)
+        collateral = (
+            []
+            if native_spend
+            else [cluster.g_query.get_utxo_with_highest_amount(collateral_owner.address)]
+        )
+        parent, signed = sub_tx_utils.build_parent(
+            cluster=cluster,
+            name=f"{name}_ordinary_parent",
+            sponsor=sponsor,
+            txins=[sponsor_input],
+            txouts=[
+                clusterlib.TxOut(address=sponsor.address, amount=sponsor_input.amount - 500_000)
+            ],
+            children=[child],
+            collateral_inputs=collateral,
+            signing_keys=[sponsor.skey_file] + ([collateral_owner.skey_file] if collateral else []),
+        )
+        refused_parent = pl.Path(f"{name}_canonical_parent.signed")
+        with pytest.raises(clusterlib.CLIError) as excinfo:
+            cluster.cli(
+                [
+                    "transaction",
+                    "sign",
+                    "--tx-body-file",
+                    str(parent.out_file),
+                    "--signing-key-file",
+                    str(sponsor.skey_file),
+                    "--out-canonical-cbor",
+                    "--out-file",
+                    str(refused_parent),
+                ]
+            )
+        error = str(excinfo.value)
+        with common.allow_unstable_error_messages():
+            assert child.txid in error and expected in error and "non-canonical" in error, error
+        assert not refused_parent.exists()
+        inputs = [locked, sponsor_input, *collateral]
+        assert sorted(cluster.g_query.get_utxo(utxo=inputs)) == sorted(inputs)
+        assert not cluster.g_query.get_utxo(tx_raw_output=parent)
+        assert not cluster.g_query.get_utxo(txin=f"{child.txid}#0")
+
+        cluster.g_transaction.submit_tx(tx_file=signed, txins=[sponsor_input])
+        assert not cluster.g_query.get_utxo(utxo=[locked, sponsor_input])
+        if collateral:
+            assert cluster.g_query.get_utxo(utxo=collateral) == collateral
+        sub_tx_utils.check_child_outputs(cluster=cluster, child=child)
+        assert child_file.read_bytes() == child_bytes
+        assert [u.amount for u in cluster.g_query.get_utxo(tx_raw_output=parent)] == [
+            sponsor_input.amount - parent.fee
+        ]
+        node_consistency.check_tx_on_all_nodes(cluster_obj=cluster, tx_raw_output=parent)
+        if db_tx := dbsync_utils.get_tx(cluster_obj=cluster, tx_raw_output=parent):
+            assert db_tx.fee == parent.fee
+
     @allure.link(helpers.get_vcs_link())
     @pytest.mark.testnets
     @pytest.mark.smoke
@@ -227,7 +389,6 @@ class TestSubTransactionCanonicalWorkflows:
         ]
         node_consistency.check_tx_on_all_nodes(cluster_obj=cluster, tx_raw_output=parent)
         dbsync_utils.check_tx(cluster_obj=cluster, tx_raw_output=parent)
-
 
     @allure.link(helpers.get_vcs_link())
     @pytest.mark.testnets
