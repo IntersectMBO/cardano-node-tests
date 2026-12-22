@@ -142,6 +142,45 @@ def _check_migrated_accounts(
             state.reward_account_balance + deposit_amount - withdrawal_amount
         )
 
+    # The ordinary reward-withdrawal command must still be able to drain the migrated account.
+    remaining = account_utils.balance(cluster, key.address)
+    assert remaining > 0
+    full_withdrawal = cluster.g_stake_address.withdraw_reward(
+        stake_addr_record=key, dst_addr_record=payer, tx_name=f"{name}_full_withdrawal"
+    )
+    assert list(full_withdrawal.withdrawals) == [
+        clusterlib.TxOut(address=key.address, amount=remaining)
+    ]
+    assert account_utils.balance(cluster, key.address) == 0
+
+
+def _reject_pre_fork_direct_deposit(
+    cluster: clusterlib.ClusterLib, accounts: _MigratingAccounts, name: str
+) -> None:
+    """Prove that a Dijkstra direct deposit cannot enter the Conway mempool."""
+    dijkstra = cluster_nodes.get_cluster_type().get_cluster_obj(command_era=EraName.DIJKSTRA)
+    payer = accounts.key_user.payment
+    before = cluster.g_query.get_stake_addr_info(accounts.script_address)
+    output, signed = account_utils.build_payment(
+        dijkstra,
+        name=f"{name}_pre_fork_deposit",
+        payer=payer,
+        txin=cluster.g_query.get_utxo_with_highest_amount(payer.address),
+        deposits={accounts.script_address: 100_000},
+    )
+    with pytest.raises(clusterlib.CLIError) as excinfo:
+        dijkstra.g_transaction.submit_tx_bare(tx_file=signed)
+    error = str(excinfo.value)
+    with common.allow_unstable_error_messages():
+        assert "The era of the node and the tx do not match" in error or "EraMismatch" in error, (
+            error
+        )
+
+    txid = dijkstra.g_transaction.get_txid(tx_file=signed)
+    assert not cluster.g_query.get_utxo(txin=f"{txid}#0")
+    assert cluster.g_query.get_utxo(utxo=output.txins) == output.txins
+    assert cluster.g_query.get_stake_addr_info(accounts.script_address) == before
+
 
 @pytest.fixture
 def payment_addr_locked(
@@ -369,6 +408,7 @@ class TestSetup:
                 migrating_accounts = _prepare_migrating_accounts(
                     cluster, cluster_manager.cache.addrs_data, temp_template
                 )
+                _reject_pre_fork_direct_deposit(cluster, migrating_accounts, temp_template)
 
         governance_data = governance_setup.get_default_governance(
             cluster_manager=cluster_manager, cluster_obj=cluster
