@@ -74,7 +74,7 @@ class ScriptAccount:
             script_file=self.script,
             collaterals=self.collateral if self.redeemer else (),
             redeemer_value=self.redeemer if redeemer is None else redeemer,
-            execution_units=(20_000_000, 100_000) if self.redeemer else None,
+            execution_units=account_utils.STAKE_SCRIPT_EXECUTION_UNITS if self.redeemer else None,
         )
 
 
@@ -163,7 +163,9 @@ def script_account(
                         script_file=script,
                         collaterals=collateral,
                         redeemer_value=redeemer,
-                        execution_units=(20_000_000, 100_000) if redeemer else None,
+                        execution_units=(
+                            account_utils.STAKE_SCRIPT_EXECUTION_UNITS if redeemer else None
+                        ),
                     )
                 ],
                 script_withdrawals=[account.withdrawal(state.reward_account_balance)]
@@ -290,7 +292,8 @@ class TestScriptAccountWithdrawals:
             raw = bytes.fromhex(json.loads(output.out_file.read_text())["cborHex"])
             witnesses = cbor2.loads(raw)[1]
             assert 3 in witnesses
-            assert witnesses.pop(5)
+            assert 5 in witnesses
+            del witnesses[5]
             body = sub_tx_utils.replace_witnesses(
                 tx_file=output.out_file,
                 out_file=pl.Path(f"{temp_template}_missing_redeemer.body"),

@@ -11,6 +11,9 @@ from cardano_node_tests.tests.tests_dijkstra import sub_tx_utils
 from cardano_node_tests.utils import clusterlib_utils
 from cardano_node_tests.utils import helpers
 
+# Match the allowance used by the existing Plutus stake delegation tests.
+STAKE_SCRIPT_EXECUTION_UNITS = (218_855_869, 686_154)
+
 
 def require_cli_flag(flag: str, *, child: bool = False) -> None:
     """Skip when the relevant raw builder lacks an account option."""
@@ -360,7 +363,7 @@ def register_script_account(
                 script_file=script,
                 collaterals=collateral or (),
                 redeemer_value=redeemer,
-                execution_units=(20_000_000, 100_000) if redeemer else None,
+                execution_units=STAKE_SCRIPT_EXECUTION_UNITS if redeemer else None,
             )
         ],
         deposit=deposit,
