@@ -1,0 +1,68 @@
+"""End-to-end tests for Dijkstra account addresses."""
+
+import allure
+import pytest
+from cardano_clusterlib import clusterlib
+
+from cardano_node_tests.cluster_management import cluster_management
+from cardano_node_tests.tests import addrs_common
+from cardano_node_tests.tests import common
+from cardano_node_tests.tests.tests_dijkstra import account_utils
+from cardano_node_tests.utils import dbsync_utils
+from cardano_node_tests.utils import helpers
+from cardano_node_tests.utils.versions import VERSIONS
+
+pytestmark = pytest.mark.skipif(
+    VERSIONS.transaction_era < VERSIONS.DIJKSTRA_FIRST,
+    reason="Account payments require Dijkstra or later",
+)
+
+
+@pytest.fixture
+def payer(
+    cluster_manager: cluster_management.ClusterManager, cluster: clusterlib.ClusterLib
+) -> clusterlib.AddressRecord:
+    """Fund a payment-only address that is independent of the receiving account."""
+    return addrs_common.get_payment_addr(
+        name_template=common.get_test_id(cluster),
+        cluster_manager=cluster_manager,
+        cluster_obj=cluster,
+        amount=30_000_000,
+        min_amount=15_000_000,
+        caching_key=helpers.get_current_line_str(),
+    )
+
+
+class TestAccountDeposits:
+    """Verify direct credits to registered Dijkstra accounts."""
+
+    @allure.link(helpers.get_vcs_link())
+    @pytest.mark.testnets
+    @pytest.mark.smoke
+    @pytest.mark.dbsync
+    def test_direct_deposit_micropayments(
+        self, cluster: clusterlib.ClusterLib, payer: clusterlib.AddressRecord
+    ):
+        """Credit one lovelace and then 100,000 using payment witnesses only.
+
+        Check that both credits accumulate in the registered account, while
+        the only UTxO output is the payer's change.
+        """
+        account_utils.require_cli_flag("--direct-deposit")
+        temp_template = common.get_test_id(cluster)
+        account = account_utils.register_key_account(cluster, payer, f"{temp_template}_receiver")
+
+        expected_balance = 0
+        for amount in (1, 100_000):
+            output, signed = account_utils.build_payment(
+                cluster,
+                name=f"{temp_template}_deposit_{amount}",
+                payer=payer,
+                txin=account_utils.get_payment_input(cluster, payer),
+                deposits={account.address: amount},
+            )
+            account_utils.submit_payment(cluster, output, signed)
+
+            expected_balance += amount
+            assert account_utils.balance(cluster, account.address) == expected_balance
+            dbsync_utils.check_tx(cluster_obj=cluster, tx_raw_output=output)
