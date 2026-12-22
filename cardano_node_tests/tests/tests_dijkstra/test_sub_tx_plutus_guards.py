@@ -423,7 +423,6 @@ class TestPlutusSubTransactionGuards:
                     unspent=[collateral, reference],
                 )
 
-
     @allure.link(helpers.get_vcs_link())
     @pytest.mark.testnets
     @pytest.mark.smoke
@@ -1351,12 +1350,13 @@ class TestPlutusSubTransactionGuards:
         and index, plus the key/native guards preceding the V4 guard. The
         parent checks ordered IDs, aggregate inputs, references and outputs,
         and the distinct signed arguments associated with each child ID.
-        Reject swapped arguments and a moved child, then settle the unchanged
-        children through a different sponsor at their original indices.
+        Reject swapped arguments and a moved child, then settle the same
+        executing child at its original index with a replacement sibling and
+        a different sponsor.
         """
         cluster = cluster_plutus
         name = common.get_test_id(cluster)
-        first, second, sponsor, other_sponsor, collateral_owner, _ = participants
+        first, second, sponsor, other_sponsor, collateral_owner, recipient = participants
 
         # Create a unique script-controlled input. The reference stays unspent in every case.
         script_address = cluster.g_address.gen_payment_addr(
@@ -1438,19 +1438,34 @@ class TestPlutusSubTransactionGuards:
                 script_file=CONTEXT_SCRIPT, datum_value="47"
             ),
         )
-        child_ids = [bytes.fromhex(child.txid) for child in (first_child, second_child)]
+        replacement_child = _build_child(
+            cluster,
+            f"{name}_replacement",
+            second,
+            second_in,
+            [clusterlib.TxOut(address=recipient.address, amount=second_in.amount)],
+            requirement=clusterlib.RequiredTopLevelGuard(
+                script_file=CONTEXT_SCRIPT, datum_value="47"
+            ),
+        )
+        assert replacement_child.txid != second_child.txid
+        replacement_output = _ada_output(_key_address(cluster, recipient), second_in.amount)
+        first_child_bytes = first_child.signed_file.read_bytes()
 
-        # Keep each child signed once. In the reordered case the parent expects the
-        # actual new order, leaving only the first child's local index expectation wrong.
-        signed_children = (first_child, second_child)
+        # Keep the script-bearing child unchanged. The parent always expects the actual
+        # order, so only the child's local index expectation is wrong when moved.
         refs_by_child = (first_refs, [_input_ref(second_in)])
-        outputs_by_child = (first_output, second_output)
         for variant, order, arguments, fee_payer, fee_input, script_info in (
             ("swapped_arguments", (0, 1), (47, 31), sponsor, sponsor_in, "GuardingScript 0 (Just"),
             ("moved_child", (1, 0), (31, 47), sponsor, sponsor_in, "SpendingScript"),
             ("settled", (0, 1), (31, 47), other_sponsor, other_in, ""),
         ):
             with subtests.test(variant=variant):
+                sibling = second_child if script_info else replacement_child
+                sibling_output = second_output if script_info else replacement_output
+                signed_children = (first_child, sibling)
+                child_ids = [bytes.fromhex(child.txid) for child in signed_children]
+                outputs_by_child = (first_output, sibling_output)
                 children = [signed_children[ix] for ix in order]
                 local_input = _input_ref(fee_input)
                 local_output = _ada_output(_key_address(cluster, fee_payer), fee_input.amount - FEE)
@@ -1499,6 +1514,8 @@ class TestPlutusSubTransactionGuards:
                         spent=[first_in, second_in, locked],
                         unspent=[sponsor_in, reference, collateral],
                     )
+                    assert first_child.signed_file.read_bytes() == first_child_bytes
+                    assert not cluster.g_query.get_utxo(txin=f"{second_child.txid}#0")
 
 
 @pytest.mark.usefixtures("require_sub_cli")
