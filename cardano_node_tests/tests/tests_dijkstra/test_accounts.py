@@ -376,6 +376,69 @@ class TestAccountBalanceIntervals:
     @allure.link(helpers.get_vcs_link())
     @pytest.mark.testnets
     @pytest.mark.smoke
+    @pytest.mark.parametrize("operation", ("deposit", "withdrawal", "registration"))
+    def test_interval_precedes_own_account_changes(
+        self,
+        cluster: clusterlib.ClusterLib,
+        payer: clusterlib.AddressRecord,
+        funded_account: clusterlib.AddressRecord,
+        operation: str,
+    ):
+        """Check account existence and balance before applying that body's own changes."""
+        account_utils.require_cli_flag("--account-balance-interval")
+        temp_template = common.get_test_id(cluster)
+        amount = 100_000
+        account = funded_account
+        certificates = ()
+        deposit_cost = 0
+        after = ACCOUNT_BALANCE
+        error = "BalancesOutsideAccountBalanceIntervals"
+        if operation == "registration":
+            account = cluster.g_stake_address.gen_stake_addr_and_keys(name=f"{temp_template}_fresh")
+            deposit_cost = cluster.g_query.get_address_deposit()
+            certificates = (
+                cluster.g_stake_address.gen_stake_addr_registration_cert(
+                    addr_name=temp_template,
+                    stake_vkey_file=account.vkey_file,
+                    deposit_amt=deposit_cost,
+                ),
+            )
+            after = 0
+            error = "MissingAccountsInAccountBalanceIntervals"
+        elif operation == "deposit":
+            after += amount
+        else:
+            after -= amount
+
+        # A check for the resulting state fails; the pre-state check passes.
+        txin = account_utils.get_payment_input(cluster, payer)
+        for label, intervals in (
+            ("after", {account.address: f"={after}"}),
+            ("before", {} if certificates else {account.address: f"={ACCOUNT_BALANCE}"}),
+        ):
+            output, signed = account_utils.build_payment(
+                cluster,
+                name=f"{temp_template}_{label}",
+                payer=payer,
+                txin=txin,
+                deposits={account.address: amount} if operation == "deposit" else None,
+                withdrawals={account.address: amount} if operation == "withdrawal" else None,
+                certificates=certificates,
+                protocol_deposit=deposit_cost,
+                signing_keys=() if operation == "deposit" else (account.skey_file,),
+                intervals=intervals,
+            )
+            if label == "after":
+                account_utils.reject_payment(
+                    cluster, output, signed, errors=(error,), accounts=(account.address,)
+                )
+            else:
+                account_utils.submit_payment(cluster, output, signed)
+        assert account_utils.balance(cluster, account.address) == after
+
+    @allure.link(helpers.get_vcs_link())
+    @pytest.mark.testnets
+    @pytest.mark.smoke
     def test_interval_map_for_key_and_script(
         self,
         cluster: clusterlib.ClusterLib,

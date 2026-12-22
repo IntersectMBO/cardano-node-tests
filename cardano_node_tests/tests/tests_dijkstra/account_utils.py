@@ -38,14 +38,20 @@ def build_payment(
     children: tuple[sub_tx_utils.SignedChild, ...] = (),
     intervals: dict[str, str] | None = None,
     starting_intervals: dict[str, str] | None = None,
+    certificates: tuple[pl.Path, ...] = (),
+    protocol_deposit: int = 0,
 ) -> tuple[clusterlib.TxRawOutput, pl.Path]:
     """Build and sign a payment with an exact change output and account credits."""
     deposits = deposits or {}
     withdrawals = withdrawals or {}
     fee = 500_000
-    change = txin.amount - fee - sum(deposits.values()) + sum(withdrawals.values())
+    change = (
+        txin.amount - fee - sum(deposits.values()) + sum(withdrawals.values()) - protocol_deposit
+    )
     body = pl.Path(f"{name}.body")
-    tx_files = clusterlib.TxFiles(signing_key_files=[payer.skey_file, *signing_keys])
+    tx_files = clusterlib.TxFiles(
+        signing_key_files=[payer.skey_file, *signing_keys], certificate_files=list(certificates)
+    )
     args = [
         "transaction",
         "build-raw",
@@ -68,6 +74,8 @@ def build_payment(
         args.extend(["--account-balance-interval", f"{address}{interval}"])
     for address, interval in (starting_intervals or {}).items():
         args.extend(["--starting-account-balance-interval", f"{address}{interval}"])
+    for certificate in certificates:
+        args.extend(["--certificate-file", str(certificate)])
 
     # The CLI exposes the account fields before clusterlib's top-level builder does.
     cluster.cli(args)
