@@ -229,6 +229,8 @@ def reject_payment(
 ) -> None:
     """Require the node to reject a signed body without applying account or UTxO effects."""
     inputs = [*output.txins, *output.collateral_txins]
+    for script_input in output.script_txins:
+        inputs.extend(script_input.txins)
     for child in children:
         inputs.extend(child.output.txins)
     before_inputs = cluster.g_query.get_utxo(utxo=inputs)
