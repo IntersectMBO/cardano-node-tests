@@ -156,6 +156,100 @@ class TestSubTransactionConservation:
     @pytest.mark.testnets
     @pytest.mark.smoke
     @pytest.mark.dbsync
+    @pytest.mark.usefixtures("require_direct_deposit")
+    def test_withdrawal_funds_child_deposit_and_parent_donation(
+        self,
+        cluster_treasury: clusterlib.ClusterLib,
+        atomicity_addrs: list[clusterlib.AddressRecord],
+        registered_account: clusterlib.AddressRecord,
+        subtests: pytest_subtests.SubTests,
+    ):
+        """Count a withdrawal, direct deposit and donation in the same batch balance.
+
+        Use a confirmed account balance to fund a sibling's credit and the
+        parent's donation. Reject one lovelace of extra or missing change,
+        leaving the children and account unchanged. Confirm the exact balance
+        and resulting account credit without changing the signed children.
+        """
+        cluster = cluster_treasury
+        name = common.get_test_id(cluster)
+        withdrawer, depositor, sponsor, _, _ = atomicity_addrs
+        address = registered_account.address
+        credit, donation = 200_000, 100_000
+        withdrawal = credit + donation
+        fee = 500_000
+        account_utils.deposit_to_account(
+            cluster, sponsor, name=f"{name}_fund", address=address, amount=withdrawal
+        )
+        assert account_utils.balance(cluster, address) == withdrawal
+
+        # Leave each child's UTxO value unchanged. The withdrawal covers the other
+        # child's deposit and the parent's donation; the sponsor pays the fee.
+        withdraw_in, deposit_in, sponsor_in = [
+            cluster.g_query.get_utxo_with_highest_amount(owner.address)
+            for owner in (withdrawer, depositor, sponsor)
+        ]
+        withdraw_child = sub_tx_utils.build_child(
+            cluster=cluster,
+            name=f"{name}_withdraw",
+            txins=[withdraw_in],
+            txouts=[clusterlib.TxOut(address=withdrawer.address, amount=withdraw_in.amount)],
+            withdrawals=[clusterlib.TxOut(address=address, amount=withdrawal)],
+            signing_keys=[withdrawer.skey_file, registered_account.skey_file],
+        )
+        deposit_child = sub_tx_utils.build_child(
+            cluster=cluster,
+            name=f"{name}_deposit",
+            txins=[deposit_in],
+            txouts=[clusterlib.TxOut(address=depositor.address, amount=deposit_in.amount)],
+            direct_deposits=[clusterlib.TxOut(address=address, amount=credit)],
+            signing_keys=[depositor.skey_file],
+        )
+        children = (withdraw_child, deposit_child)
+        clusterlib_utils.wait_for_epoch_interval(
+            cluster_obj=cluster, start=5, stop=common.get_epoch_stop_sec_buffer(cluster_obj=cluster)
+        )
+        treasury = cluster.g_query.get_treasury()
+        for label, delta in (("too_much", 1), ("too_little", -1), ("exact", 0)):
+            parent = cluster.g_transaction.build_raw_tx(
+                src_address=sponsor.address,
+                tx_name=f"{name}_{label}",
+                txins=[sponsor_in],
+                txouts=[
+                    clusterlib.TxOut(
+                        address=sponsor.address, amount=sponsor_in.amount - fee + delta
+                    )
+                ],
+                sub_transaction_files=[child.signed_file for child in children],
+                current_treasury_value=treasury,
+                treasury_donation=donation,
+                fee=fee,
+            )
+            signed = cluster.g_transaction.sign_tx(
+                tx_body_file=parent.out_file,
+                tx_name=f"{name}_{label}_signed",
+                signing_key_files=[sponsor.skey_file],
+            )
+            if delta:
+                with subtests.test(change=label):
+                    account_utils.reject_payment(
+                        cluster,
+                        parent,
+                        signed,
+                        errors=("ValueNotConservedUTxO",),
+                        accounts=(address,),
+                        children=children,
+                    )
+            else:
+                account_utils.submit_payment(cluster, parent, signed, children=children)
+                assert account_utils.balance(cluster, address) == credit
+                node_consistency.check_tx_on_all_nodes(cluster_obj=cluster, tx_raw_output=parent)
+                dbsync_utils.check_tx(cluster_obj=cluster, tx_raw_output=parent)
+
+    @allure.link(helpers.get_vcs_link())
+    @pytest.mark.testnets
+    @pytest.mark.smoke
+    @pytest.mark.dbsync
     def test_global_value_conservation(
         self,
         cluster: clusterlib.ClusterLib,
