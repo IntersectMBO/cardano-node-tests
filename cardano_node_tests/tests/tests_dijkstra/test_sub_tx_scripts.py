@@ -733,8 +733,120 @@ class TestSubTransactionNewOutputScripts:
         dbsync_utils.check_tx(cluster_obj=cluster, tx_raw_output=output)
 
 
+@pytest.mark.usefixtures("require_sub_cli")
 class TestSubTransactionLegacyMode:
     """Keep legacy parent balance and context restrictions separate from child features."""
+
+    @pytest.fixture
+    def legacy_addrs(
+        self,
+        cluster_manager: cluster_management.ClusterManager,
+        cluster: clusterlib.ClusterLib,
+    ) -> list[clusterlib.AddressRecord]:
+        """Cache funding for the hashed script and reference outputs separately."""
+        return addrs_common.get_payment_addrs(
+            name_template=common.get_test_id(cluster),
+            cluster_manager=cluster_manager,
+            cluster_obj=cluster,
+            num=4,
+            fund_idx=[0, 1, 2],
+            amount=10_000_000,
+            min_amount=8_000_000,
+            caching_key=helpers.get_current_line_str(),
+        )
+
+    @allure.link(helpers.get_vcs_link())
+    @pytest.mark.plutus
+    @pytest.mark.testnets
+    @pytest.mark.smoke
+    @pytest.mark.parametrize("plutus_version", ("v1", "v2", "v3"))
+    def test_legacy_script_execution_is_parent_only(
+        self,
+        cluster: clusterlib.ClusterLib,
+        legacy_addrs: list[clusterlib.AddressRecord],
+        plutus_version: str,
+    ):
+        """Check child builder refusal and spend the same UTxO in the parent.
+
+        Fund an older script with a hashed datum. Require the child CLI to
+        reject this language before writing a body. Use the same spending
+        witness in the parent and confirm the nested batch with a key child.
+        """
+        name = common.get_test_id(cluster)
+        owner, sponsor, collateral_owner, recipient = legacy_addrs
+        script = plutus_common.ALWAYS_SUCCEEDS[plutus_version].script_file
+        address = cluster.g_address.gen_payment_addr(
+            addr_name=f"{name}_script", payment_script_file=script
+        )
+        setup = cluster.g_transaction.send_tx(
+            src_address=owner.address,
+            tx_name=f"{name}_fund",
+            tx_files=clusterlib.TxFiles(signing_key_files=[owner.skey_file]),
+            txouts=[clusterlib.TxOut(address=address, amount=1_500_000, datum_hash_value="42")],
+        )
+        script_inputs = clusterlib.filter_utxos(
+            cluster.g_query.get_utxo(tx_raw_output=setup), address=address
+        )
+        (locked,) = script_inputs
+        user_input, sponsor_input, collateral = [
+            cluster.g_query.get_utxo_with_highest_amount(a.address)
+            for a in (owner, sponsor, collateral_owner)
+        ]
+        spend = clusterlib.ScriptTxIn(
+            txins=script_inputs,
+            script_file=script,
+            datum_value="42",
+            redeemer_value="0",
+            execution_units=(1_000_000, 10_000),
+        )
+        user_output = clusterlib.TxOut(address=owner.address, amount=user_input.amount)
+        unlocked = clusterlib.TxOut(address=recipient.address, amount=locked.amount)
+        fee = 500_000
+        change = clusterlib.TxOut(address=sponsor.address, amount=sponsor_input.amount - fee)
+        signing_keys = [sponsor.skey_file, collateral_owner.skey_file]
+
+        # The child builder cannot construct a node-submittable legacy execution.
+        bad_body = pl.Path(f"{name}_legacy_child.body")
+        with pytest.raises(clusterlib.CLIError) as excinfo:
+            cluster.g_sub_transaction.build_raw_tx_bare(
+                out_file=bad_body,
+                txins=[user_input],
+                txouts=[user_output, unlocked],
+                script_txins=[spend],
+            )
+        error = str(excinfo.value)
+        with common.allow_unstable_error_messages():
+            assert "Sub-transactions require Plutus V4 for script execution" in error, error
+        assert not bad_body.exists()
+
+        child = sub_tx_utils.build_child(
+            cluster=cluster,
+            name=f"{name}_payment_child",
+            txins=[user_input],
+            txouts=[user_output],
+            signing_keys=[owner.skey_file],
+        )
+        parent = cluster.g_transaction.build_raw_tx(
+            src_address=sponsor.address,
+            tx_name=f"{name}_legacy_parent",
+            txins=[sponsor_input],
+            txouts=[change, unlocked],
+            script_txins=[spend],
+            collateral_txins=[collateral],
+            sub_transaction_files=[child.signed_file],
+            fee=fee,
+        )
+        signed = cluster.g_transaction.sign_tx(
+            tx_body_file=parent.out_file, tx_name=f"{name}_accepted", signing_key_files=signing_keys
+        )
+        cluster.g_transaction.submit_tx(tx_file=signed, txins=[sponsor_input])
+        assert not cluster.g_query.get_utxo(utxo=[user_input, sponsor_input, locked])
+        assert cluster.g_query.get_utxo(utxo=[collateral]) == [collateral]
+        sub_tx_utils.check_child_outputs(cluster=cluster, child=child)
+        assert sorted(
+            (u.address, u.amount) for u in cluster.g_query.get_utxo(tx_raw_output=parent)
+        ) == sorted((o.address, o.amount) for o in parent.txouts)
+        node_consistency.check_tx_on_all_nodes(cluster_obj=cluster, tx_raw_output=parent)
 
     @allure.link(helpers.get_vcs_link())
     @pytest.mark.plutus
