@@ -852,6 +852,124 @@ class TestSubTransactionLegacyMode:
     @pytest.mark.plutus
     @pytest.mark.testnets
     @pytest.mark.smoke
+    @pytest.mark.parametrize("datum_source", ("output", "reference"))
+    def test_legacy_parent_supplemental_datums(
+        self,
+        cluster: clusterlib.ClusterLib,
+        legacy_addrs: list[clusterlib.AddressRecord],
+        datum_source: str,
+    ):
+        """Limit supplemental datums to parent scope when a V3 script runs.
+
+        Prepare a child output or pre-existing child reference tied to the
+        supplemental datum. Remove the parent's own association before signing
+        and require rejection. The same datum witnesses and signed child are
+        accepted when the parent has an output with that datum hash.
+        """
+        name = common.get_test_id(cluster)
+        owner, sponsor, collateral_owner, recipient = legacy_addrs
+        script = plutus_common.ALWAYS_SUCCEEDS["v3"].script_file
+        script_address = cluster.g_address.gen_payment_addr(
+            addr_name=f"{name}_script", payment_script_file=script
+        )
+        reference_outputs = (
+            [clusterlib.TxOut(address=recipient.address, amount=1_500_000, datum_hash_value="42")]
+            if datum_source == "reference"
+            else []
+        )
+        funding = cluster.g_transaction.send_tx(
+            src_address=owner.address,
+            tx_name=f"{name}_fund",
+            tx_files=clusterlib.TxFiles(signing_key_files=[owner.skey_file]),
+            txouts=[
+                clusterlib.TxOut(address=script_address, amount=1_500_000, datum_hash_value="23"),
+                *reference_outputs,
+            ],
+        )
+        funded = cluster.g_query.get_utxo(tx_raw_output=funding)
+        (locked,) = clusterlib.filter_utxos(funded, address=script_address)
+        references = clusterlib.filter_utxos(funded, address=recipient.address)
+        owner_in, sponsor_in, collateral = [
+            cluster.g_query.get_utxo_with_highest_amount(a.address)
+            for a in (owner, sponsor, collateral_owner)
+        ]
+        child = sub_tx_utils.build_child(
+            cluster=cluster,
+            name=f"{name}_child",
+            txins=[owner_in],
+            txouts=[
+                clusterlib.TxOut(
+                    address=recipient.address,
+                    amount=owner_in.amount,
+                    datum_hash_value="42" if datum_source == "output" else "",
+                )
+            ],
+            reference_inputs=references,
+            signing_keys=[owner.skey_file],
+        )
+        spend = clusterlib.ScriptTxIn(
+            txins=[locked],
+            script_file=script,
+            datum_value="23",
+            redeemer_value="0",
+            execution_units=(1_000_000, 10_000),
+        )
+        fee = 500_000
+        output = cluster.g_transaction.build_raw_tx(
+            src_address=sponsor.address,
+            tx_name=f"{name}_parent",
+            txins=[sponsor_in],
+            txouts=[
+                clusterlib.TxOut(
+                    address=recipient.address, amount=locked.amount, datum_embed_value="42"
+                ),
+                clusterlib.TxOut(address=sponsor.address, amount=sponsor_in.amount - fee),
+            ],
+            script_txins=[spend],
+            collateral_txins=[collateral],
+            sub_transaction_files=[child.signed_file],
+            fee=fee,
+        )
+        missing_hash = sub_tx_utils.remove_output_datum_hash(
+            tx_file=output.out_file, out_file=pl.Path(f"{name}_without_local_hash.body")
+        )
+        keys = [sponsor.skey_file, collateral_owner.skey_file]
+        rejected = cluster.g_transaction.sign_tx(
+            tx_body_file=missing_hash, tx_name=f"{name}_rejected", signing_key_files=keys
+        )
+
+        # The spending script still gets datum 23; only the supplemental datum loses its scope.
+        with pytest.raises(clusterlib.CLIError) as excinfo:
+            cluster.g_transaction.submit_tx_bare(tx_file=rejected)
+        error = str(excinfo.value)
+        with common.allow_unstable_error_messages():
+            assert "NotAllowedSupplementalDatums" in error, error
+
+        all_inputs = [owner_in, sponsor_in, locked, *references, collateral]
+        assert sorted(cluster.g_query.get_utxo(utxo=all_inputs)) == sorted(all_inputs)
+        assert not cluster.g_query.get_utxo(txin=f"{child.txid}#0")
+        assert not cluster.g_query.get_utxo(
+            tx_raw_output=dataclasses.replace(output, out_file=missing_hash)
+        )
+
+        signed = cluster.g_transaction.sign_tx(
+            tx_body_file=output.out_file, tx_name=f"{name}_accepted", signing_key_files=keys
+        )
+        cluster.g_transaction.submit_tx(tx_file=signed, txins=[sponsor_in])
+        assert not cluster.g_query.get_utxo(utxo=[owner_in, sponsor_in, locked])
+        assert sorted(cluster.g_query.get_utxo(utxo=[*references, collateral])) == sorted(
+            [*references, collateral]
+        )
+        sub_tx_utils.check_child_outputs(cluster=cluster, child=child)
+        assert sorted(
+            (u.address, u.amount) for u in cluster.g_query.get_utxo(tx_raw_output=output)
+        ) == sorted((o.address, o.amount) for o in output.txouts)
+        node_consistency.check_tx_on_all_nodes(cluster_obj=cluster, tx_raw_output=output)
+
+    @allure.link(helpers.get_vcs_link())
+    @pytest.mark.plutus
+    @pytest.mark.testnets
+    @pytest.mark.smoke
     @pytest.mark.dbsync
     @pytest.mark.parametrize("plutus_version", ("v1", "v2", "v3"))
     def test_legacy_parent_balance(
