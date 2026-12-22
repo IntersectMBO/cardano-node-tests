@@ -96,6 +96,149 @@ class TestSubTransactionGovernance:
 
     @allure.link(helpers.get_vcs_link())
     @pytest.mark.dbsync
+    def test_vote_follows_child_drep_registration(
+        self,
+        cluster: clusterlib.ClusterLib,
+        governance_payers: list[clusterlib.AddressRecord],
+        proposal_return_account: clusterlib.AddressRecord,
+        request: pytest.FixtureRequest,
+    ):
+        """Register a DRep before its first vote in a sibling transaction.
+
+        Confirm the proposal separately, then submit the same registration
+        and vote in both orders. The reversed batch cannot vote or register.
+        Confirm the ordered batch and its deposit, then retire the DRep and
+        verify that its vote is removed and its recorded deposit refunded.
+        """
+        name = common.get_test_id(cluster)
+        registrar, voter, sponsor, _ = governance_payers
+        anchor = governance_utils.get_default_anchor_data()
+        action_deposit = cluster.g_query.get_gov_action_deposit()
+        action = cluster.g_governance.action.create_info(
+            action_name=name,
+            deposit_amt=action_deposit,
+            anchor_url=anchor.url,
+            anchor_data_hash=anchor.hash,
+            deposit_return_stake_vkey_file=proposal_return_account.vkey_file,
+        )
+        proposal = cluster.g_transaction.send_tx(
+            src_address=registrar.address,
+            tx_name=f"{name}_propose",
+            tx_files=clusterlib.TxFiles(
+                proposal_files=[action.action_file], signing_key_files=[registrar.skey_file]
+            ),
+            deposit=action_deposit,
+        )
+        proposal_id = cluster.g_transaction.get_txid(tx_body_file=proposal.out_file)
+        drep = governance_utils.get_drep_reg_record(
+            cluster_obj=cluster, name_template=f"{name}_drep"
+        )
+        credential = f"keyHash-{drep.drep_id}"
+        retirement = cluster.g_governance.drep.gen_retirement_cert(
+            cert_name=f"{name}_retire",
+            deposit_amt=drep.deposit,
+            drep_vkey_file=drep.key_pair.vkey_file,
+        )
+
+        def _drep_state() -> list:
+            return cluster.g_query.get_drep_state(drep_vkey_file=drep.key_pair.vkey_file)
+
+        def _retire() -> None:
+            if not _drep_state():
+                return
+            tx = cluster.g_transaction.send_tx(
+                src_address=sponsor.address,
+                tx_name=f"{name}_cleanup",
+                tx_files=clusterlib.TxFiles(
+                    certificate_files=[retirement],
+                    signing_key_files=[sponsor.skey_file, drep.key_pair.skey_file],
+                ),
+                deposit=-drep.deposit,
+            )
+            change = clusterlib.calculate_utxos_balance(cluster.g_query.get_utxo(tx_raw_output=tx))
+            assert change == clusterlib.calculate_utxos_balance(tx.txins) + drep.deposit - tx.fee
+
+        request.addfinalizer(_retire)
+        vote = cluster.g_governance.vote.create_drep(
+            vote_name=f"{name}_vote",
+            action_txid=proposal_id,
+            action_ix=0,
+            vote=clusterlib.Votes.YES,
+            drep_vkey_file=drep.key_pair.vkey_file,
+        )
+        registrar_input, voter_input, sponsor_input = [
+            cluster.g_query.get_utxo_with_highest_amount(a.address)
+            for a in (registrar, voter, sponsor)
+        ]
+        registration = sub_tx_utils.build_child(
+            cluster=cluster,
+            name=f"{name}_registration",
+            txins=[registrar_input],
+            txouts=[
+                clusterlib.TxOut(
+                    address=registrar.address, amount=registrar_input.amount - drep.deposit
+                )
+            ],
+            signing_keys=[registrar.skey_file, drep.key_pair.skey_file],
+            tx_files=clusterlib.TxFiles(certificate_files=[drep.registration_cert]),
+        )
+        voting = sub_tx_utils.build_child(
+            cluster=cluster,
+            name=f"{name}_voting",
+            txins=[voter_input],
+            txouts=[clusterlib.TxOut(address=voter.address, amount=voter_input.amount)],
+            signing_keys=[voter.skey_file, drep.key_pair.skey_file],
+            tx_files=clusterlib.TxFiles(vote_files=[vote.vote_file]),
+        )
+
+        def _votes() -> dict:
+            record = governance_utils.lookup_proposal(
+                gov_state=cluster.g_query.get_gov_state(), action_txid=proposal_id, action_ix=0
+            )
+            assert record, f"Missing proposal {proposal_id}#0"
+            return record["dRepVotes"]
+
+        assert not _drep_state()
+        before_votes = _votes()
+        for variant, order in (
+            ("vote_before_registration", [voting, registration]),
+            ("registration_before_vote", [registration, voting]),
+        ):
+            parent, signed = sub_tx_utils.build_parent(
+                cluster=cluster,
+                name=f"{name}_{variant}",
+                sponsor=sponsor,
+                txins=[sponsor_input],
+                txouts=[
+                    clusterlib.TxOut(address=sponsor.address, amount=sponsor_input.amount - 500_000)
+                ],
+                children=order,
+            )
+            if order[0] == voting:
+                account_utils.reject_payment(
+                    cluster,
+                    parent,
+                    signed,
+                    errors=("VotersDoNotExist",),
+                    accounts=(),
+                    children=tuple(order),
+                )
+                assert not _drep_state()
+                assert _votes() == before_votes
+            else:
+                account_utils.submit_payment(cluster, parent, signed, children=tuple(order))
+                (record,) = _drep_state()
+                assert record[1]["deposit"] == drep.deposit
+                assert _votes() == {**before_votes, credential: "VoteYes"}
+                node_consistency.check_tx_on_all_nodes(cluster_obj=cluster, tx_raw_output=parent)
+                dbsync_utils.check_tx(cluster_obj=cluster, tx_raw_output=parent)
+
+        _retire()
+        assert not _drep_state()
+        assert _votes() == before_votes
+
+    @allure.link(helpers.get_vcs_link())
+    @pytest.mark.dbsync
     @pytest.mark.parametrize("replace_vote", (False, True), ids=("child_vote", "parent_replaces"))
     def test_ordered_proposals_and_votes(
         self,
