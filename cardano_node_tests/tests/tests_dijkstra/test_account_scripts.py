@@ -1,6 +1,7 @@
 """Verify script-backed Dijkstra accounts and legacy withdrawal compatibility."""
 
 import dataclasses
+import json
 import pathlib as pl
 import typing as tp
 
@@ -15,6 +16,7 @@ from cardano_node_tests.tests import common
 from cardano_node_tests.tests import markers
 from cardano_node_tests.tests import plutus_common
 from cardano_node_tests.tests.tests_dijkstra import account_utils
+from cardano_node_tests.tests.tests_dijkstra import sub_tx_utils
 from cardano_node_tests.utils import faucet
 from cardano_node_tests.utils import helpers
 from cardano_node_tests.utils.versions import VERSIONS
@@ -283,6 +285,29 @@ class TestScriptAccountWithdrawals:
             script_withdrawal=account.withdrawal(0),
             signing_keys=account.signing_keys,
         )
+        if account.redeemer:
+            # Keep the Plutus script and integrity hash, but omit the explicit redeemer.
+            raw = bytes.fromhex(json.loads(output.out_file.read_text())["cborHex"])
+            witnesses = cbor2.loads(raw)[1]
+            assert 3 in witnesses
+            assert witnesses.pop(5)
+            body = sub_tx_utils.replace_witnesses(
+                tx_file=output.out_file,
+                out_file=pl.Path(f"{temp_template}_missing_redeemer.body"),
+                witnesses=witnesses,
+            )
+            missing_redeemer = cluster.g_transaction.sign_tx(
+                tx_body_file=body,
+                signing_key_files=output.tx_files.signing_key_files,
+                tx_name=f"{temp_template}_missing_redeemer",
+            )
+            account_utils.reject_payment(
+                cluster,
+                dataclasses.replace(output, out_file=body),
+                missing_redeemer,
+                errors=("MissingRedeemers",),
+                accounts=(account.address,),
+            )
         account_utils.submit_payment(cluster, output, signed)
         assert account_utils.balance(cluster, account.address) == 0
 
