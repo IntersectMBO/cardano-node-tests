@@ -273,9 +273,9 @@ def _check_confirmed(
     assert sorted(cluster.g_query.get_utxo(utxo=unspent)) == sorted(unspent)
     for child in children:
         sub_tx_utils.check_child_outputs(cluster=cluster, child=child)
-    assert [
+    assert sorted(
         (u.address, u.amount, u.coin) for u in cluster.g_query.get_utxo(tx_raw_output=parent)
-    ] == [(o.address, o.amount, o.coin) for o in parent.txouts]
+    ) == sorted((o.address, o.amount, o.coin) for o in parent.txouts)
     node_consistency.check_tx_on_all_nodes(cluster_obj=cluster, tx_raw_output=parent)
     if db_tx := dbsync_utils.get_tx(cluster_obj=cluster, tx_raw_output=parent):
         assert db_tx.fee == parent.fee
@@ -287,6 +287,109 @@ def _check_confirmed(
 @pytest.mark.usefixtures("require_sub_cli")
 class TestPlutusSubTransactionGuards:
     """Exercise signed settlement terms and transaction-local V4 guards."""
+
+    @allure.link(helpers.get_vcs_link())
+    @pytest.mark.testnets
+    @pytest.mark.smoke
+    @pytest.mark.dbsync
+    def test_ordinary_mint_contexts_are_local(
+        self, cluster_plutus: clusterlib.ClusterLib, participants: list[clusterlib.AddressRecord]
+    ):
+        """Check that the same V4 policy sees independent parent and child mint maps.
+
+        Mint different tokens under one policy at the two levels. Each
+        execution verifies its own mint and requires that the other's token
+        is absent. Reject a parent that expects the child's token in its local
+        map, then confirm the unchanged child and both token outputs.
+        """
+        cluster = cluster_plutus
+        name = common.get_test_id(cluster)
+        owner, _, sponsor, _, collateral_owner, recipient = participants
+        owner_input, sponsor_input, collateral = [
+            cluster.g_query.get_utxo_with_highest_amount(a.address)
+            for a in (owner, sponsor, collateral_owner)
+        ]
+        policy = cluster.g_transaction.get_policyid(script_file=CONTEXT_SCRIPT)
+        policy_data = bytes.fromhex(policy)
+        child_token, parent_token = b"child", b"parent"
+
+        def _mint(
+            label: str, token: bytes, other: bytes, remote: int
+        ) -> tuple[clusterlib.TxOut, clusterlib.Mint]:
+            redeemer = pl.Path(f"{name}_{label}.cbor")
+            redeemer.write_bytes(
+                cbor2.dumps(
+                    _constr(
+                        0,
+                        _constr(0),
+                        [
+                            _constr(6, policy_data, token, 1),
+                            _constr(6, policy_data, other, remote),
+                        ],
+                    )
+                )
+            )
+            asset = clusterlib.TxOut(
+                address=recipient.address, amount=1, coin=f"{policy}.{token.hex()}"
+            )
+            return asset, clusterlib.Mint(
+                txouts=[asset],
+                script_file=CONTEXT_SCRIPT,
+                redeemer_cbor_file=redeemer,
+                execution_units=EXECUTION_UNITS,
+            )
+
+        child_token_out, child_mint = _mint("child", child_token, parent_token, 0)
+        child = sub_tx_utils.build_child(
+            cluster=cluster,
+            name=f"{name}_child",
+            txins=[owner_input],
+            txouts=[
+                clusterlib.TxOut(address=owner.address, amount=owner_input.amount - 2_000_000),
+                clusterlib.TxOut(address=recipient.address, amount=2_000_000),
+                child_token_out,
+            ],
+            signing_keys=[owner.skey_file],
+            mint=[child_mint],
+        )
+        fee = 1_000_000
+        for variant, remote in (("remote", 1), ("local", 0)):
+            parent_token_out, parent_mint = _mint(variant, parent_token, child_token, remote)
+            parent = cluster.g_transaction.build_raw_tx(
+                src_address=sponsor.address,
+                tx_name=f"{name}_{variant}",
+                txins=[sponsor_input],
+                txouts=[
+                    clusterlib.TxOut(
+                        address=sponsor.address, amount=sponsor_input.amount - fee - 2_000_000
+                    ),
+                    clusterlib.TxOut(address=recipient.address, amount=2_000_000),
+                    parent_token_out,
+                ],
+                sub_transaction_files=[child.signed_file],
+                collateral_txins=[collateral],
+                mint=[parent_mint],
+                fee=fee,
+            )
+            signed = cluster.g_transaction.sign_tx(
+                tx_body_file=parent.out_file,
+                tx_name=f"{name}_{variant}_signed",
+                signing_key_files=[sponsor.skey_file, collateral_owner.skey_file],
+            )
+            if remote:
+                _check_rejected(
+                    cluster,
+                    parent,
+                    signed,
+                    [child],
+                    [owner_input, sponsor_input, collateral],
+                    script_info="MintingScript",
+                )
+            else:
+                _check_confirmed(
+                    cluster, parent, signed, [child], spent=[owner_input], unspent=[collateral]
+                )
+
 
     @allure.link(helpers.get_vcs_link())
     @pytest.mark.testnets
