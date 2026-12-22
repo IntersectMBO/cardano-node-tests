@@ -1,0 +1,165 @@
+"""Verify script-backed Dijkstra accounts and legacy withdrawal compatibility."""
+
+import dataclasses
+import pathlib as pl
+import typing as tp
+
+import allure
+import pytest
+from cardano_clusterlib import clusterlib
+
+from cardano_node_tests.cluster_management import cluster_management
+from cardano_node_tests.tests import addrs_common
+from cardano_node_tests.tests import common
+from cardano_node_tests.tests import plutus_common
+from cardano_node_tests.tests.tests_dijkstra import account_utils
+from cardano_node_tests.utils import helpers
+from cardano_node_tests.utils.versions import VERSIONS
+
+pytestmark = pytest.mark.skipif(
+    VERSIONS.transaction_era < VERSIONS.DIJKSTRA_FIRST,
+    reason="Account payments require Dijkstra or later",
+)
+
+PLUTUS_SCRIPTS = {
+    "v1": plutus_common.STAKE_GUESS_42_PLUTUS_V1,
+    "v2": plutus_common.STAKE_PLUTUS_V2,
+    "v3": plutus_common.ALWAYS_SUCCEEDS_PLUTUS_V3,
+    "v4": plutus_common.ALWAYS_SUCCEEDS_PLUTUS_V4,
+}
+
+
+@dataclasses.dataclass(frozen=True)
+class ScriptAccount:
+    """Keep the registered account and the independent fee and collateral funding."""
+
+    cluster: clusterlib.ClusterLib
+    address: str
+    payer: clusterlib.AddressRecord
+    collateral_owner: clusterlib.AddressRecord
+    collateral: list[clusterlib.UTXOData]
+    script: pl.Path
+    redeemer: str
+    native_signers: tuple[pl.Path, ...]
+
+    @property
+    def signing_keys(self) -> tuple[pl.Path, ...]:
+        """Return the script signers or the collateral owner's key."""
+        return (self.collateral_owner.skey_file,) if self.redeemer else self.native_signers
+
+    def withdrawal(
+        self, amount: int, *, redeemer: str | None = None
+    ) -> clusterlib.ScriptWithdrawal:
+        """Construct an authorized withdrawal with an optional replacement redeemer."""
+        return clusterlib.ScriptWithdrawal(
+            txout=clusterlib.TxOut(address=self.address, amount=amount),
+            script_file=self.script,
+            collaterals=self.collateral if self.redeemer else (),
+            redeemer_value=self.redeemer if redeemer is None else redeemer,
+            execution_units=(20_000_000, 100_000) if self.redeemer else None,
+        )
+
+
+@pytest.fixture
+def script_account(
+    cluster_manager: cluster_management.ClusterManager, script_version: str
+) -> tp.Generator[ScriptAccount]:
+    """Register a script credential and deregister it before releasing its resource lock."""
+    account_utils.require_cli_flag("--direct-deposit")
+    script = PLUTUS_SCRIPTS.get(script_version)
+    if script is not None:
+        cluster = cluster_manager.get(
+            lock_resources=[helpers.checksum(script)],
+            use_resources=[cluster_management.Resources.PLUTUS],
+        )
+    else:
+        cluster = cluster_manager.get()
+    temp_template = common.get_test_id(cluster)
+    payer, collateral_owner = addrs_common.get_payment_addrs(
+        name_template=f"{temp_template}_script_funds",
+        cluster_manager=cluster_manager,
+        cluster_obj=cluster,
+        num=2,
+        amount=20_000_000,
+        min_amount=10_000_000,
+        caching_key=helpers.get_current_line_str(),
+    )
+    native_signers = ()
+    redeemer = ""
+    collateral = []
+    if script is None:
+        script, signer = account_utils.native_account_script(cluster, f"{temp_template}_native")
+        native_signers = (signer,)
+    else:
+        collateral = [account_utils.get_payment_input(cluster, collateral_owner)]
+        redeemer = "42"
+
+    # The registration may execute the script; the test's deposit must not.
+    with cluster_manager.respin_on_failure():
+        address = account_utils.register_script_account(
+            cluster,
+            payer,
+            name=f"{temp_template}_script",
+            script=script,
+            signing_keys=(collateral_owner.skey_file,) if redeemer else native_signers,
+            collateral=collateral,
+            redeemer=redeemer,
+        )
+    account = ScriptAccount(
+        cluster, address, payer, collateral_owner, collateral, script, redeemer, native_signers
+    )
+    try:
+        yield account
+    finally:
+        with cluster_manager.respin_on_failure():
+            state = cluster.g_query.get_stake_addr_info(address)
+            cert = cluster.g_stake_address.gen_stake_addr_deregistration_cert(
+                addr_name=f"{temp_template}_cleanup",
+                stake_script_file=script,
+                deposit_amt=state.registration_deposit,
+            )
+            cluster.g_transaction.send_tx(
+                src_address=payer.address,
+                tx_name=f"{temp_template}_cleanup",
+                txins=[account_utils.get_payment_input(cluster, payer)],
+                tx_files=clusterlib.TxFiles(
+                    signing_key_files=[payer.skey_file, *account.signing_keys]
+                ),
+                complex_certs=[
+                    clusterlib.ComplexCert(
+                        certificate_file=cert,
+                        script_file=script,
+                        collaterals=collateral,
+                        redeemer_value=redeemer,
+                        execution_units=(20_000_000, 100_000) if redeemer else None,
+                    )
+                ],
+                script_withdrawals=[account.withdrawal(state.reward_account_balance)]
+                if state.reward_account_balance
+                else [],
+                deposit=-state.registration_deposit,
+                fee=500_000,
+            )
+            assert not cluster.g_query.get_stake_addr_info(address)
+
+
+class TestScriptAccountDeposits:
+    """Verify that direct deposits do not authorize against the receiving script."""
+
+    @allure.link(helpers.get_vcs_link())
+    @pytest.mark.testnets
+    @pytest.mark.smoke
+    @pytest.mark.parametrize(
+        "script_version", ("native", pytest.param("v1", marks=pytest.mark.plutus))
+    )
+    def test_direct_deposit_to_script(self, script_account: ScriptAccount):
+        """Credit a registered native or Plutus script without a script, signer, or redeemer."""
+        account = script_account
+        account_utils.deposit_to_account(
+            account.cluster,
+            account.payer,
+            name=f"{common.get_test_id(account.cluster)}_deposit",
+            address=account.address,
+            amount=1,
+        )
+        assert account_utils.balance(account.cluster, account.address) == 1
