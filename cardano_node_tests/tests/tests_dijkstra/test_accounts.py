@@ -1,9 +1,11 @@
 """End-to-end tests for Dijkstra account addresses."""
 
 import dataclasses
+import json
 import pathlib as pl
 
 import allure
+import cbor2
 import pytest
 import pytest_subtests
 from cardano_clusterlib import clusterlib
@@ -838,3 +840,77 @@ class TestNestedAccounts:
                         accounts=(account.address,),
                         children=children,
                     )
+
+
+class TestAccountWireFormat:
+    """Check that the CLI preserves Dijkstra account fields through serialization."""
+
+    @allure.link(helpers.get_vcs_link())
+    @pytest.mark.testnets
+    @pytest.mark.smoke
+    def test_account_fields_round_trip(
+        self,
+        cluster: clusterlib.ClusterLib,
+        payer: clusterlib.AddressRecord,
+        child_payers: list[clusterlib.AddressRecord],
+        funded_account: clusterlib.AddressRecord,
+    ):
+        """Preserve zero withdrawals, account addresses, interval forms, and field placement."""
+        account_utils.require_cli_flag("--starting-account-balance-interval")
+        account_utils.require_cli_flag("--account-balance-interval", child=True)
+        account_utils.require_cli_flag("--direct-deposit", child=True)
+        temp_template = common.get_test_id(cluster)
+        participant = child_payers[0]
+        first = funded_account.address
+        second = account_utils.register_key_account(
+            cluster, payer, f"{temp_template}_second"
+        ).address
+        children = (
+            account_utils.build_child_payment(
+                cluster,
+                name=f"{temp_template}_child",
+                payer=participant,
+                txin=account_utils.get_payment_input(cluster, participant),
+                deposits={second: 2},
+                intervals={first: f">={ACCOUNT_BALANCE},<{ACCOUNT_BALANCE + 1}"},
+            ),
+        )
+        output, signed = account_utils.build_payment(
+            cluster,
+            name=f"{temp_template}_parent",
+            payer=payer,
+            txin=account_utils.get_payment_input(cluster, payer),
+            deposits={first: 1},
+            withdrawals={first: 0},
+            signing_keys=(funded_account.skey_file,),
+            intervals={first: f"={ACCOUNT_BALANCE}", second: ">=2"},
+            starting_intervals={second: "<1"},
+            children=children,
+        )
+
+        # Re-read the signed transaction through the CLI and check that its body survives.
+        round_trip = cluster.g_transaction.sign_tx(
+            tx_file=signed,
+            signing_key_files=[payer.skey_file, funded_account.skey_file],
+            tx_name=f"{temp_template}_round_trip",
+        )
+        original = cbor2.loads(bytes.fromhex(json.loads(signed.read_text())["cborHex"]))[0]
+        body = cbor2.loads(bytes.fromhex(json.loads(round_trip.read_text())["cborHex"]))[0]
+        assert body == original
+        first_bytes = bytes.fromhex(helpers.decode_bech32(first))
+        second_bytes = bytes.fromhex(helpers.decode_bech32(second))
+        assert body[5] == {first_bytes: 0}
+        assert body[25] == {first_bytes: 1}
+        assert body[26] == {first_bytes: ACCOUNT_BALANCE, second_bytes: [2, None]}
+        assert body[27] == {second_bytes: [None, 1]}
+        child_body = body[23][0][0]
+        assert child_body[25] == {second_bytes: 2}
+        assert child_body[26] == {first_bytes: [ACCOUNT_BALANCE, ACCOUNT_BALANCE + 1]}
+        assert 27 not in child_body
+        assert cluster.g_transaction.get_txid(tx_file=round_trip) == cluster.g_transaction.get_txid(
+            tx_file=signed
+        )
+
+        account_utils.submit_payment(cluster, output, round_trip, children=children)
+        assert account_utils.balance(cluster, first) == ACCOUNT_BALANCE + 1
+        assert account_utils.balance(cluster, second) == 2
