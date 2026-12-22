@@ -21,6 +21,7 @@ from cardano_node_tests.tests.tests_dijkstra import sub_tx_utils
 from cardano_node_tests.utils import cluster_nodes
 from cardano_node_tests.utils import clusterlib_utils
 from cardano_node_tests.utils import dbsync_utils
+from cardano_node_tests.utils import governance_utils
 from cardano_node_tests.utils import helpers
 from cardano_node_tests.utils import node_consistency
 
@@ -61,10 +62,11 @@ def cluster_collateral(
     submit_cmd = common.require_test_app("cardano-n2n-submit")
     pools = cluster_management.Resources.ALL_POOLS
     cluster = cluster_manager.get(
+        lock_resources=[cluster_management.Resources.TREASURY],
         use_resources=[
             cluster_management.Resources.PLUTUS,
             resources_management.OneOf(resources=pools),
-        ]
+        ],
     )
     pool = cluster_manager.get_used_resources(from_set=pools)[0]
     ports = cluster_nodes.get_cluster_type().cluster_scripts.get_instance_ports(
@@ -258,19 +260,29 @@ class TestSubTransactionSponsorship:
         """Return excess sponsor collateral when a child fails in an included batch.
 
         Prepare a passing child that credits a registered account and a failing
-        sibling. Try each child order with a certificate in the parent. Verify
-        local rejection, then submit to a block producer and check that only
-        collateral is collected and returned, with no ordinary state effects.
+        sibling. Try each child order with a certificate, information action
+        and donation in the parent. Verify local rejection, then submit to a
+        block producer and check its collateral and ordinary state effects.
+        The donation accumulator is not exposed by the node query.
         """
         cluster, submit_cmd = cluster_collateral
         name = common.get_test_id(cluster)
-        first, second, sponsor, collateral_owner = addrs_common.get_payment_addrs(
+        first, second, collateral_owner = addrs_common.get_payment_addrs(
             name_template=name,
             cluster_manager=cluster_manager,
             cluster_obj=cluster,
-            num=4,
+            num=3,
             amount=15_000_000,
             min_amount=10_000_000,
+            caching_key=helpers.get_current_line_str(),
+        )
+        action_deposit = cluster.g_query.get_gov_action_deposit()
+        sponsor = addrs_common.get_payment_addr(
+            name_template=f"{name}_sponsor",
+            cluster_manager=cluster_manager,
+            cluster_obj=cluster,
+            amount=action_deposit + 15_000_000,
+            min_amount=action_deposit + 10_000_000,
             caching_key=helpers.get_current_line_str(),
         )
         account = account_utils.register_key_account(cluster, sponsor, f"{name}_account")
@@ -287,6 +299,14 @@ class TestSubTransactionSponsorship:
         pending = cluster.g_stake_address.gen_stake_addr_and_keys(name=f"{name}_pending")
         registration = cluster.g_stake_address.gen_stake_addr_registration_cert(
             addr_name=f"{name}_register", stake_vkey_file=pending.vkey_file, deposit_amt=deposit
+        )
+        anchor = governance_utils.get_default_anchor_data()
+        proposal = cluster.g_governance.action.create_info(
+            action_name=name,
+            deposit_amt=action_deposit,
+            anchor_url=anchor.url,
+            anchor_data_hash=anchor.hash,
+            deposit_return_stake_vkey_file=account.vkey_file,
         )
         redeemer = plutus_common.REDEEMER_42_CBOR
         scripts = (plutus_common.ALWAYS_SUCCEEDS_PLUTUS_V4, plutus_common.ALWAYS_FAILS_PLUTUS_V4)
@@ -341,17 +361,27 @@ class TestSubTransactionSponsorship:
         collateral_percent = cluster.g_query.get_protocol_params()["collateralPercentage"]
         charged = (fee * collateral_percent + 99) // 100
         returned = collateral.amount - charged
+        donation = 1_000
+        clusterlib_utils.wait_for_epoch_interval(
+            cluster_obj=cluster, start=5, stop=common.get_epoch_stop_sec_buffer(cluster_obj=cluster)
+        )
+        treasury = cluster.g_query.get_treasury()
         output = cluster.g_transaction.build_raw_tx(
             src_address=sponsor.address,
             tx_name=f"{name}_parent",
             txins=[sponsor_input],
             txouts=[
                 clusterlib.TxOut(
-                    address=sponsor.address, amount=sponsor_input.amount - fee - deposit
+                    address=sponsor.address,
+                    amount=sponsor_input.amount - fee - deposit - action_deposit - donation,
                 )
             ],
-            tx_files=clusterlib.TxFiles(certificate_files=[registration]),
+            tx_files=clusterlib.TxFiles(
+                certificate_files=[registration], proposal_files=[proposal.action_file]
+            ),
             fee=fee,
+            treasury_donation=donation,
+            current_treasury_value=treasury,
             collateral_txins=[collateral],
             total_collateral_amount=charged,
             return_collateral_txouts=[
@@ -395,6 +425,9 @@ class TestSubTransactionSponsorship:
         assert not cluster.g_query.get_utxo(txin=[f"{txid}#0", *(f"{c.txid}#0" for c in children)])
         assert account_utils.balance(cluster, account.address) == 0
         assert not cluster.g_query.get_stake_addr_info(pending.address)
+        assert not governance_utils.lookup_proposal(
+            gov_state=cluster.g_query.get_gov_state(), action_txid=txid, action_ix=0
+        )
         if db_tx := dbsync_utils.get_tx(cluster_obj=cluster, tx_raw_output=output):
             assert db_tx.fee == charged
 
