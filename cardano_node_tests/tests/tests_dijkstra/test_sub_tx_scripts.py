@@ -737,6 +737,142 @@ class TestSubTransactionNewOutputScripts:
 class TestSubTransactionLegacyMode:
     """Keep legacy parent balance and context restrictions separate from child features."""
 
+    @allure.link(helpers.get_vcs_link())
+    @pytest.mark.plutus
+    @pytest.mark.testnets
+    @pytest.mark.smoke
+    def test_legacy_parent_rejects_guard_fields(
+        self, cluster: clusterlib.ClusterLib, legacy_addrs: list[clusterlib.AddressRecord]
+    ):
+        """Reject legacy parent contexts that would need to translate guard fields.
+
+        Fund a V3 script spend and balance both components independently.
+        Provide an authorized native guard or a satisfied required key guard
+        at the parent level. Require the precise context failures, then settle
+        the same child and script input without either restriction.
+        """
+        name = common.get_test_id(cluster)
+        owner, sponsor, collateral_owner, recipient = legacy_addrs
+        script = plutus_common.ALWAYS_SUCCEEDS["v3"].script_file
+        script_address = cluster.g_address.gen_payment_addr(
+            addr_name=f"{name}_script", payment_script_file=script
+        )
+        setup = cluster.g_transaction.send_tx(
+            src_address=owner.address,
+            tx_name=f"{name}_fund",
+            tx_files=clusterlib.TxFiles(signing_key_files=[owner.skey_file]),
+            txouts=[
+                clusterlib.TxOut(address=script_address, amount=1_500_000, datum_hash_value="42")
+            ],
+        )
+        (locked,) = clusterlib.filter_utxos(
+            cluster.g_query.get_utxo(tx_raw_output=setup), address=script_address
+        )
+        owner_in, sponsor_in, collateral = [
+            cluster.g_query.get_utxo_with_highest_amount(a.address)
+            for a in (owner, sponsor, collateral_owner)
+        ]
+        child = sub_tx_utils.build_child(
+            cluster=cluster,
+            name=f"{name}_child",
+            txins=[owner_in],
+            txouts=[clusterlib.TxOut(address=owner.address, amount=owner_in.amount)],
+            signing_keys=[owner.skey_file],
+        )
+        native = pl.Path(f"{name}_native.json")
+        key_hash = cluster.g_address.get_payment_vkey_hash(payment_vkey_file=sponsor.vkey_file)
+        native.write_text(json.dumps({"type": "sig", "keyHash": key_hash}), encoding="utf-8")
+        fee = 500_000
+        output = cluster.g_transaction.build_raw_tx(
+            src_address=sponsor.address,
+            tx_name=f"{name}_parent",
+            txins=[sponsor_in],
+            txouts=[
+                clusterlib.TxOut(address=sponsor.address, amount=sponsor_in.amount - fee),
+                clusterlib.TxOut(address=recipient.address, amount=locked.amount),
+            ],
+            script_txins=[
+                clusterlib.ScriptTxIn(
+                    txins=[locked],
+                    script_file=script,
+                    datum_value="42",
+                    redeemer_value="0",
+                    execution_units=(1_000_000, 10_000),
+                )
+            ],
+            collateral_txins=[collateral],
+            sub_transaction_files=[child.signed_file],
+            fee=fee,
+        )
+        _, witnesses, _ = clusterlib_utils.load_envelope_cbor(envelope_file=output.out_file)
+        keys = [sponsor.skey_file, collateral_owner.skey_file]
+
+        for variant, guard, requirements, expected in (
+            ("native", clusterlib.TxGuard(script_file=native), [], "GuardScriptHashesNotSupported"),
+            (
+                "key_requirement",
+                clusterlib.TxGuard(verification_key_file=sponsor.vkey_file),
+                [clusterlib.RequiredTopLevelGuard(verification_key_file=sponsor.vkey_file)],
+                "RequiredTopLevelGuardsNotSupported",
+            ),
+        ):
+            seed = cluster.g_sub_transaction.build_raw_tx_bare(
+                out_file=f"{name}_{variant}_seed.body",
+                txins=[sponsor_in],
+                txouts=[clusterlib.TxOut(address=sponsor.address, amount=sponsor_in.amount)],
+                guards=[guard],
+                top_level_guards=requirements,
+            )
+            seed_fields, seed_witnesses, _ = clusterlib_utils.load_envelope_cbor(
+                envelope_file=seed.out_file
+            )
+            body = sub_tx_utils.append_body_field(
+                tx_file=output.out_file,
+                out_file=pl.Path(f"{name}_{variant}_guard.body"),
+                key=14,
+                value=seed_fields[14],
+            )
+            if requirements:
+                body = sub_tx_utils.append_body_field(
+                    tx_file=body,
+                    out_file=pl.Path(f"{name}_{variant}_requirement.body"),
+                    key=24,
+                    value=seed_fields[24],
+                )
+            else:
+                body = sub_tx_utils.replace_witnesses(
+                    tx_file=body,
+                    out_file=pl.Path(f"{name}_{variant}_witness.body"),
+                    witnesses={**witnesses, **seed_witnesses},
+                )
+            signed = cluster.g_transaction.sign_tx(
+                tx_body_file=body, tx_name=f"{name}_{variant}", signing_key_files=keys
+            )
+            with pytest.raises(clusterlib.CLIError) as excinfo:
+                cluster.g_transaction.submit_tx_bare(tx_file=signed)
+            error = str(excinfo.value)
+            with common.allow_unstable_error_messages():
+                assert expected in error, error
+
+            inputs = [owner_in, sponsor_in, locked, collateral]
+            assert sorted(cluster.g_query.get_utxo(utxo=inputs)) == sorted(inputs)
+            assert not cluster.g_query.get_utxo(
+                tx_raw_output=dataclasses.replace(output, out_file=body)
+            )
+            assert not cluster.g_query.get_utxo(txin=f"{child.txid}#0")
+
+        signed = cluster.g_transaction.sign_tx(
+            tx_body_file=output.out_file, tx_name=f"{name}_accepted", signing_key_files=keys
+        )
+        cluster.g_transaction.submit_tx(tx_file=signed, txins=[sponsor_in])
+        assert not cluster.g_query.get_utxo(utxo=[owner_in, sponsor_in, locked])
+        assert cluster.g_query.get_utxo(utxo=[collateral]) == [collateral]
+        sub_tx_utils.check_child_outputs(cluster=cluster, child=child)
+        assert sorted(
+            (u.address, u.amount) for u in cluster.g_query.get_utxo(tx_raw_output=output)
+        ) == sorted((o.address, o.amount) for o in output.txouts)
+        node_consistency.check_tx_on_all_nodes(cluster_obj=cluster, tx_raw_output=output)
+
     @pytest.fixture
     def legacy_addrs(
         self,
