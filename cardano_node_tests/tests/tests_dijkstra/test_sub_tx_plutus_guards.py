@@ -652,10 +652,12 @@ class TestPlutusSubTransactionGuards:
     @pytest.mark.testnets
     @pytest.mark.smoke
     @pytest.mark.dbsync
+    @pytest.mark.parametrize("by_reference", (False, True), ids=("witness", "reference"))
     def test_ordinary_spending_datum_contexts_are_local(
         self,
         cluster_plutus: clusterlib.ClusterLib,
         participants: list[clusterlib.AddressRecord],
+        by_reference: bool,
     ):
         """Check the datum maps of ordinary parent and child spending scripts.
 
@@ -663,10 +665,28 @@ class TestPlutusSubTransactionGuards:
         supplemental datum. Each spending purpose checks its own datum and
         requires both remote hashes to be absent. Reject a child expecting
         the parent's datum, then confirm both correct executions in one batch.
+        Exercise both witness-carried and reference-backed spending scripts.
         """
         cluster = cluster_plutus
         name = common.get_test_id(cluster)
-        owner, sibling_owner, sponsor, _, collateral_owner, _ = participants
+        owner, sibling_owner, sponsor, ref_owner, collateral_owner, recipient = participants
+        reference = None
+        if by_reference:
+            account_utils.require_cli_flag("--spending-tx-in-reference", child=True)
+            template = clusterlib.TxOut(
+                address=recipient.address, amount=3_000_000, reference_script_file=CONTEXT_SCRIPT
+            )
+            minimum = cluster.g_transaction.calculate_min_req_utxo(txouts=[template]).value
+            setup = cluster.g_transaction.send_tx(
+                src_address=ref_owner.address,
+                tx_name=f"{name}_reference",
+                tx_files=clusterlib.TxFiles(signing_key_files=[ref_owner.skey_file]),
+                txouts=[dataclasses.replace(template, amount=minimum)],
+            )
+            (reference,) = [
+                u for u in cluster.g_query.get_utxo(tx_raw_output=setup) if u.reference_script
+            ]
+
         address = cluster.g_address.gen_payment_addr(
             addr_name=f"{name}_script", payment_script_file=CONTEXT_SCRIPT
         )
@@ -704,6 +724,7 @@ class TestPlutusSubTransactionGuards:
         if isinstance(sibling_hash, list):
             _, sibling_hash = sibling_hash
         fee = FEE
+        unspent = [collateral, reference] if reference else [collateral]
 
         def _spend(
             label: str,
@@ -715,6 +736,7 @@ class TestPlutusSubTransactionGuards:
         ) -> clusterlib.ScriptTxIn:
             local = [
                 _constr(0, expected_index),
+                _constr(2, [_input_ref(reference)] if reference else []),
                 _constr(4, bytes.fromhex(locked.datum_hash), _constr(0, value)),
                 _constr(4, bytes.fromhex(other.datum_hash), expected_remote),
                 _constr(4, sibling_hash, _constr(1)),
@@ -724,7 +746,9 @@ class TestPlutusSubTransactionGuards:
             redeemer.write_bytes(cbor2.dumps(_constr(0, _constr(1), local)))
             return clusterlib.ScriptTxIn(
                 txins=[locked],
-                script_file=CONTEXT_SCRIPT,
+                script_file="" if reference else CONTEXT_SCRIPT,
+                reference_txin=reference,
+                reference_type=clusterlib.ScriptTypes.PLUTUS_V4 if reference else "",
                 datum_value=str(value),
                 redeemer_cbor_file=redeemer,
                 execution_units=EXECUTION_UNITS,
@@ -775,7 +799,7 @@ class TestPlutusSubTransactionGuards:
                     output,
                     signed,
                     children,
-                    [child_in, sibling_in, sponsor_in, child_locked, parent_locked, collateral],
+                    [child_in, sibling_in, sponsor_in, child_locked, parent_locked, *unspent],
                     script_info="SpendingScript",
                 )
             else:
@@ -785,7 +809,7 @@ class TestPlutusSubTransactionGuards:
                     signed,
                     children,
                     spent=[child_in, sibling_in, child_locked, parent_locked],
-                    unspent=[collateral],
+                    unspent=unspent,
                 )
 
     @allure.link(helpers.get_vcs_link())
