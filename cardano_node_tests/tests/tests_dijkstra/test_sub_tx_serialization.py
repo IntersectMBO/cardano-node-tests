@@ -312,8 +312,8 @@ class TestSubTransactionCanonicalWorkflows:
     ):
         """Refuse rewriting noncanonical child metadata even when its body is canonical.
 
-        Build ordinary metadata with enough elements to use an indefinite
-        list. Check the distinct auxiliary-data refusal for canonical child
+        Build metadata with explicitly ordered map entries that canonical
+        CBOR would reorder. Check the auxiliary-data refusal for canonical child
         construction and for signing an ordinary parent. Confirm the otherwise
         valid batch without rewriting its signed bytes or metadata.
         """
@@ -322,8 +322,12 @@ class TestSubTransactionCanonicalWorkflows:
         child_in = cluster.g_query.get_utxo_with_highest_amount(owner.address)
         sponsor_in = cluster.g_query.get_utxo_with_highest_amount(sponsor.address)
         metadata = pl.Path(f"{name}_metadata.json")
-        metadata.write_text(json.dumps({"0": list(range(32))}), encoding="utf-8")
-        tx_files = clusterlib.TxFiles(metadata_json_files=[metadata])
+        entries = [{"k": {"int": key}, "v": {"int": key}} for key in (24, 1)]
+        metadata.write_text(json.dumps({"0": {"map": entries}}), encoding="utf-8")
+        tx_files = clusterlib.TxFiles(
+            metadata_json_files=[metadata], metadata_json_detailed_schema=True
+        )
+        rewrite_error = "canonicalisation would change auxiliary data"
         txouts = [clusterlib.TxOut(address=owner.address, amount=child_in.amount)]
         refused_child = pl.Path(f"{name}_canonical_child.body")
         with pytest.raises(clusterlib.CLIError) as excinfo:
@@ -336,7 +340,7 @@ class TestSubTransactionCanonicalWorkflows:
             )
         error = str(excinfo.value)
         with common.allow_unstable_error_messages():
-            assert "non-canonical" in error and "auxiliary data" in error, error
+            assert rewrite_error in error, error
         assert not refused_child.exists()
 
         child = sub_tx_utils.build_child(
@@ -373,7 +377,7 @@ class TestSubTransactionCanonicalWorkflows:
             )
         error = str(excinfo.value)
         with common.allow_unstable_error_messages():
-            assert child.txid in error and "auxiliary data" in error, error
+            assert child.txid in error and rewrite_error in error, error
         assert not refused_parent.exists()
         assert sorted(cluster.g_query.get_utxo(utxo=[child_in, sponsor_in])) == sorted(
             [child_in, sponsor_in]
