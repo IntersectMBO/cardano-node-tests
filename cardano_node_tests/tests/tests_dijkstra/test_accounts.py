@@ -261,3 +261,45 @@ class TestAccountWithdrawals:
             errors=errors_by_case[recipient],
             accounts=(account.address, funded_account.address),
         )
+
+    @allure.link(helpers.get_vcs_link())
+    @pytest.mark.testnets
+    @pytest.mark.smoke
+    def test_key_withdrawal_witness(
+        self,
+        cluster: clusterlib.ClusterLib,
+        payer: clusterlib.AddressRecord,
+        funded_account: clusterlib.AddressRecord,
+    ):
+        """Sign one withdrawal body with no stake key, the wrong key, and the correct key."""
+        temp_template = common.get_test_id(cluster)
+        amount = 100_000
+        unrelated = cluster.g_stake_address.gen_stake_addr_and_keys(name=f"{temp_template}_other")
+        output, missing_witness = account_utils.build_payment(
+            cluster,
+            name=f"{temp_template}_missing",
+            payer=payer,
+            txin=account_utils.get_payment_input(cluster, payer),
+            withdrawals={funded_account.address: amount},
+        )
+        wrong_witness = cluster.g_transaction.sign_tx(
+            tx_body_file=output.out_file,
+            signing_key_files=[payer.skey_file, unrelated.skey_file],
+            tx_name=f"{temp_template}_wrong",
+        )
+        for signed in (missing_witness, wrong_witness):
+            account_utils.reject_payment(
+                cluster,
+                output,
+                signed,
+                errors=("MissingVKeyWitnessesUTXOW",),
+                accounts=(funded_account.address,),
+            )
+
+        authorized = cluster.g_transaction.sign_tx(
+            tx_body_file=output.out_file,
+            signing_key_files=[payer.skey_file, funded_account.skey_file],
+            tx_name=f"{temp_template}_authorized",
+        )
+        account_utils.submit_payment(cluster, output, authorized)
+        assert account_utils.balance(cluster, funded_account.address) == ACCOUNT_BALANCE - amount
