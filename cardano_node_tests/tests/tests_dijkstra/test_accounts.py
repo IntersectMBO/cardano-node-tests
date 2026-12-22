@@ -677,3 +677,84 @@ class TestAccountBalanceIntervals:
                 else:
                     account_utils.submit_payment(cluster, output, signed, children=children)
         assert account_utils.balance(cluster, address) == ACCOUNT_BALANCE
+
+
+class TestNestedAccounts:
+    """Check registration and available funds across a nested transaction."""
+
+    @allure.link(helpers.get_vcs_link())
+    @pytest.mark.testnets
+    @pytest.mark.smoke
+    def test_intervals_see_earlier_registration(
+        self,
+        cluster: clusterlib.ClusterLib,
+        payer: clusterlib.AddressRecord,
+        child_payers: list[clusterlib.AddressRecord],
+        subtests: pytest_subtests.SubTests,
+    ):
+        """A child registration is visible to later levels but absent from the start state."""
+        account_utils.require_cli_flag("--starting-account-balance-interval")
+        account_utils.require_cli_flag("--account-balance-interval", child=True)
+        temp_template = common.get_test_id(cluster)
+        account = cluster.g_stake_address.gen_stake_addr_and_keys(name=f"{temp_template}_receiver")
+        deposit = cluster.g_query.get_address_deposit()
+        cert = cluster.g_stake_address.gen_stake_addr_registration_cert(
+            addr_name=temp_template, stake_vkey_file=account.vkey_file, deposit_amt=deposit
+        )
+        first_payer, second_payer = child_payers
+        first_input = account_utils.get_payment_input(cluster, first_payer)
+        second_input = account_utils.get_payment_input(cluster, second_payer)
+        parent_input = account_utils.get_payment_input(cluster, payer)
+        assertion = {account.address: "=0"}
+
+        for label in ("registering_child", "starting", "valid"):
+            with subtests.test(assertion=label):
+                children = (
+                    account_utils.build_child_payment(
+                        cluster,
+                        name=f"{temp_template}_{label}_register",
+                        payer=first_payer,
+                        txin=first_input,
+                        certificates=(cert,),
+                        protocol_deposit=deposit,
+                        signing_keys=(account.skey_file,),
+                        intervals=assertion if label == "registering_child" else None,
+                    ),
+                    account_utils.build_child_payment(
+                        cluster,
+                        name=f"{temp_template}_{label}_assert",
+                        payer=second_payer,
+                        txin=second_input,
+                        intervals=assertion,
+                    ),
+                )
+                output, signed = account_utils.build_payment(
+                    cluster,
+                    name=f"{temp_template}_{label}_parent",
+                    payer=payer,
+                    txin=parent_input,
+                    children=children,
+                    intervals=assertion,
+                    starting_intervals=assertion if label == "starting" else None,
+                )
+                if label == "valid":
+                    account_utils.submit_payment(cluster, output, signed, children=children)
+                    assert account_utils.balance(cluster, account.address) == 0
+                    assert (
+                        cluster.g_query.get_stake_addr_info(account.address).registration_deposit
+                        == deposit
+                    )
+                else:
+                    error = (
+                        "MissingAccountsInStartingAccountBalanceIntervals"
+                        if label == "starting"
+                        else "SubMissingAccountsInAccountBalanceIntervals"
+                    )
+                    account_utils.reject_payment(
+                        cluster,
+                        output,
+                        signed,
+                        errors=(error,),
+                        accounts=(account.address,),
+                        children=children,
+                    )

@@ -107,13 +107,17 @@ def build_child_payment(
     deposits: dict[str, int] | None = None,
     withdrawals: dict[str, int] | None = None,
     signing_keys: tuple[pl.Path, ...] = (),
+    certificates: tuple[pl.Path, ...] = (),
+    protocol_deposit: int = 0,
 ) -> sub_tx_utils.SignedChild:
     """Build and independently sign a child's account changes and assertions."""
     deposits = deposits or {}
     withdrawals = withdrawals or {}
-    change = txin.amount - sum(deposits.values()) + sum(withdrawals.values())
+    change = txin.amount - sum(deposits.values()) + sum(withdrawals.values()) - protocol_deposit
     body = pl.Path(f"{name}.body")
-    tx_files = clusterlib.TxFiles(signing_key_files=[payer.skey_file, *signing_keys])
+    tx_files = clusterlib.TxFiles(
+        signing_key_files=[payer.skey_file, *signing_keys], certificate_files=list(certificates)
+    )
     args = [
         "sub-transaction",
         "build-raw",
@@ -130,6 +134,8 @@ def build_child_payment(
         args.extend(["--withdrawal", f"{address}+{amount}"])
     for address, interval in (intervals or {}).items():
         args.extend(["--account-balance-interval", f"{address}{interval}"])
+    for certificate in certificates:
+        args.extend(["--certificate-file", str(certificate)])
     cluster.cli(args)
     signed = cluster.g_sub_transaction.sign_tx(
         sub_tx_file=body, signing_key_files=tx_files.signing_key_files, tx_name=name
