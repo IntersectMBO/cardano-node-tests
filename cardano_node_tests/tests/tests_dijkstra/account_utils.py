@@ -259,7 +259,8 @@ def submit_payment(
         (o.address, o.amount) for o in output.txouts
     ]
     for child in children:
-        assert not cluster.g_query.get_utxo(utxo=child.output.txins)
+        if child.output.txins:
+            assert not cluster.g_query.get_utxo(utxo=child.output.txins)
         for script_input in child.output.script_txins:
             assert not cluster.g_query.get_utxo(utxo=script_input.txins)
         sub_tx_utils.check_child_outputs(cluster=cluster, child=child)

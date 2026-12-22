@@ -2,8 +2,10 @@
 
 import functools
 import json
+import pathlib as pl
 
 import allure
+import cbor2
 import pytest
 import pytest_subtests
 from cardano_clusterlib import clusterlib
@@ -516,6 +518,153 @@ class TestSubTransactionPhaseOne:
             assert cluster.g_query.get_utxo(utxo=script_inputs) == script_inputs
             assert not cluster.g_query.get_utxo(tx_raw_output=output)
             assert not cluster.g_query.get_utxo(txin=[f"{script_id}#0", f"{missing_child.txid}#0"])
+
+    @allure.link(helpers.get_vcs_link())
+    @markers.SKIPIF_PLUTUSV4_UNUSABLE
+    @pytest.mark.plutus
+    @pytest.mark.testnets
+    @pytest.mark.smoke
+    @pytest.mark.dbsync
+    def test_child_payload_faults_are_atomic(
+        self,
+        cluster_plutus: clusterlib.ClusterLib,
+        payment_addrs: list[clusterlib.AddressRecord],
+        request: pytest.FixtureRequest,
+        subtests: pytest_subtests.SubTests,
+    ):
+        """Do not apply a sibling registration when a child's payload fails phase one.
+
+        Prepare a passing script child with its own redeemer, integrity hash and
+        metadata. Change one payload relationship at a time before signing.
+        Assert the specific rejection and unchanged registration, ordinary inputs
+        and collateral. A fully consistent child and the original sibling settle.
+        """
+        cluster = cluster_plutus
+        name = common.get_test_id(cluster)
+        user, sponsor, collateral_owner, recipient = payment_addrs
+        script = plutus_common.ALWAYS_SUCCEEDS_PLUTUS_V4
+        address = cluster.g_address.gen_payment_addr(
+            addr_name=f"{name}_script", payment_script_file=script
+        )
+        setup = cluster.g_transaction.send_tx(
+            src_address=user.address,
+            tx_name=f"{name}_fund",
+            tx_files=clusterlib.TxFiles(signing_key_files=[user.skey_file]),
+            txouts=[clusterlib.TxOut(address=address, amount=1_500_000, inline_datum_value="42")],
+        )
+        script_inputs = clusterlib.filter_utxos(
+            cluster.g_query.get_utxo(tx_raw_output=setup), address=address
+        )
+        (locked,) = script_inputs
+        user_in, sponsor_in, collateral = [
+            cluster.g_query.get_utxo_with_highest_amount(a.address)
+            for a in (user, sponsor, collateral_owner)
+        ]
+        deposit = cluster.g_query.get_address_deposit()
+        stake = cluster.g_stake_address.gen_stake_addr_and_keys(name=f"{name}_stake")
+        cert = cluster.g_stake_address.gen_stake_addr_registration_cert(
+            addr_name=f"{name}_register", stake_vkey_file=stake.vkey_file, deposit_amt=deposit
+        )
+        request.addfinalizer(
+            functools.partial(
+                clusterlib_utils.deregister_stake_address,
+                cluster_obj=cluster,
+                pool_user=clusterlib.PoolUser(payment=sponsor, stake=stake),
+                name_template=f"{name}_cleanup",
+                deposit_amt=deposit,
+            )
+        )
+        registration = sub_tx_utils.build_child(
+            cluster=cluster,
+            name=f"{name}_registration",
+            txins=[user_in],
+            txouts=[clusterlib.TxOut(address=user.address, amount=user_in.amount - deposit)],
+            signing_keys=[user.skey_file, stake.skey_file],
+            tx_files=clusterlib.TxFiles(certificate_files=[cert]),
+        )
+        metadata = pl.Path(f"{name}_metadata.cbor")
+        metadata.write_bytes(cbor2.dumps({42: "child metadata"}))
+        good = cluster.g_sub_transaction.build_raw_tx_bare(
+            out_file=f"{name}_original.body",
+            txouts=[clusterlib.TxOut(address=recipient.address, amount=locked.amount)],
+            tx_files=clusterlib.TxFiles(metadata_cbor_files=[metadata]),
+            script_txins=[
+                clusterlib.ScriptTxIn(
+                    txins=script_inputs,
+                    script_file=script,
+                    inline_datum_present=True,
+                    redeemer_value="0",
+                    execution_units=(1_000_000, 10_000),
+                )
+            ],
+        )
+        fields, witnesses, _ = clusterlib_utils.load_envelope_cbor(envelope_file=good.out_file)
+        assert 7 in fields and 11 in fields and 5 in witnesses
+        without_redeemer = sub_tx_utils.replace_witnesses(
+            tx_file=good.out_file,
+            out_file=pl.Path(f"{name}_no_redeemer.body"),
+            witnesses={key: val for key, val in witnesses.items() if key != 5},
+        )
+        bad_hashes = [
+            sub_tx_utils.replace_body_field(
+                tx_file=good.out_file,
+                out_file=pl.Path(f"{name}_wrong_{suffix}.body"),
+                key=key,
+                value_cbor=cbor2.dumps(bytes(32)),
+            )
+            for suffix, key in (("metadata", 7), ("integrity", 11))
+        ]
+
+        for variant, body, error in (
+            ("metadata", bad_hashes[0], "SubConflictingMetadataHash"),
+            ("redeemer", without_redeemer, "SubMissingRedeemers"),
+            ("integrity", bad_hashes[1], "SubScriptIntegrityHashMismatch"),
+            ("consistent", good.out_file, ""),
+        ):
+            with subtests.test(variant=variant):
+                child_file = cluster.g_sub_transaction.sign_tx(
+                    sub_tx_file=body, tx_name=f"{name}_{variant}_child"
+                )
+                child = sub_tx_utils.SignedChild(
+                    output=good,
+                    signed_file=child_file,
+                    txid=cluster.g_sub_transaction.get_txid(signed_sub_tx_file=child_file),
+                )
+                children = (registration, child)
+                output, signed = sub_tx_utils.build_parent(
+                    cluster=cluster,
+                    name=f"{name}_{variant}_parent",
+                    sponsor=sponsor,
+                    txins=[sponsor_in],
+                    txouts=[
+                        clusterlib.TxOut(
+                            address=sponsor.address, amount=sponsor_in.amount - 500_000
+                        )
+                    ],
+                    children=list(children),
+                    collateral_inputs=[collateral],
+                    signing_keys=[sponsor.skey_file, collateral_owner.skey_file],
+                )
+                if error:
+                    account_utils.reject_payment(
+                        cluster,
+                        output,
+                        signed,
+                        errors=(error,),
+                        accounts=(stake.address,),
+                        children=children,
+                    )
+                else:
+                    account_utils.submit_payment(cluster, output, signed, children=children)
+                    assert (
+                        cluster.g_query.get_stake_addr_info(stake.address).registration_deposit
+                        == deposit
+                    )
+                    node_consistency.check_tx_on_all_nodes(
+                        cluster_obj=cluster, tx_raw_output=output
+                    )
+                    if db_tx := dbsync_utils.get_tx(cluster_obj=cluster, tx_raw_output=output):
+                        assert db_tx.fee == output.fee
 
 
 class TestSubTransactionDatums:
