@@ -1,5 +1,6 @@
 """Plutus V4 guard policies and script contexts in nested transactions."""
 
+import datetime
 import json
 import pathlib as pl
 import typing as tp
@@ -135,6 +136,7 @@ def _build_parent(
     guard_script: pl.Path,
     redeemer: tp.Any,
     treasury_donation: int = 0,
+    validity_bounds: tuple[int, int] | None = None,
     required_guard: clusterlib.RequiredTopLevelGuard | None = None,
 ) -> tuple[clusterlib.TxRawOutput, pl.Path]:
     """Assemble via the CLI guard interface and sign with the sponsor and collateral keys."""
@@ -171,6 +173,9 @@ def _build_parent(
     ]
     if treasury_donation:
         args.extend(["--treasury-donation", str(treasury_donation)])
+    if validity_bounds:
+        lower, upper = validity_bounds
+        args.extend(["--invalid-before", str(lower), "--invalid-hereafter", str(upper)])
     for child in children:
         args.extend(["--signed-sub-tx-file", str(child.signed_file)])
     cluster.cli(args)
@@ -204,6 +209,8 @@ def _build_parent(
         collateral_txins=[collateral],
         signed_sub_tx_files=[child.signed_file for child in children],
         treasury_donation=treasury_donation or None,
+        invalid_before=validity_bounds[0] if validity_bounds else None,
+        invalid_hereafter=validity_bounds[1] if validity_bounds else None,
     )
     parent_cbor = json.loads(signed.read_text(encoding="utf-8"))["cborHex"]
     for child in children:
@@ -340,6 +347,97 @@ class TestPlutusSubTransactionGuards:
         _check_confirmed(
             cluster, output, signed, [child], spent=[owner_input], unspent=[collateral]
         )
+
+    @allure.link(helpers.get_vcs_link())
+    @markers.SKIPIF_ON_TESTNET
+    @pytest.mark.smoke
+    @pytest.mark.dbsync
+    def test_guard_sees_validity_intersection(
+        self,
+        cluster_plutus: clusterlib.ClusterLib,
+        participants: list[clusterlib.AddressRecord],
+        subtests: pytest_subtests.SubTests,
+    ):
+        """Check that the parent guard sees the applicable bounds from different levels.
+
+        Build three distinct live intervals. Assert the parent's own interval
+        and the batch intersection in POSIX milliseconds. Reject an expectation
+        that widens either end by one slot, then settle the unchanged children
+        with the exact intersection.
+        """
+        common.skip_unless_local_fast()
+        cluster = cluster_plutus
+        name = common.get_test_id(cluster)
+        first, second, sponsor, _, collateral_owner, _ = participants
+        first_in, second_in, sponsor_in, collateral = [
+            cluster.g_query.get_utxo_with_highest_amount(owner.address)
+            for owner in (first, second, sponsor, collateral_owner)
+        ]
+        start = datetime.datetime.fromisoformat(cluster.genesis["systemStart"])
+        slot_ms = round(cluster.slot_length * 1_000)
+        now = datetime.datetime.now(tz=datetime.UTC).replace(microsecond=0)
+        slot = cluster.g_query.get_slot_number(now)
+        # The local chain starts Shelley at genesis. Check against the node's
+        # time-to-slot query before using the inverse for exact bounds.
+        assert int((now - start).total_seconds() * 1_000) // slot_ms == slot
+        start_ms = round(start.timestamp() * 1_000)
+
+        def _range(lower: int, upper: int) -> list[cbor2.CBORTag]:
+            return [_constr(0, start_ms + bound * slot_ms) for bound in (lower, upper)]
+
+        window = 20_000 // slot_ms
+        parent_bounds = (max(0, slot - 1), slot + 2 * window)
+        children = [
+            sub_tx_utils.build_child(
+                cluster=cluster,
+                name=f"{name}_child_{ix}",
+                txins=[txin],
+                txouts=[clusterlib.TxOut(address=owner.address, amount=txin.amount)],
+                signing_keys=[owner.skey_file],
+                invalid_before=max(0, slot - 2 - ix),
+                invalid_hereafter=slot + (3 - 2 * ix) * window,
+            )
+            for ix, (owner, txin) in enumerate(((first, first_in), (second, second_in)))
+        ]
+        lower, upper = parent_bounds[0], slot + window
+        local_checks = [_constr(9, _range(*parent_bounds))]
+
+        for variant, batch_range in (
+            ("early_start", _range(lower - 1, upper)),
+            ("late_end", _range(lower, upper + 1)),
+            ("intersection", _range(lower, upper)),
+        ):
+            with subtests.test(variant=variant):
+                parent, signed = _build_parent(
+                    cluster,
+                    f"{name}_{variant}",
+                    sponsor,
+                    sponsor_in,
+                    collateral_owner,
+                    collateral,
+                    children,
+                    guard_script=CONTEXT_SCRIPT,
+                    redeemer=_constr(0, _constr(7, 0, [_constr(7, batch_range)]), local_checks),
+                    validity_bounds=parent_bounds,
+                )
+                if variant == "intersection":
+                    _check_confirmed(
+                        cluster,
+                        parent,
+                        signed,
+                        children,
+                        spent=[first_in, second_in],
+                        unspent=[collateral],
+                    )
+                else:
+                    _check_rejected(
+                        cluster,
+                        parent,
+                        signed,
+                        children,
+                        [first_in, second_in, sponsor_in, collateral],
+                        script_info="GuardingScript 0 (Just",
+                    )
 
     @allure.link(helpers.get_vcs_link())
     @pytest.mark.testnets
