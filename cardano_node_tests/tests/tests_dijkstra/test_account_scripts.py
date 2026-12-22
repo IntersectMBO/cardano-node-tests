@@ -202,3 +202,41 @@ class TestScriptAccountWithdrawals:
         )
         account_utils.submit_payment(cluster, output, signed)
         assert account_utils.balance(cluster, account.address) == 60
+
+    @allure.link(helpers.get_vcs_link())
+    @pytest.mark.testnets
+    @pytest.mark.smoke
+    @pytest.mark.parametrize(
+        "script_version", ("native", pytest.param("v1", marks=pytest.mark.plutus))
+    )
+    def test_explicit_zero_requires_script(self, script_account: ScriptAccount):
+        """Require the script witness even when no funds leave the account."""
+        account = script_account
+        cluster = account.cluster
+        temp_template = common.get_test_id(cluster)
+        txin = account_utils.get_payment_input(cluster, account.payer)
+        output, signed = account_utils.build_payment(
+            cluster,
+            name=f"{temp_template}_missing",
+            payer=account.payer,
+            txin=txin,
+            withdrawals={account.address: 0},
+        )
+        account_utils.reject_payment(
+            cluster,
+            output,
+            signed,
+            errors=("MissingScriptWitnessesUTXOW",),
+            accounts=(account.address,),
+        )
+
+        output, signed = account_utils.build_payment(
+            cluster,
+            name=f"{temp_template}_authorized",
+            payer=account.payer,
+            txin=txin,
+            script_withdrawal=account.withdrawal(0),
+            signing_keys=account.signing_keys,
+        )
+        account_utils.submit_payment(cluster, output, signed)
+        assert account_utils.balance(cluster, account.address) == 0
