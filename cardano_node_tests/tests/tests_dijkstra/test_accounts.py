@@ -157,7 +157,7 @@ class TestAccountDeposits:
         deposit_input = account_utils.get_payment_input(cluster, participant)
 
         for label, address in (("bad", recipient), ("good", registered.address)):
-            children = ()
+            children: tuple[sub_tx_utils.SignedChild, ...] = ()
             deposits = {address: amount}
             if child:
                 children = (
@@ -482,7 +482,7 @@ class TestAccountBalanceIntervals:
         temp_template = common.get_test_id(cluster)
         amount = 100_000
         account = funded_account
-        certificates = ()
+        certificates: tuple[pl.Path, ...] = ()
         deposit_cost = 0
         after = ACCOUNT_BALANCE
         error = "BalancesOutsideAccountBalanceIntervals"
@@ -672,7 +672,7 @@ class TestAccountBalanceIntervals:
         for label, recipient, amount, error_prefix in cases:
             with subtests.test(failure=label):
                 intervals = {recipient: f"={amount}"}
-                children = ()
+                children: tuple[sub_tx_utils.SignedChild, ...] = ()
                 if level == "child":
                     children = (
                         account_utils.build_child_payment(

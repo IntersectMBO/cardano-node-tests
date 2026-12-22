@@ -114,7 +114,7 @@ def script_account(
             tx_name=f"{temp_template}_script_funds",
             force=True,
         )
-    native_signers = ()
+    native_signers: tuple[pl.Path, ...] = ()
     redeemer = ""
     collateral = []
     if script is None:
@@ -675,6 +675,7 @@ class TestAccountScriptContext:
                 ]
 
             # A range and exact coin can both hold, but the wrong constructor must fail.
+            expectations: tuple[tuple[str, list[dict]], ...]
             if label == "range":
                 wrong = [*expected[:2], {key_credential: cbor2.CBORTag(124, [key_balance])}]
                 expectations = (("wrong", wrong), ("right", expected))
