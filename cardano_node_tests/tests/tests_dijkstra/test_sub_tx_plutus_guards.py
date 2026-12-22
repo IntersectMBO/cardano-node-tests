@@ -139,16 +139,29 @@ def _build_parent(
     treasury_donation: int = 0,
     validity_bounds: tuple[int, int] | None = None,
     required_guard: clusterlib.RequiredTopLevelGuard | None = None,
+    guard_reference: clusterlib.UTXOData | None = None,
+    fee_lovelace: int = FEE,
 ) -> tuple[clusterlib.TxRawOutput, pl.Path]:
     """Assemble via the CLI guard interface and sign with the sponsor and collateral keys."""
     body = pl.Path(f"{name}.body")
     redeemer_file = pl.Path(f"{name}_guard.cbor")
     redeemer_file.write_bytes(cbor2.dumps(redeemer))
     change = clusterlib.TxOut(
-        address=sponsor.address, amount=sponsor_input.amount - FEE - treasury_donation
+        address=sponsor.address, amount=sponsor_input.amount - fee_lovelace - treasury_donation
     )
     tx_files = clusterlib.TxFiles(signing_key_files=[sponsor.skey_file, collateral_owner.skey_file])
     cluster.create_pparams_file()
+    guard_args = (
+        [
+            "--guard-tx-in-reference",
+            _cli_ref(guard_reference),
+            "--guard-plutus-script-v4",
+            "--guard-script-hash",
+            cluster.g_transaction.get_policyid(script_file=guard_script),
+        ]
+        if guard_reference
+        else ["--guard-script-file", str(guard_script)]
+    )
     # The CLI supports parent guards before clusterlib's transaction builder does.
     args = [
         "transaction",
@@ -160,9 +173,8 @@ def _build_parent(
         "--tx-out",
         f"{change.address}+{change.amount}",
         "--fee",
-        str(FEE),
-        "--guard-script-file",
-        str(guard_script),
+        str(fee_lovelace),
+        *guard_args,
         "--guard-redeemer-cbor-file",
         str(redeemer_file),
         "--guard-execution-units",
@@ -204,11 +216,12 @@ def _build_parent(
         txouts_count=1,
         tx_files=tx_files,
         out_file=body,
-        fee=FEE,
+        fee=fee_lovelace,
         build_args=args,
         era=cluster.era_in_use,
         collateral_txins=[collateral],
         signed_sub_tx_files=[child.signed_file for child in children],
+        combined_reference_txins=[guard_reference] if guard_reference else (),
         treasury_donation=treasury_donation or None,
         invalid_before=validity_bounds[0] if validity_bounds else None,
         invalid_hereafter=validity_bounds[1] if validity_bounds else None,
@@ -508,6 +521,165 @@ class TestPlutusSubTransactionGuards:
                     spent=[child_in, sibling_in, child_locked, parent_locked],
                     unspent=[collateral],
                 )
+
+    @allure.link(helpers.get_vcs_link())
+    @pytest.mark.testnets
+    @pytest.mark.smoke
+    @pytest.mark.dbsync
+    @pytest.mark.parametrize("reference_mint", (False, True), ids=("witness", "reference"))
+    def test_guard_sees_separate_mints_and_burns(
+        self,
+        cluster_plutus: clusterlib.ClusterLib,
+        participants: list[clusterlib.AddressRecord],
+        subtests: pytest_subtests.SubTests,
+        reference_mint: bool,
+    ):
+        """Check child-local mint quantities and nonzero batch aggregates at zero net mint.
+
+        Fund an input with the asset, then have one child mint and the other
+        burn the same quantity. Each execution checks its signed local
+        quantity. The guard checks the positive mint and burn totals separately,
+        rejecting a zero expectation for either before confirming both children.
+        """
+        cluster = cluster_plutus
+        name = common.get_test_id(cluster)
+        minter, burner, sponsor, ref_funder, collateral_owner, recipient = participants
+        policy = cluster.g_transaction.get_policyid(script_file=CONTEXT_SCRIPT)
+        token = b"ref" if reference_mint else b"witness"
+        coin = f"{policy}.{token.hex()}"
+        policy_bytes = bytes.fromhex(policy)
+        amount = 7
+        collateral = cluster.g_query.get_utxo_with_highest_amount(collateral_owner.address)
+
+        def _mint_redeemer(
+            label: str, quantity: int, reference_inputs: list[clusterlib.UTXOData]
+        ) -> pl.Path:
+            path = pl.Path(f"{name}_{label}.cbor")
+            local = [
+                _constr(6, policy_bytes, token, quantity),
+                _constr(2, [_input_ref(u) for u in reference_inputs]),
+            ]
+            path.write_bytes(cbor2.dumps(_constr(0, _constr(0), local)))
+            return path
+
+        minted = clusterlib.TxOut(address=burner.address, amount=amount, coin=coin)
+        reference = clusterlib.TxOut(
+            address=recipient.address, amount=0, reference_script_file=CONTEXT_SCRIPT
+        )
+        funding = cluster.g_transaction.send_tx(
+            src_address=minter.address,
+            tx_name=f"{name}_fund",
+            tx_files=clusterlib.TxFiles(
+                signing_key_files=[minter.skey_file, collateral_owner.skey_file]
+            ),
+            txouts=[
+                clusterlib.TxOut(address=burner.address, amount=3_000_000),
+                minted,
+            ],
+            mint=[
+                clusterlib.Mint(
+                    txouts=[minted],
+                    script_file=CONTEXT_SCRIPT,
+                    redeemer_cbor_file=_mint_redeemer("fund", amount, []),
+                    execution_units=EXECUTION_UNITS,
+                    collaterals=[collateral],
+                )
+            ],
+        )
+        funded = cluster.g_query.get_utxo(tx_raw_output=funding)
+        burn_inputs = clusterlib.filter_utxos(funded, address=burner.address)
+        references = []
+        if reference_mint:
+            min_lovelace = cluster.g_transaction.calculate_min_req_utxo(
+                txouts=[dataclasses.replace(reference, amount=3_000_000)]
+            ).value
+            ref_funding = cluster.g_transaction.send_tx(
+                src_address=ref_funder.address,
+                tx_name=f"{name}_reference",
+                tx_files=clusterlib.TxFiles(signing_key_files=[ref_funder.skey_file]),
+                txouts=[dataclasses.replace(reference, amount=min_lovelace)],
+            )
+            references = [
+                u for u in cluster.g_query.get_utxo(tx_raw_output=ref_funding) if u.reference_script
+            ]
+            assert len(references) == 1
+        minter_in = cluster.g_query.get_utxo_with_highest_amount(minter.address)
+        sponsor_in = cluster.g_query.get_utxo_with_highest_amount(sponsor.address)
+
+        children = []
+        for label, owner, inputs, recipient_address, quantity in (
+            ("mint", minter, [minter_in], recipient.address, amount),
+            ("burn", burner, burn_inputs, burner.address, -amount),
+        ):
+            asset = clusterlib.TxOut(address=recipient_address, amount=quantity, coin=coin)
+            txouts = [
+                clusterlib.TxOut(
+                    address=recipient_address, amount=clusterlib.calculate_utxos_balance(inputs)
+                )
+            ]
+            if quantity > 0:
+                txouts.append(asset)
+            children.append(
+                sub_tx_utils.build_child(
+                    cluster=cluster,
+                    name=f"{name}_{label}",
+                    txins=inputs,
+                    txouts=txouts,
+                    signing_keys=[owner.skey_file],
+                    mint=[
+                        clusterlib.Mint(
+                            txouts=[asset],
+                            policyid=policy,
+                            script_file="" if references else CONTEXT_SCRIPT,
+                            reference_txin=references[0] if references else None,
+                            reference_type=clusterlib.ScriptTypes.PLUTUS_V4 if references else "",
+                            redeemer_cbor_file=_mint_redeemer(label, quantity, references),
+                            execution_units=EXECUTION_UNITS,
+                        )
+                    ],
+                )
+            )
+
+        for variant, expected_mint, expected_burn in (
+            ("missing_mint", 0, amount),
+            ("missing_burn", amount, 0),
+            ("both_totals", amount, amount),
+        ):
+            with subtests.test(variant=variant):
+                check = _constr(5, policy_bytes, token, expected_mint, expected_burn)
+                output, signed = _build_parent(
+                    cluster,
+                    f"{name}_{variant}",
+                    sponsor,
+                    sponsor_in,
+                    collateral_owner,
+                    collateral,
+                    children,
+                    guard_script=CONTEXT_SCRIPT,
+                    guard_reference=references[0] if references else None,
+                    fee_lovelace=1_000_000,
+                    redeemer=_constr(
+                        0, _constr(7, 0, [check]), [_constr(6, policy_bytes, token, 0)]
+                    ),
+                )
+                if variant == "both_totals":
+                    _check_confirmed(
+                        cluster,
+                        output,
+                        signed,
+                        children,
+                        spent=[minter_in, *burn_inputs],
+                        unspent=[collateral, *references],
+                    )
+                else:
+                    _check_rejected(
+                        cluster,
+                        output,
+                        signed,
+                        children,
+                        [minter_in, *burn_inputs, sponsor_in, collateral, *references],
+                        script_info="GuardingScript 0 (Just",
+                    )
 
     @allure.link(helpers.get_vcs_link())
     @pytest.mark.testnets
