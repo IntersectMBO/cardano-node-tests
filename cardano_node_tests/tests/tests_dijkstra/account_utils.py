@@ -2,6 +2,7 @@
 
 import json
 import pathlib as pl
+import re
 
 import pytest
 from cardano_clusterlib import clusterlib
@@ -252,8 +253,12 @@ def reject_payment(
     errors: tuple[str, ...],
     accounts: tuple[str, ...],
     children: tuple[sub_tx_utils.SignedChild, ...] = (),
+    match_error_constructors: bool = False,
 ) -> None:
-    """Require the node to reject a signed body without applying account or UTxO effects."""
+    """Require node rejection without account or UTxO effects.
+
+    Set match_error_constructors to match whole constructor names rather than substrings.
+    """
     inputs = [*output.txins, *output.collateral_txins]
     for script_input in output.script_txins:
         inputs.extend(script_input.txins)
@@ -266,7 +271,12 @@ def reject_payment(
         cluster.g_transaction.submit_tx_bare(tx_file=signed)
     error = str(excinfo.value)
     with common.allow_unstable_error_messages():
-        assert any(expected in error for expected in errors), error
+        if match_error_constructors:
+            assert any(re.search(rf"\b{re.escape(expected)}\b", error) for expected in errors), (
+                error
+            )
+        else:
+            assert any(expected in error for expected in errors), error
 
     assert cluster.g_query.get_utxo(utxo=inputs) == before_inputs
     assert [cluster.g_query.get_stake_addr_info(address) for address in accounts] == before_accounts

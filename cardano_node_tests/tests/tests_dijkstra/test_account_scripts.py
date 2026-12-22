@@ -326,6 +326,66 @@ class TestLegacyAccountWithdrawals:
     @allure.link(helpers.get_vcs_link())
     @pytest.mark.plutus
     @pytest.mark.testnets
+    @pytest.mark.smoke
+    @pytest.mark.parametrize("script_version", LEGACY_VERSIONS)
+    def test_isolate_intervals_from_legacy_context(
+        self, script_account: ScriptAccount, independent_payer: clusterlib.AddressRecord
+    ):
+        """Reject legacy parent interval fields and allow an ordinary interval in a child."""
+        account = script_account
+        cluster = account.cluster
+        account_utils.require_cli_flag("--starting-account-balance-interval")
+        account_utils.require_cli_flag("--account-balance-interval", child=True)
+        name = common.get_test_id(cluster)
+        txin = cluster.g_query.get_utxo_with_highest_amount(account.payer.address)
+        assertion = {account.address: "=0"}
+        for starting, error in (
+            (False, "AccountBalanceIntervalsNotSupported"),
+            (True, "StartingAccountBalanceIntervalsNotSupported"),
+        ):
+            output, signed = account_utils.build_payment(
+                cluster,
+                name=f"{name}_starting_{starting}",
+                payer=account.payer,
+                txin=txin,
+                intervals=None if starting else assertion,
+                starting_intervals=assertion if starting else None,
+                script_withdrawal=account.withdrawal(0),
+                signing_keys=account.signing_keys,
+            )
+            account_utils.reject_payment(
+                cluster,
+                output,
+                signed,
+                errors=(error,),
+                accounts=(account.address,),
+                match_error_constructors=True,
+            )
+
+        children = (
+            account_utils.build_child_payment(
+                cluster,
+                name=f"{name}_assertion",
+                payer=independent_payer,
+                txin=cluster.g_query.get_utxo_with_highest_amount(independent_payer.address),
+                intervals=assertion,
+            ),
+        )
+        output, signed = account_utils.build_payment(
+            cluster,
+            name=f"{name}_valid",
+            payer=account.payer,
+            txin=txin,
+            script_withdrawal=account.withdrawal(0),
+            signing_keys=account.signing_keys,
+            children=children,
+        )
+        account_utils.submit_payment(cluster, output, signed, children=children)
+        assert account_utils.balance(cluster, account.address) == 0
+
+    @allure.link(helpers.get_vcs_link())
+    @pytest.mark.plutus
+    @pytest.mark.testnets
     @pytest.mark.parametrize("script_version", LEGACY_VERSIONS)
     def test_legacy_full_balance_after_child(
         self, script_account: ScriptAccount, independent_payer: clusterlib.AddressRecord
