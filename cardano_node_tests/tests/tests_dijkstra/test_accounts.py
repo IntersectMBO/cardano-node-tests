@@ -622,6 +622,62 @@ class TestAccountBalanceIntervals:
     @allure.link(helpers.get_vcs_link())
     @pytest.mark.testnets
     @pytest.mark.smoke
+    def test_signed_balance_assertions_after_deposits(
+        self,
+        cluster: clusterlib.ClusterLib,
+        payer: clusterlib.AddressRecord,
+        child_payers: list[clusterlib.AddressRecord],
+        funded_account: clusterlib.AddressRecord,
+    ):
+        """Check pre-signed exact and range assertions as independent deposits arrive."""
+        name = common.get_test_id(cluster)
+        address = funded_account.address
+        upper = ACCOUNT_BALANCE + 2
+        interval = f">={ACCOUNT_BALANCE},<{upper}"
+        second_payer, depositor = child_payers
+        validity_end = cluster.g_query.get_slot_no() + 1_000
+        payments = {}
+        for label, signer, assertion in (
+            ("inside", payer, interval),
+            ("boundary", second_payer, interval),
+            ("exact", second_payer, f"={ACCOUNT_BALANCE}"),
+        ):
+            payments[label] = account_utils.build_payment(
+                cluster,
+                name=f"{name}_{label}",
+                payer=signer,
+                txin=cluster.g_query.get_utxo_with_highest_amount(signer.address),
+                intervals={address: assertion},
+                invalid_hereafter=validity_end,
+            )
+
+        # A one-lovelace change invalidates exact equality but stays within the range.
+        account_utils.deposit_to_account(
+            cluster, depositor, name=f"{name}_inside_credit", address=address, amount=1
+        )
+        account_utils.reject_payment(
+            cluster,
+            *payments["exact"],
+            errors=("BalancesOutsideAccountBalanceIntervals",),
+            accounts=(address,),
+        )
+        account_utils.submit_payment(cluster, *payments["inside"])
+        assert account_utils.balance(cluster, address) == upper - 1
+
+        account_utils.deposit_to_account(
+            cluster, depositor, name=f"{name}_boundary_credit", address=address, amount=1
+        )
+        account_utils.reject_payment(
+            cluster,
+            *payments["boundary"],
+            errors=("BalancesOutsideAccountBalanceIntervals",),
+            accounts=(address,),
+        )
+        assert account_utils.balance(cluster, address) == upper
+
+    @allure.link(helpers.get_vcs_link())
+    @pytest.mark.testnets
+    @pytest.mark.smoke
     @pytest.mark.parametrize(
         ("interval", "valid"),
         (
