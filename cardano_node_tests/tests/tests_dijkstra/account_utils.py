@@ -36,6 +36,7 @@ def build_payment(
     signing_keys: tuple[pl.Path, ...] = (),
     children: tuple[sub_tx_utils.SignedChild, ...] = (),
     intervals: dict[str, str] | None = None,
+    starting_intervals: dict[str, str] | None = None,
 ) -> tuple[clusterlib.TxRawOutput, pl.Path]:
     """Build and sign a payment with an exact change output and account credits."""
     deposits = deposits or {}
@@ -64,6 +65,8 @@ def build_payment(
         args.extend(["--signed-sub-tx-file", str(child.signed_file)])
     for address, interval in (intervals or {}).items():
         args.extend(["--account-balance-interval", f"{address}{interval}"])
+    for address, interval in (starting_intervals or {}).items():
+        args.extend(["--starting-account-balance-interval", f"{address}{interval}"])
 
     # The CLI exposes the account fields before clusterlib's top-level builder does.
     cluster.cli(args)
@@ -83,6 +86,47 @@ def build_payment(
         signed_sub_tx_files=[child.signed_file for child in children],
     )
     return output, signed
+
+
+def build_child_payment(
+    cluster: clusterlib.ClusterLib,
+    *,
+    name: str,
+    payer: clusterlib.AddressRecord,
+    txin: clusterlib.UTXOData,
+    intervals: dict[str, str],
+) -> sub_tx_utils.SignedChild:
+    """Build and independently sign a child's account assertions."""
+    body = pl.Path(f"{name}.body")
+    tx_files = clusterlib.TxFiles(signing_key_files=[payer.skey_file])
+    args = [
+        "sub-transaction",
+        "build-raw",
+        "--tx-in",
+        f"{txin.utxo_hash}#{txin.utxo_ix}",
+        "--tx-out",
+        f"{payer.address}+{txin.amount}",
+        "--out-file",
+        str(body),
+    ]
+    for address, interval in intervals.items():
+        args.extend(["--account-balance-interval", f"{address}{interval}"])
+    cluster.cli(args)
+    signed = cluster.g_sub_transaction.sign_tx(
+        sub_tx_file=body, signing_key_files=tx_files.signing_key_files, tx_name=name
+    )
+    return sub_tx_utils.SignedChild(
+        output=clusterlib.SubTxRawOutput(
+            txins=[txin],
+            txouts=[clusterlib.TxOut(address=payer.address, amount=txin.amount)],
+            txouts_count=1,
+            tx_files=tx_files,
+            out_file=body,
+            build_args=args,
+        ),
+        signed_file=signed,
+        txid=cluster.g_sub_transaction.get_txid(signed_sub_tx_file=signed),
+    )
 
 
 def submit_payment(

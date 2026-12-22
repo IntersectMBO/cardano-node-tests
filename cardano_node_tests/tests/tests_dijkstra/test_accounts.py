@@ -2,6 +2,7 @@
 
 import allure
 import pytest
+import pytest_subtests
 from cardano_clusterlib import clusterlib
 
 from cardano_node_tests.cluster_management import cluster_management
@@ -53,6 +54,22 @@ def funded_account(
     )
     assert account_utils.balance(cluster, account.address) == ACCOUNT_BALANCE
     return account
+
+
+@pytest.fixture
+def child_payers(
+    cluster_manager: cluster_management.ClusterManager, cluster: clusterlib.ClusterLib
+) -> list[clusterlib.AddressRecord]:
+    """Fund independent inputs for the first and second child."""
+    return addrs_common.get_payment_addrs(
+        name_template=f"{common.get_test_id(cluster)}_children",
+        cluster_manager=cluster_manager,
+        cluster_obj=cluster,
+        num=2,
+        amount=8_000_000,
+        min_amount=5_000_000,
+        caching_key=helpers.get_current_line_str(),
+    )
 
 
 class TestAccountDeposits:
@@ -392,3 +409,71 @@ class TestAccountBalanceIntervals:
                 accounts=(account.address,),
             )
         assert account_utils.balance(cluster, account.address) == 0
+
+    @allure.link(helpers.get_vcs_link())
+    @pytest.mark.testnets
+    @pytest.mark.smoke
+    @pytest.mark.parametrize("level", ("parent", "child", "starting"))
+    def test_invalid_balance_interval_account(
+        self,
+        cluster: clusterlib.ClusterLib,
+        payer: clusterlib.AddressRecord,
+        child_payers: list[clusterlib.AddressRecord],
+        funded_account: clusterlib.AddressRecord,
+        subtests: pytest_subtests.SubTests,
+        level: str,
+    ):
+        """Check registration, network, and balance failures independently at each level."""
+        flag = "--account-balance-interval"
+        interval_kind = "AccountBalanceIntervals"
+        if level == "starting":
+            flag = "--starting-account-balance-interval"
+            interval_kind = "StartingAccountBalanceIntervals"
+        account_utils.require_cli_flag(flag, child=level == "child")
+        temp_template = common.get_test_id(cluster)
+        address = funded_account.address
+        missing = cluster.g_stake_address.gen_stake_addr_and_keys(name=f"{temp_template}_missing")
+        participant = child_payers[0]
+        child_input = account_utils.get_payment_input(cluster, participant)
+        parent_input = account_utils.get_payment_input(cluster, payer)
+        cases = (
+            ("network", account_utils.other_network(address), ACCOUNT_BALANCE, "WrongNetworkIn"),
+            ("registration", missing.address, 0, "MissingAccountsIn"),
+            ("balance", address, ACCOUNT_BALANCE + 1, "BalancesOutside"),
+            ("valid", address, ACCOUNT_BALANCE, ""),
+        )
+        for label, recipient, amount, error_prefix in cases:
+            with subtests.test(failure=label):
+                intervals = {recipient: f"={amount}"}
+                children = ()
+                if level == "child":
+                    children = (
+                        account_utils.build_child_payment(
+                            cluster,
+                            name=f"{temp_template}_{label}_child",
+                            payer=participant,
+                            txin=child_input,
+                            intervals=intervals,
+                        ),
+                    )
+                output, signed = account_utils.build_payment(
+                    cluster,
+                    name=f"{temp_template}_{label}_parent",
+                    payer=payer,
+                    txin=parent_input,
+                    intervals=intervals if level == "parent" else None,
+                    starting_intervals=intervals if level == "starting" else None,
+                    children=children,
+                )
+                if error_prefix:
+                    account_utils.reject_payment(
+                        cluster,
+                        output,
+                        signed,
+                        errors=(f"{error_prefix}{interval_kind}",),
+                        accounts=(address, missing.address),
+                        children=children,
+                    )
+                else:
+                    account_utils.submit_payment(cluster, output, signed, children=children)
+        assert account_utils.balance(cluster, address) == ACCOUNT_BALANCE
