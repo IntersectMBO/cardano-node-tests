@@ -1,0 +1,940 @@
+"""End-to-end tests for Dijkstra account addresses."""
+
+import dataclasses
+import json
+import pathlib as pl
+
+import allure
+import cbor2
+import pytest
+import pytest_subtests
+from cardano_clusterlib import clusterlib
+
+from cardano_node_tests.cluster_management import cluster_management
+from cardano_node_tests.tests import addrs_common
+from cardano_node_tests.tests import common
+from cardano_node_tests.tests.tests_dijkstra import account_utils
+from cardano_node_tests.tests.tests_dijkstra import sub_tx_utils
+from cardano_node_tests.utils import dbsync_utils
+from cardano_node_tests.utils import helpers
+from cardano_node_tests.utils.versions import VERSIONS
+
+pytestmark = pytest.mark.skipif(
+    VERSIONS.transaction_era < VERSIONS.DIJKSTRA_FIRST,
+    reason="Account payments require Dijkstra or later",
+)
+
+ACCOUNT_BALANCE = 1_000_000
+
+
+@pytest.fixture
+def payer(
+    cluster_manager: cluster_management.ClusterManager, cluster: clusterlib.ClusterLib
+) -> clusterlib.AddressRecord:
+    """Fund a payment-only address that is independent of the receiving account."""
+    return addrs_common.get_payment_addr(
+        name_template=common.get_test_id(cluster),
+        cluster_manager=cluster_manager,
+        cluster_obj=cluster,
+        amount=30_000_000,
+        min_amount=15_000_000,
+        caching_key=helpers.get_current_line_str(),
+    )
+
+
+@pytest.fixture
+def funded_account(
+    cluster: clusterlib.ClusterLib, payer: clusterlib.AddressRecord
+) -> clusterlib.AddressRecord:
+    """Register a fresh key account and seed it with a confirmed direct deposit."""
+    account_utils.require_cli_flag("--direct-deposit")
+    temp_template = common.get_test_id(cluster)
+    account = account_utils.register_key_account(cluster, payer, f"{temp_template}_receiver")
+    account_utils.deposit_to_account(
+        cluster,
+        payer,
+        name=f"{temp_template}_seed",
+        address=account.address,
+        amount=ACCOUNT_BALANCE,
+    )
+    assert account_utils.balance(cluster, account.address) == ACCOUNT_BALANCE
+    return account
+
+
+@pytest.fixture
+def child_payers(
+    cluster_manager: cluster_management.ClusterManager, cluster: clusterlib.ClusterLib
+) -> list[clusterlib.AddressRecord]:
+    """Fund independent inputs for the first and second child."""
+    return addrs_common.get_payment_addrs(
+        name_template=f"{common.get_test_id(cluster)}_children",
+        cluster_manager=cluster_manager,
+        cluster_obj=cluster,
+        num=2,
+        amount=8_000_000,
+        min_amount=5_000_000,
+        caching_key=helpers.get_current_line_str(),
+    )
+
+
+class TestAccountDeposits:
+    """Verify direct credits to registered Dijkstra accounts."""
+
+    @allure.link(helpers.get_vcs_link())
+    @pytest.mark.testnets
+    @pytest.mark.smoke
+    @pytest.mark.dbsync
+    def test_direct_deposit_micropayments(
+        self, cluster: clusterlib.ClusterLib, payer: clusterlib.AddressRecord
+    ):
+        """Credit one lovelace and then 100,000 using payment witnesses only.
+
+        Check that both credits accumulate in the registered account, while
+        the only UTxO output is the payer's change.
+        """
+        account_utils.require_cli_flag("--direct-deposit")
+        temp_template = common.get_test_id(cluster)
+        account = account_utils.register_key_account(cluster, payer, f"{temp_template}_receiver")
+
+        # A regular UTxO payment of one lovelace still violates minimum ADA.
+        recipient = cluster.g_address.gen_payment_addr_and_keys(name=f"{temp_template}_payment")
+        txin = account_utils.get_payment_input(cluster, payer)
+        fee = 500_000
+        tx_files = clusterlib.TxFiles(signing_key_files=[payer.skey_file])
+        output = cluster.g_transaction.build_raw_tx_bare(
+            out_file=f"{temp_template}_tiny_utxo.body",
+            txouts=[
+                clusterlib.TxOut(address=payer.address, amount=txin.amount - fee - 1),
+                clusterlib.TxOut(address=recipient.address, amount=1),
+            ],
+            tx_files=tx_files,
+            txins=[txin],
+            fee=fee,
+        )
+        signed = cluster.g_transaction.sign_tx(
+            tx_body_file=output.out_file,
+            signing_key_files=tx_files.signing_key_files,
+            tx_name=f"{temp_template}_tiny_utxo",
+        )
+        account_utils.reject_payment(
+            cluster, output, signed, errors=("OutputTooSmallUTxO",), accounts=(account.address,)
+        )
+
+        expected_balance = 0
+        for amount in (1, 100_000):
+            output, signed = account_utils.build_payment(
+                cluster,
+                name=f"{temp_template}_deposit_{amount}",
+                payer=payer,
+                txin=account_utils.get_payment_input(cluster, payer),
+                deposits={account.address: amount},
+            )
+            account_utils.submit_payment(cluster, output, signed)
+
+            expected_balance += amount
+            assert account_utils.balance(cluster, account.address) == expected_balance
+            dbsync_utils.check_tx(cluster_obj=cluster, tx_raw_output=output)
+
+    @allure.link(helpers.get_vcs_link())
+    @pytest.mark.testnets
+    @pytest.mark.smoke
+    @pytest.mark.parametrize("child", (False, True), ids=("parent", "child"))
+    @pytest.mark.parametrize("wrong_network", (False, True), ids=("missing", "wrong_network"))
+    def test_direct_deposit_invalid_recipient(
+        self,
+        cluster_manager: cluster_management.ClusterManager,
+        cluster: clusterlib.ClusterLib,
+        payer: clusterlib.AddressRecord,
+        child: bool,
+        wrong_network: bool,
+    ):
+        """Reject an unregistered recipient or a registered one with the wrong network tag.
+
+        Fund the same amount to a registered local account as a valid control
+        at the same transaction level.
+        """
+        account_utils.require_cli_flag("--direct-deposit", child=child)
+        temp_template = common.get_test_id(cluster)
+        registered = account_utils.register_key_account(cluster, payer, f"{temp_template}_receiver")
+        unregistered = cluster.g_stake_address.gen_stake_addr_and_keys(
+            name=f"{temp_template}_unregistered"
+        )
+        recipient = (
+            account_utils.other_network(registered.address)
+            if wrong_network
+            else unregistered.address
+        )
+        participant = (
+            addrs_common.get_payment_addr(
+                name_template=f"{temp_template}_child",
+                cluster_manager=cluster_manager,
+                cluster_obj=cluster,
+                amount=8_000_000,
+                min_amount=5_000_000,
+                caching_key=helpers.get_current_line_str(),
+            )
+            if child
+            else payer
+        )
+        amount = 100_000
+        parent_input = account_utils.get_payment_input(cluster, payer)
+        deposit_input = account_utils.get_payment_input(cluster, participant)
+
+        for label, address in (("bad", recipient), ("good", registered.address)):
+            children: tuple[sub_tx_utils.SignedChild, ...] = ()
+            deposits = {address: amount}
+            if child:
+                children = (
+                    sub_tx_utils.build_child(
+                        cluster=cluster,
+                        name=f"{temp_template}_{label}_child",
+                        txins=[deposit_input],
+                        txouts=[
+                            clusterlib.TxOut(
+                                address=participant.address, amount=deposit_input.amount - amount
+                            )
+                        ],
+                        signing_keys=[participant.skey_file],
+                        direct_deposits=[clusterlib.TxOut(address=address, amount=amount)],
+                    ),
+                )
+            output, signed = account_utils.build_payment(
+                cluster,
+                name=f"{temp_template}_{label}_parent",
+                payer=payer,
+                txin=parent_input,
+                deposits=None if child else deposits,
+                children=children,
+            )
+            if label == "bad":
+                # The earlier names predate the Dijkstra predicate failure rename.
+                errors = (
+                    ("DirectDepositAddressesWithWrongNetwork", "WrongNetworkInDirectDeposits")
+                    if wrong_network
+                    else ("DirectDepositAccountsMissing", "MissingAccountsInDirectDeposits")
+                )
+                account_utils.reject_payment(
+                    cluster,
+                    output,
+                    signed,
+                    errors=errors,
+                    accounts=(registered.address, unregistered.address),
+                    children=children,
+                )
+            else:
+                account_utils.submit_payment(cluster, output, signed, children=children)
+                assert account_utils.balance(cluster, registered.address) == amount
+
+
+class TestAccountWithdrawals:
+    """Check withdrawal bounds, accounting, and authorization."""
+
+    @allure.link(helpers.get_vcs_link())
+    @pytest.mark.testnets
+    @pytest.mark.smoke
+    @pytest.mark.dbsync
+    @pytest.mark.parametrize("amount", (0, 1, ACCOUNT_BALANCE - 1, ACCOUNT_BALANCE))
+    def test_key_withdrawal_amount(
+        self,
+        cluster: clusterlib.ClusterLib,
+        payer: clusterlib.AddressRecord,
+        funded_account: clusterlib.AddressRecord,
+        amount: int,
+    ):
+        """Withdraw a boundary amount and check the exact account balance and UTxO payout."""
+        temp_template = common.get_test_id(cluster)
+        output, signed = account_utils.build_payment(
+            cluster,
+            name=f"{temp_template}_withdraw",
+            payer=payer,
+            txin=account_utils.get_payment_input(cluster, payer),
+            withdrawals={funded_account.address: amount},
+            signing_keys=(funded_account.skey_file,),
+        )
+        account_utils.submit_payment(cluster, output, signed)
+
+        assert account_utils.balance(cluster, funded_account.address) == ACCOUNT_BALANCE - amount
+        dbsync_utils.check_tx(cluster_obj=cluster, tx_raw_output=output)
+
+    @allure.link(helpers.get_vcs_link())
+    @pytest.mark.testnets
+    @pytest.mark.smoke
+    @pytest.mark.parametrize("recipient", ("excess", "empty", "unregistered", "wrong_network"))
+    def test_invalid_key_withdrawal(
+        self,
+        cluster: clusterlib.ClusterLib,
+        payer: clusterlib.AddressRecord,
+        funded_account: clusterlib.AddressRecord,
+        recipient: str,
+    ):
+        """Reject balanced transactions that cannot withdraw the specified account funds."""
+        temp_template = common.get_test_id(cluster)
+        account = funded_account
+        if recipient == "unregistered":
+            account = cluster.g_stake_address.gen_stake_addr_and_keys(
+                name=f"{temp_template}_missing"
+            )
+        elif recipient == "empty":
+            account = account_utils.register_key_account(cluster, payer, f"{temp_template}_empty")
+
+        # Older Dijkstra builds used Conway-derived names for these errors.
+        errors_by_case = {
+            "excess": (
+                "WithdrawalAmountsExceedingOriginalBalance",
+                "ExceededBalancesInWithdrawals",
+            ),
+            "empty": ("WithdrawalAmountsExceedingOriginalBalance", "ExceededBalancesInWithdrawals"),
+            "unregistered": ("WithdrawalAccountsMissing", "WithdrawalsMissingAccounts"),
+            "wrong_network": ("WithdrawalAddressesWithWrongNetwork", "WrongNetworkInWithdrawals"),
+        }
+        address = (
+            account_utils.other_network(account.address)
+            if recipient == "wrong_network"
+            else account.address
+        )
+        output, signed = account_utils.build_payment(
+            cluster,
+            name=f"{temp_template}_withdraw",
+            payer=payer,
+            txin=account_utils.get_payment_input(cluster, payer),
+            withdrawals={address: ACCOUNT_BALANCE + 1 if recipient == "excess" else 1},
+            signing_keys=(account.skey_file,),
+        )
+        account_utils.reject_payment(
+            cluster,
+            output,
+            signed,
+            errors=errors_by_case[recipient],
+            accounts=(account.address, funded_account.address),
+        )
+
+    @allure.link(helpers.get_vcs_link())
+    @pytest.mark.testnets
+    @pytest.mark.smoke
+    def test_key_withdrawal_witness(
+        self,
+        cluster: clusterlib.ClusterLib,
+        payer: clusterlib.AddressRecord,
+        funded_account: clusterlib.AddressRecord,
+    ):
+        """Sign one withdrawal body with no stake key, the wrong key, and the correct key."""
+        temp_template = common.get_test_id(cluster)
+        amount = 100_000
+        unrelated = cluster.g_stake_address.gen_stake_addr_and_keys(name=f"{temp_template}_other")
+        output, missing_witness = account_utils.build_payment(
+            cluster,
+            name=f"{temp_template}_missing",
+            payer=payer,
+            txin=account_utils.get_payment_input(cluster, payer),
+            withdrawals={funded_account.address: amount},
+        )
+        wrong_witness = cluster.g_transaction.sign_tx(
+            tx_body_file=output.out_file,
+            signing_key_files=[payer.skey_file, unrelated.skey_file],
+            tx_name=f"{temp_template}_wrong",
+        )
+        for signed in (missing_witness, wrong_witness):
+            account_utils.reject_payment(
+                cluster,
+                output,
+                signed,
+                errors=("MissingVKeyWitnessesUTXOW",),
+                accounts=(funded_account.address,),
+            )
+
+        authorized = cluster.g_transaction.sign_tx(
+            tx_body_file=output.out_file,
+            signing_key_files=[payer.skey_file, funded_account.skey_file],
+            tx_name=f"{temp_template}_authorized",
+        )
+        account_utils.submit_payment(cluster, output, authorized)
+        assert account_utils.balance(cluster, funded_account.address) == ACCOUNT_BALANCE - amount
+
+
+class TestAccountBalanceIntervals:
+    """Check exact and ranged assertions against registered account balances."""
+
+    @allure.link(helpers.get_vcs_link())
+    @pytest.mark.testnets
+    @pytest.mark.smoke
+    @pytest.mark.parametrize(
+        ("interval", "valid"),
+        (
+            (f"={ACCOUNT_BALANCE}", True),
+            (f">={ACCOUNT_BALANCE},<{ACCOUNT_BALANCE + 1}", True),
+            (f">={ACCOUNT_BALANCE}", True),
+            (f"<{ACCOUNT_BALANCE + 1}", True),
+            (f"={ACCOUNT_BALANCE - 1}", False),
+            (f"={ACCOUNT_BALANCE + 1}", False),
+            (f">={ACCOUNT_BALANCE + 1}", False),
+            (f"<{ACCOUNT_BALANCE}", False),
+            (f">={ACCOUNT_BALANCE - 1},<{ACCOUNT_BALANCE}", False),
+        ),
+    )
+    def test_balance_interval_boundaries(
+        self,
+        cluster: clusterlib.ClusterLib,
+        payer: clusterlib.AddressRecord,
+        funded_account: clusterlib.AddressRecord,
+        interval: str,
+        valid: bool,
+    ):
+        """Check exact, lower-inclusive, and upper-exclusive assertions without a witness."""
+        address = funded_account.address
+        account_utils.require_cli_flag("--account-balance-interval")
+        temp_template = common.get_test_id(cluster)
+        output, signed = account_utils.build_payment(
+            cluster,
+            name=f"{temp_template}_assert",
+            payer=payer,
+            txin=account_utils.get_payment_input(cluster, payer),
+            intervals={address: interval},
+        )
+        if valid:
+            account_utils.submit_payment(cluster, output, signed)
+        else:
+            account_utils.reject_payment(
+                cluster,
+                output,
+                signed,
+                errors=("BalancesOutsideAccountBalanceIntervals",),
+                accounts=(address,),
+            )
+        assert account_utils.balance(cluster, address) == ACCOUNT_BALANCE
+
+    @allure.link(helpers.get_vcs_link())
+    @pytest.mark.testnets
+    @pytest.mark.dbsync
+    def test_intervals_follow_nested_order(
+        self,
+        cluster: clusterlib.ClusterLib,
+        payer: clusterlib.AddressRecord,
+        child_payers: list[clusterlib.AddressRecord],
+        funded_account: clusterlib.AddressRecord,
+        subtests: pytest_subtests.SubTests,
+    ):
+        """Check child order, parent entry state, and whole-transaction starting state.
+
+        Build a credit followed by a debit and a parent credit. Move one
+        interval at a time to the wrong state and require atomic rejection.
+        """
+        account_utils.require_cli_flag("--starting-account-balance-interval")
+        account_utils.require_cli_flag("--account-balance-interval", child=True)
+        account_utils.require_cli_flag("--direct-deposit", child=True)
+        temp_template = common.get_test_id(cluster)
+        address = funded_account.address
+        first_payer, second_payer = child_payers
+        first_input = account_utils.get_payment_input(cluster, first_payer)
+        second_input = account_utils.get_payment_input(cluster, second_payer)
+        parent_input = account_utils.get_payment_input(cluster, payer)
+        initial = ACCOUNT_BALANCE
+        cases = (
+            ("first_after", initial + 30, initial + 30, initial + 10, initial, False),
+            ("second_start", initial, initial, initial + 10, initial, False),
+            ("second_after", initial, initial + 10, initial + 10, initial, False),
+            ("parent_start", initial, initial + 30, initial, initial, False),
+            ("parent_after", initial, initial + 30, initial + 15, initial, False),
+            ("starting_after_children", initial, initial + 30, initial + 10, initial + 10, False),
+            ("reverse_order", initial, initial + 30, initial + 10, initial, True),
+            ("valid", initial, initial + 30, initial + 10, initial, False),
+        )
+        for label, first, second, parent, starting, reverse_order in cases:
+            with subtests.test(ordering=label):
+                children = (
+                    account_utils.build_child_payment(
+                        cluster,
+                        name=f"{temp_template}_{label}_credit",
+                        payer=first_payer,
+                        txin=first_input,
+                        deposits={address: 30},
+                        intervals={address: f"={first}"},
+                    ),
+                    account_utils.build_child_payment(
+                        cluster,
+                        name=f"{temp_template}_{label}_debit",
+                        payer=second_payer,
+                        txin=second_input,
+                        withdrawals={address: 20},
+                        signing_keys=(funded_account.skey_file,),
+                        intervals={address: f"={second}"},
+                    ),
+                )
+                if reverse_order:
+                    children = (children[1], children[0])
+                output, signed = account_utils.build_payment(
+                    cluster,
+                    name=f"{temp_template}_{label}_parent",
+                    payer=payer,
+                    txin=parent_input,
+                    deposits={address: 5},
+                    intervals={address: f"={parent}"},
+                    starting_intervals={address: f"={starting}"},
+                    children=children,
+                )
+                if label == "valid":
+                    account_utils.submit_payment(cluster, output, signed, children=children)
+                    assert account_utils.balance(cluster, address) == initial + 15
+                    dbsync_utils.check_tx(cluster_obj=cluster, tx_raw_output=output)
+                else:
+                    error = (
+                        "BalancesOutsideStartingAccountBalanceIntervals"
+                        if label == "starting_after_children"
+                        else "BalancesOutsideAccountBalanceIntervals"
+                    )
+                    account_utils.reject_payment(
+                        cluster,
+                        output,
+                        signed,
+                        errors=(error,),
+                        accounts=(address,),
+                        children=children,
+                    )
+
+    @allure.link(helpers.get_vcs_link())
+    @pytest.mark.testnets
+    @pytest.mark.smoke
+    @pytest.mark.parametrize("operation", ("deposit", "withdrawal", "registration"))
+    def test_interval_precedes_own_account_changes(
+        self,
+        cluster: clusterlib.ClusterLib,
+        payer: clusterlib.AddressRecord,
+        funded_account: clusterlib.AddressRecord,
+        operation: str,
+    ):
+        """Check account existence and balance before applying that body's own changes."""
+        account_utils.require_cli_flag("--account-balance-interval")
+        temp_template = common.get_test_id(cluster)
+        amount = 100_000
+        account = funded_account
+        certificates: tuple[pl.Path, ...] = ()
+        deposit_cost = 0
+        after = ACCOUNT_BALANCE
+        error = "BalancesOutsideAccountBalanceIntervals"
+        if operation == "registration":
+            account = cluster.g_stake_address.gen_stake_addr_and_keys(name=f"{temp_template}_fresh")
+            deposit_cost = cluster.g_query.get_address_deposit()
+            certificates = (
+                cluster.g_stake_address.gen_stake_addr_registration_cert(
+                    addr_name=temp_template,
+                    stake_vkey_file=account.vkey_file,
+                    deposit_amt=deposit_cost,
+                ),
+            )
+            after = 0
+            error = "MissingAccountsInAccountBalanceIntervals"
+        elif operation == "deposit":
+            after += amount
+        else:
+            after -= amount
+
+        # A check for the resulting state fails; the pre-state check passes.
+        txin = account_utils.get_payment_input(cluster, payer)
+        for label, intervals in (
+            ("after", {account.address: f"={after}"}),
+            ("before", {} if certificates else {account.address: f"={ACCOUNT_BALANCE}"}),
+        ):
+            output, signed = account_utils.build_payment(
+                cluster,
+                name=f"{temp_template}_{label}",
+                payer=payer,
+                txin=txin,
+                deposits={account.address: amount} if operation == "deposit" else None,
+                withdrawals={account.address: amount} if operation == "withdrawal" else None,
+                certificates=certificates,
+                protocol_deposit=deposit_cost,
+                signing_keys=() if operation == "deposit" else (account.skey_file,),
+                intervals=intervals,
+            )
+            if label == "after":
+                account_utils.reject_payment(
+                    cluster, output, signed, errors=(error,), accounts=(account.address,)
+                )
+            else:
+                account_utils.submit_payment(cluster, output, signed)
+        assert account_utils.balance(cluster, account.address) == after
+
+    @allure.link(helpers.get_vcs_link())
+    @pytest.mark.testnets
+    @pytest.mark.smoke
+    def test_interval_map_for_key_and_script(
+        self,
+        cluster: clusterlib.ClusterLib,
+        payer: clusterlib.AddressRecord,
+        funded_account: clusterlib.AddressRecord,
+    ):
+        """Check multiple account assertions without their witnesses and reject atomically."""
+        account_utils.require_cli_flag("--account-balance-interval")
+        temp_template = common.get_test_id(cluster)
+        script, signer = account_utils.native_account_script(cluster, f"{temp_template}_native")
+        script_account = account_utils.register_script_account(
+            cluster, payer, name=f"{temp_template}_script", script=script, signing_keys=(signer,)
+        )
+        key_account = funded_account.address
+        txin = account_utils.get_payment_input(cluster, payer)
+        amount = 100_000
+
+        # An otherwise valid third-party credit must not be applied if one assertion fails.
+        bad_output, bad_signed = account_utils.build_payment(
+            cluster,
+            name=f"{temp_template}_bad",
+            payer=payer,
+            txin=txin,
+            deposits={key_account: amount},
+            intervals={key_account: f"={ACCOUNT_BALANCE}", script_account: "=1"},
+        )
+        account_utils.reject_payment(
+            cluster,
+            bad_output,
+            bad_signed,
+            errors=("BalancesOutsideAccountBalanceIntervals",),
+            accounts=(key_account, script_account),
+        )
+
+        output, signed = account_utils.build_payment(
+            cluster,
+            name=f"{temp_template}_good",
+            payer=payer,
+            txin=txin,
+            deposits={key_account: amount},
+            intervals={key_account: f"={ACCOUNT_BALANCE}", script_account: "=0"},
+        )
+        account_utils.submit_payment(cluster, output, signed)
+        assert account_utils.balance(cluster, key_account) == ACCOUNT_BALANCE + amount
+        assert account_utils.balance(cluster, script_account) == 0
+
+    @allure.link(helpers.get_vcs_link())
+    @pytest.mark.testnets
+    @pytest.mark.smoke
+    @pytest.mark.parametrize(
+        ("interval", "raw_bounds", "valid"),
+        (
+            ("=0", None, True),
+            (">=0,<1", None, True),
+            ("<0", None, False),
+            ("", (0, 0), False),
+            ("", (1, 0), False),
+        ),
+    )
+    def test_zero_and_unsatisfiable_intervals(
+        self,
+        cluster: clusterlib.ClusterLib,
+        payer: clusterlib.AddressRecord,
+        interval: str,
+        raw_bounds: tuple[int, int] | None,
+        valid: bool,
+    ):
+        """Check exact zero and reject representable intervals with no possible balance."""
+        account_utils.require_cli_flag("--account-balance-interval")
+        temp_template = common.get_test_id(cluster)
+        account = account_utils.register_key_account(cluster, payer, f"{temp_template}_receiver")
+        output, signed = account_utils.build_payment(
+            cluster,
+            name=f"{temp_template}_assert",
+            payer=payer,
+            txin=account_utils.get_payment_input(cluster, payer),
+            intervals={account.address: interval} if interval else None,
+        )
+        if raw_bounds is not None:
+            # The CLI's interval parser rejects equal or inverted bounds before signing.
+            address_bytes = bytes.fromhex(helpers.decode_bech32(account.address))
+            raw_body = sub_tx_utils.append_body_field(
+                tx_file=output.out_file,
+                out_file=pl.Path(f"{temp_template}_raw_interval.body"),
+                key=26,
+                value={address_bytes: list(raw_bounds)},
+            )
+            output = dataclasses.replace(output, out_file=raw_body)
+            signed = cluster.g_transaction.sign_tx(
+                tx_body_file=raw_body,
+                signing_key_files=[payer.skey_file],
+                tx_name=f"{temp_template}_raw_interval",
+            )
+        if valid:
+            account_utils.submit_payment(cluster, output, signed)
+        else:
+            account_utils.reject_payment(
+                cluster,
+                output,
+                signed,
+                errors=("BalancesOutsideAccountBalanceIntervals",),
+                accounts=(account.address,),
+            )
+        assert account_utils.balance(cluster, account.address) == 0
+
+    @allure.link(helpers.get_vcs_link())
+    @pytest.mark.testnets
+    @pytest.mark.smoke
+    @pytest.mark.parametrize("level", ("parent", "child", "starting"))
+    def test_invalid_balance_interval_account(
+        self,
+        cluster: clusterlib.ClusterLib,
+        payer: clusterlib.AddressRecord,
+        child_payers: list[clusterlib.AddressRecord],
+        funded_account: clusterlib.AddressRecord,
+        subtests: pytest_subtests.SubTests,
+        level: str,
+    ):
+        """Check registration, network, and balance failures independently at each level."""
+        flag = "--account-balance-interval"
+        interval_kind = "AccountBalanceIntervals"
+        if level == "starting":
+            flag = "--starting-account-balance-interval"
+            interval_kind = "StartingAccountBalanceIntervals"
+        account_utils.require_cli_flag(flag, child=level == "child")
+        temp_template = common.get_test_id(cluster)
+        address = funded_account.address
+        missing = cluster.g_stake_address.gen_stake_addr_and_keys(name=f"{temp_template}_missing")
+        participant = child_payers[0]
+        child_input = account_utils.get_payment_input(cluster, participant)
+        parent_input = account_utils.get_payment_input(cluster, payer)
+        cases = (
+            ("network", account_utils.other_network(address), ACCOUNT_BALANCE, "WrongNetworkIn"),
+            ("registration", missing.address, 0, "MissingAccountsIn"),
+            ("balance", address, ACCOUNT_BALANCE + 1, "BalancesOutside"),
+            ("valid", address, ACCOUNT_BALANCE, ""),
+        )
+        for label, recipient, amount, error_prefix in cases:
+            with subtests.test(failure=label):
+                intervals = {recipient: f"={amount}"}
+                children: tuple[sub_tx_utils.SignedChild, ...] = ()
+                if level == "child":
+                    children = (
+                        account_utils.build_child_payment(
+                            cluster,
+                            name=f"{temp_template}_{label}_child",
+                            payer=participant,
+                            txin=child_input,
+                            intervals=intervals,
+                        ),
+                    )
+                output, signed = account_utils.build_payment(
+                    cluster,
+                    name=f"{temp_template}_{label}_parent",
+                    payer=payer,
+                    txin=parent_input,
+                    intervals=intervals if level == "parent" else None,
+                    starting_intervals=intervals if level == "starting" else None,
+                    children=children,
+                )
+                if error_prefix:
+                    account_utils.reject_payment(
+                        cluster,
+                        output,
+                        signed,
+                        errors=(f"{error_prefix}{interval_kind}",),
+                        accounts=(address, missing.address),
+                        children=children,
+                    )
+                else:
+                    account_utils.submit_payment(cluster, output, signed, children=children)
+        assert account_utils.balance(cluster, address) == ACCOUNT_BALANCE
+
+
+class TestNestedAccounts:
+    """Check registration and available funds across a nested transaction."""
+
+    @allure.link(helpers.get_vcs_link())
+    @pytest.mark.testnets
+    @pytest.mark.smoke
+    def test_parent_withdrawal_respects_original_balance(
+        self,
+        cluster: clusterlib.ClusterLib,
+        payer: clusterlib.AddressRecord,
+        child_payers: list[clusterlib.AddressRecord],
+        funded_account: clusterlib.AddressRecord,
+    ):
+        """Bound combined child and parent withdrawals by the original balance.
+
+        The child debits 60 and credits 30. The parent sees enough for either
+        withdrawal, but only the smaller amount keeps the aggregate in bounds.
+        """
+        account_utils.require_cli_flag("--direct-deposit", child=True)
+        temp_template = common.get_test_id(cluster)
+        participant = child_payers[0]
+        address = funded_account.address
+        signers = (funded_account.skey_file,)
+        children = (
+            account_utils.build_child_payment(
+                cluster,
+                name=f"{temp_template}_child",
+                payer=participant,
+                txin=account_utils.get_payment_input(cluster, participant),
+                deposits={address: 30},
+                withdrawals={address: 60},
+                signing_keys=signers,
+            ),
+        )
+        parent_input = account_utils.get_payment_input(cluster, payer)
+        for excess in (1, 0):
+            output, signed = account_utils.build_payment(
+                cluster,
+                name=f"{temp_template}_parent_{excess}",
+                payer=payer,
+                txin=parent_input,
+                withdrawals={address: ACCOUNT_BALANCE - 60 + excess},
+                signing_keys=signers,
+                children=children,
+            )
+            if excess:
+                account_utils.reject_payment(
+                    cluster,
+                    output,
+                    signed,
+                    errors=("WithdrawalAmountsExceedingOriginalBalance",),
+                    accounts=(address,),
+                    children=children,
+                )
+            else:
+                account_utils.submit_payment(cluster, output, signed, children=children)
+        assert account_utils.balance(cluster, address) == 30
+
+    @allure.link(helpers.get_vcs_link())
+    @pytest.mark.testnets
+    @pytest.mark.smoke
+    def test_intervals_see_earlier_registration(
+        self,
+        cluster: clusterlib.ClusterLib,
+        payer: clusterlib.AddressRecord,
+        child_payers: list[clusterlib.AddressRecord],
+        subtests: pytest_subtests.SubTests,
+    ):
+        """A child registration is visible to later levels but absent from the start state."""
+        account_utils.require_cli_flag("--starting-account-balance-interval")
+        account_utils.require_cli_flag("--account-balance-interval", child=True)
+        temp_template = common.get_test_id(cluster)
+        account = cluster.g_stake_address.gen_stake_addr_and_keys(name=f"{temp_template}_receiver")
+        deposit = cluster.g_query.get_address_deposit()
+        cert = cluster.g_stake_address.gen_stake_addr_registration_cert(
+            addr_name=temp_template, stake_vkey_file=account.vkey_file, deposit_amt=deposit
+        )
+        first_payer, second_payer = child_payers
+        first_input = account_utils.get_payment_input(cluster, first_payer)
+        second_input = account_utils.get_payment_input(cluster, second_payer)
+        parent_input = account_utils.get_payment_input(cluster, payer)
+        assertion = {account.address: "=0"}
+
+        for label in ("registering_child", "starting", "valid"):
+            with subtests.test(assertion=label):
+                children = (
+                    account_utils.build_child_payment(
+                        cluster,
+                        name=f"{temp_template}_{label}_register",
+                        payer=first_payer,
+                        txin=first_input,
+                        certificates=(cert,),
+                        protocol_deposit=deposit,
+                        signing_keys=(account.skey_file,),
+                        intervals=assertion if label == "registering_child" else None,
+                    ),
+                    account_utils.build_child_payment(
+                        cluster,
+                        name=f"{temp_template}_{label}_assert",
+                        payer=second_payer,
+                        txin=second_input,
+                        intervals=assertion,
+                    ),
+                )
+                output, signed = account_utils.build_payment(
+                    cluster,
+                    name=f"{temp_template}_{label}_parent",
+                    payer=payer,
+                    txin=parent_input,
+                    children=children,
+                    intervals=assertion,
+                    starting_intervals=assertion if label == "starting" else None,
+                )
+                if label == "valid":
+                    account_utils.submit_payment(cluster, output, signed, children=children)
+                    assert account_utils.balance(cluster, account.address) == 0
+                    assert (
+                        cluster.g_query.get_stake_addr_info(account.address).registration_deposit
+                        == deposit
+                    )
+                else:
+                    error = (
+                        "MissingAccountsInStartingAccountBalanceIntervals"
+                        if label == "starting"
+                        else "SubMissingAccountsInAccountBalanceIntervals"
+                    )
+                    account_utils.reject_payment(
+                        cluster,
+                        output,
+                        signed,
+                        errors=(error,),
+                        accounts=(account.address,),
+                        children=children,
+                    )
+
+
+class TestAccountWireFormat:
+    """Check that the CLI preserves Dijkstra account fields through serialization."""
+
+    @allure.link(helpers.get_vcs_link())
+    @pytest.mark.testnets
+    @pytest.mark.smoke
+    def test_account_fields_round_trip(
+        self,
+        cluster: clusterlib.ClusterLib,
+        payer: clusterlib.AddressRecord,
+        child_payers: list[clusterlib.AddressRecord],
+        funded_account: clusterlib.AddressRecord,
+    ):
+        """Preserve zero withdrawals, account addresses, interval forms, and field placement."""
+        account_utils.require_cli_flag("--starting-account-balance-interval")
+        account_utils.require_cli_flag("--account-balance-interval", child=True)
+        account_utils.require_cli_flag("--direct-deposit", child=True)
+        temp_template = common.get_test_id(cluster)
+        participant = child_payers[0]
+        first = funded_account.address
+        second = account_utils.register_key_account(
+            cluster, payer, f"{temp_template}_second"
+        ).address
+        children = (
+            account_utils.build_child_payment(
+                cluster,
+                name=f"{temp_template}_child",
+                payer=participant,
+                txin=account_utils.get_payment_input(cluster, participant),
+                deposits={second: 2},
+                intervals={first: f">={ACCOUNT_BALANCE},<{ACCOUNT_BALANCE + 1}"},
+            ),
+        )
+        output, signed = account_utils.build_payment(
+            cluster,
+            name=f"{temp_template}_parent",
+            payer=payer,
+            txin=account_utils.get_payment_input(cluster, payer),
+            deposits={first: 1},
+            withdrawals={first: 0},
+            signing_keys=(funded_account.skey_file,),
+            intervals={first: f"={ACCOUNT_BALANCE}", second: ">=2"},
+            starting_intervals={second: "<1"},
+            children=children,
+        )
+
+        # Re-read the signed transaction through the CLI and check that its body survives.
+        round_trip = cluster.g_transaction.sign_tx(
+            tx_file=signed,
+            signing_key_files=[payer.skey_file, funded_account.skey_file],
+            tx_name=f"{temp_template}_round_trip",
+        )
+        original = cbor2.loads(bytes.fromhex(json.loads(signed.read_text())["cborHex"]))[0]
+        body = cbor2.loads(bytes.fromhex(json.loads(round_trip.read_text())["cborHex"]))[0]
+        assert body == original
+        first_bytes = bytes.fromhex(helpers.decode_bech32(first))
+        second_bytes = bytes.fromhex(helpers.decode_bech32(second))
+        assert body[5] == {first_bytes: 0}
+        assert body[25] == {first_bytes: 1}
+        assert body[26] == {first_bytes: ACCOUNT_BALANCE, second_bytes: [2, None]}
+        assert body[27] == {second_bytes: [None, 1]}
+        child_body = body[23][0][0]
+        assert child_body[25] == {second_bytes: 2}
+        assert child_body[26] == {first_bytes: [ACCOUNT_BALANCE, ACCOUNT_BALANCE + 1]}
+        assert 27 not in child_body
+        assert cluster.g_transaction.get_txid(tx_file=round_trip) == cluster.g_transaction.get_txid(
+            tx_file=signed
+        )
+
+        account_utils.submit_payment(cluster, output, round_trip, children=children)
+        assert account_utils.balance(cluster, first) == ACCOUNT_BALANCE + 1
+        assert account_utils.balance(cluster, second) == 2

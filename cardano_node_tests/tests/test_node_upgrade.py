@@ -1,5 +1,6 @@
 """Tests for node upgrade."""
 
+import dataclasses
 import json
 import logging
 import pathlib as pl
@@ -16,6 +17,7 @@ from cardano_node_tests.tests import common
 from cardano_node_tests.tests import delegation
 from cardano_node_tests.tests import markers
 from cardano_node_tests.tests.tests_conway import conway_common
+from cardano_node_tests.tests.tests_dijkstra import account_utils
 from cardano_node_tests.tests.tests_dijkstra import bls
 from cardano_node_tests.utils import cluster_nodes
 from cardano_node_tests.utils import clusterlib_utils
@@ -45,6 +47,100 @@ def _cost_model_proposal(protocol_version: int) -> tuple[pl.Path, tuple[str, ...
         # Price batch7 to test that Conway rejects it even when its costs are configured.
         return common.BUILTIN_COST_PROPOSAL_FILE, ("PlutusV3",)
     return common.COST_PROPOSAL_FILE, ()
+
+
+@dataclasses.dataclass(frozen=True)
+class _MigratingAccounts:
+    key_user: clusterlib.PoolUser
+    script_address: str
+    script_file: pl.Path
+    script_signer: pl.Path
+
+
+def _prepare_migrating_accounts(
+    cluster: clusterlib.ClusterLib,
+    addrs_data: dict,
+    name: str,
+) -> _MigratingAccounts:
+    """Create key and script accounts in Conway and accrue rewards for the key account."""
+    pool_id = delegation.get_pool_id(
+        cluster_obj=cluster, addrs_data=addrs_data, pool_name=cluster_management.Resources.POOL1
+    )
+    delegated = delegation.delegate_stake_addr(
+        cluster_obj=cluster, addrs_data=addrs_data, temp_template=f"{name}_key", pool_id=pool_id
+    )
+    key_user = delegated.pool_user
+    script_file, script_signer = account_utils.native_account_script(cluster, f"{name}_native")
+    script_address = account_utils.register_script_account(
+        cluster,
+        key_user.payment,
+        name=f"{name}_script",
+        script=script_file,
+        signing_keys=(script_signer,),
+    )
+    _, balances = delegation.wait_for_first_rewards(
+        cluster_obj=cluster,
+        stake_addresses=[key_user.stake.address],
+        deleg_epoch=cluster.g_query.get_epoch(),
+    )
+    assert balances[key_user.stake.address] > 0, "Conway account did not accrue staking rewards"
+    return _MigratingAccounts(key_user, script_address, script_file, script_signer)
+
+
+def _check_migrated_accounts(
+    cluster: clusterlib.ClusterLib,
+    accounts: _MigratingAccounts,
+    before: dict[str, clusterlib.StakeAddrInfo],
+    key_enactment_reward: int,
+    name: str,
+) -> None:
+    """Verify translated account state and use direct deposits and partial withdrawals."""
+    payer = accounts.key_user.payment
+    key = accounts.key_user.stake
+    deposit_amount = 100_000
+    withdrawal_amount = 40_000
+    # Keep before/after payment queries in the same epoch for the delegated account.
+    clusterlib_utils.wait_for_epoch_interval(
+        cluster_obj=cluster,
+        start=1,
+        stop=common.get_epoch_stop_sec_buffer(cluster_obj=cluster),
+        force_epoch=True,
+    )
+    for label, address in (("key", key.address), ("script", accounts.script_address)):
+        state = cluster.g_query.get_stake_addr_info(address)
+        assert state
+        assert state.registration_deposit == before[address].registration_deposit
+        assert state.delegation == before[address].delegation
+        assert state.vote_delegation == before[address].vote_delegation
+        is_key = label == "key"
+        expected_balance = before[address].reward_account_balance
+        if is_key:
+            expected_balance += key_enactment_reward
+        assert state.reward_account_balance == expected_balance
+
+        account_utils.deposit_to_account(
+            cluster, payer, name=f"{name}_{label}_credit", address=address, amount=deposit_amount
+        )
+        assert (
+            account_utils.balance(cluster, address) == state.reward_account_balance + deposit_amount
+        )
+        script_withdrawal = clusterlib.ScriptWithdrawal(
+            txout=clusterlib.TxOut(address=address, amount=withdrawal_amount),
+            script_file=accounts.script_file,
+        )
+        output, signed = account_utils.build_payment(
+            cluster,
+            name=f"{name}_{label}_withdraw",
+            payer=payer,
+            txin=account_utils.get_payment_input(cluster, payer),
+            withdrawals={address: withdrawal_amount} if is_key else None,
+            script_withdrawal=None if is_key else script_withdrawal,
+            signing_keys=(key.skey_file if is_key else accounts.script_signer,),
+        )
+        account_utils.submit_payment(cluster, output, signed)
+        assert account_utils.balance(cluster, address) == (
+            state.reward_account_balance + deposit_amount - withdrawal_amount
+        )
 
 
 @pytest.fixture
@@ -230,6 +326,7 @@ class TestSetup:
         * Wait for ratification
         * Wait for enactment epoch
         * Query governance state in the target era and verify the protocol version
+        * For Conway to Dijkstra, verify that existing key and script accounts migrate
         """
         cluster = cluster_singleton
         temp_template = common.get_test_id(cluster)
@@ -256,6 +353,22 @@ class TestSetup:
                 "Enabled experimental hard-forks are needed for this node version "
                 f"and target protocol version {prot_ver_target}."
             )
+
+        migrating_accounts = None
+        pre_fork_accounts = {}
+        key_enactment_reward = 0
+        if target_era == EraName.DIJKSTRA and prot_ver_init < VERSIONS.DIJKSTRA_FIRST:
+            max_reward_epochs = (
+                delegation.FIRST_REWARD_OFFSET + delegation.FIRST_REWARD_RETRY_EPOCHS
+            )
+            if not clusterlib_utils.cli_has("dijkstra transaction build-raw --direct-deposit"):
+                LOGGER.info("Account migration checks require a CLI with direct deposits")
+            elif not common.is_epochs_wait_ok(cluster_obj=cluster, epochs=max_reward_epochs + 2):
+                LOGGER.info("Account migration checks exceed the configured epoch wait")
+            else:
+                migrating_accounts = _prepare_migrating_accounts(
+                    cluster, cluster_manager.cache.addrs_data, temp_template
+                )
 
         governance_data = governance_setup.get_default_governance(
             cluster_manager=cluster_manager, cluster_obj=cluster
@@ -353,9 +466,33 @@ class TestSetup:
         assert rat_gov_state["currentPParams"]["protocolVersion"]["major"] == prot_ver_init, (
             "Incorrect major version"
         )
+        if migrating_accounts:
+            # Capture the completed Conway reward update in the epoch before enactment.
+            clusterlib_utils.wait_for_epoch_interval(
+                cluster_obj=cluster,
+                start=common.get_epoch_start_sec_ledger_state(cluster_obj=cluster),
+                stop=common.EPOCH_STOP_SEC_LEDGER_STATE,
+                force_epoch=True,
+                check_slot=True,
+            )
+            key = migrating_accounts.key_user.stake
+            reward_update = clusterlib_utils.get_ledger_state(cluster_obj=cluster)[
+                "possibleRewardUpdate"
+            ]
+            assert reward_update is not None, "Missing the Conway reward update before enactment"
+            key_hash = cluster.g_stake_address.get_stake_vkey_hash(stake_vkey_file=key.vkey_file)
+            key_rewards = reward_update["rs"].get(f"keyHash-{key_hash}", [])
+            key_enactment_reward = sum(reward["rewardAmount"] for reward in key_rewards)
+            pre_fork_accounts = {
+                address: cluster.g_query.get_stake_addr_info(address)
+                for address in (key.address, migrating_accounts.script_address)
+            }
+            assert cluster.g_query.get_epoch() == rat_epoch
 
         # Check enactment
-        enact_epoch = cluster.wait_for_epoch(epoch_no=init_epoch + 2, padding_seconds=5)
+        enact_epoch = cluster.wait_for_epoch(
+            epoch_no=init_epoch + 2, padding_seconds=5, future_is_ok=False
+        )
         # Governance queries must use the ledger era after the fork.
         target_cluster = cluster_nodes.get_cluster_type().get_cluster_obj(command_era=target_era)
         enact_gov_state = target_cluster.g_query.get_gov_state()
@@ -365,6 +502,14 @@ class TestSetup:
         assert enact_gov_state["currentPParams"]["protocolVersion"]["major"] == prot_ver_target, (
             "Incorrect major version"
         )
+        if migrating_accounts:
+            _check_migrated_accounts(
+                target_cluster,
+                migrating_accounts,
+                pre_fork_accounts,
+                key_enactment_reward,
+                temp_template,
+            )
 
     @allure.link(helpers.get_vcs_link())
     @pytest.mark.skipif(UPGRADE_TESTS_STEP != 3, reason="runs only on step 3 of upgrade testing")
