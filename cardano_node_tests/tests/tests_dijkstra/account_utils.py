@@ -1,5 +1,6 @@
 """Build and check explicitly balanced Dijkstra account payments."""
 
+import json
 import pathlib as pl
 
 import pytest
@@ -223,3 +224,49 @@ def register_key_account(
     )
     assert balance(cluster, account.address) == 0
     return account
+
+
+def native_account_script(cluster: clusterlib.ClusterLib, name: str) -> tuple[pl.Path, pl.Path]:
+    """Create a native script with a fresh signer independent of the payer."""
+    keys = cluster.g_address.gen_payment_key_pair(key_name=f"{name}_owner")
+    key_hash = cluster.g_address.get_payment_vkey_hash(payment_vkey_file=keys.vkey_file)
+    script = pl.Path(f"{name}.script")
+    script.write_text(json.dumps({"type": "sig", "keyHash": key_hash}), encoding="utf-8")
+    return script, keys.skey_file
+
+
+def register_script_account(
+    cluster: clusterlib.ClusterLib,
+    payer: clusterlib.AddressRecord,
+    *,
+    name: str,
+    script: pl.Path,
+    signing_keys: tuple[pl.Path, ...] = (),
+    collateral: list[clusterlib.UTXOData] | None = None,
+    redeemer: str = "",
+) -> str:
+    """Register a native or Plutus script account with its required certificate witness."""
+    address = cluster.g_stake_address.gen_stake_addr(addr_name=name, stake_script_file=script)
+    deposit = cluster.g_query.get_address_deposit()
+    cert = cluster.g_stake_address.gen_stake_addr_registration_cert(
+        addr_name=name, stake_script_file=script, deposit_amt=deposit
+    )
+    cluster.g_transaction.send_tx(
+        src_address=payer.address,
+        tx_name=f"{name}_register",
+        txins=[get_payment_input(cluster, payer)],
+        tx_files=clusterlib.TxFiles(signing_key_files=[payer.skey_file, *signing_keys]),
+        complex_certs=[
+            clusterlib.ComplexCert(
+                certificate_file=cert,
+                script_file=script,
+                collaterals=collateral or (),
+                redeemer_value=redeemer,
+                execution_units=(20_000_000, 100_000) if redeemer else None,
+            )
+        ],
+        deposit=deposit,
+        fee=500_000,
+    )
+    assert balance(cluster, address) == 0
+    return address

@@ -376,6 +376,55 @@ class TestAccountBalanceIntervals:
     @allure.link(helpers.get_vcs_link())
     @pytest.mark.testnets
     @pytest.mark.smoke
+    def test_interval_map_for_key_and_script(
+        self,
+        cluster: clusterlib.ClusterLib,
+        payer: clusterlib.AddressRecord,
+        funded_account: clusterlib.AddressRecord,
+    ):
+        """Check multiple account assertions without their witnesses and reject atomically."""
+        account_utils.require_cli_flag("--account-balance-interval")
+        temp_template = common.get_test_id(cluster)
+        script, signer = account_utils.native_account_script(cluster, f"{temp_template}_native")
+        script_account = account_utils.register_script_account(
+            cluster, payer, name=f"{temp_template}_script", script=script, signing_keys=(signer,)
+        )
+        key_account = funded_account.address
+        txin = account_utils.get_payment_input(cluster, payer)
+        amount = 100_000
+
+        # An otherwise valid third-party credit must not be applied if one assertion fails.
+        bad_output, bad_signed = account_utils.build_payment(
+            cluster,
+            name=f"{temp_template}_bad",
+            payer=payer,
+            txin=txin,
+            deposits={key_account: amount},
+            intervals={key_account: f"={ACCOUNT_BALANCE}", script_account: "=1"},
+        )
+        account_utils.reject_payment(
+            cluster,
+            bad_output,
+            bad_signed,
+            errors=("BalancesOutsideAccountBalanceIntervals",),
+            accounts=(key_account, script_account),
+        )
+
+        output, signed = account_utils.build_payment(
+            cluster,
+            name=f"{temp_template}_good",
+            payer=payer,
+            txin=txin,
+            deposits={key_account: amount},
+            intervals={key_account: f"={ACCOUNT_BALANCE}", script_account: "=0"},
+        )
+        account_utils.submit_payment(cluster, output, signed)
+        assert account_utils.balance(cluster, key_account) == ACCOUNT_BALANCE + amount
+        assert account_utils.balance(cluster, script_account) == 0
+
+    @allure.link(helpers.get_vcs_link())
+    @pytest.mark.testnets
+    @pytest.mark.smoke
     @pytest.mark.parametrize(
         ("interval", "valid"),
         (("=0", True), (">=0,<1", True), ("<0", False), (">=0,<0", False), (">=1,<0", False)),
