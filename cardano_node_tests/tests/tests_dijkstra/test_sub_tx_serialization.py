@@ -144,6 +144,95 @@ class TestSubTransactionCanonicalWorkflows:
     @pytest.mark.testnets
     @pytest.mark.smoke
     @pytest.mark.dbsync
+    def test_canonical_output_preserves_hashed_child_metadata(
+        self, cluster: clusterlib.ClusterLib, payment_addrs: list[clusterlib.AddressRecord]
+    ):
+        """Refuse rewriting noncanonical child metadata even when its body is canonical.
+
+        Build ordinary metadata with enough elements to use an indefinite
+        list. Check the distinct auxiliary-data refusal for canonical child
+        construction and for signing an ordinary parent. Confirm the otherwise
+        valid batch without rewriting its signed bytes or metadata.
+        """
+        name = common.get_test_id(cluster)
+        owner, _, sponsor, _ = payment_addrs
+        child_in = cluster.g_query.get_utxo_with_highest_amount(owner.address)
+        sponsor_in = cluster.g_query.get_utxo_with_highest_amount(sponsor.address)
+        metadata = pl.Path(f"{name}_metadata.json")
+        metadata.write_text(json.dumps({"0": list(range(32))}), encoding="utf-8")
+        tx_files = clusterlib.TxFiles(metadata_json_files=[metadata])
+        txouts = [clusterlib.TxOut(address=owner.address, amount=child_in.amount)]
+        refused_child = pl.Path(f"{name}_canonical_child.body")
+        with pytest.raises(clusterlib.CLIError) as excinfo:
+            cluster.g_sub_transaction.build_raw_tx_bare(
+                out_file=refused_child,
+                txins=[child_in],
+                txouts=txouts,
+                tx_files=tx_files,
+                out_canonical_cbor=True,
+            )
+        error = str(excinfo.value)
+        with common.allow_unstable_error_messages():
+            assert "non-canonical" in error and "auxiliary data" in error, error
+        assert not refused_child.exists()
+
+        child = sub_tx_utils.build_child(
+            cluster=cluster,
+            name=f"{name}_child",
+            txins=[child_in],
+            txouts=txouts,
+            signing_keys=[owner.skey_file],
+            tx_files=tx_files,
+        )
+        child_bytes = child.signed_file.read_bytes()
+        parent, signed = sub_tx_utils.build_parent(
+            cluster=cluster,
+            name=f"{name}_ordinary",
+            sponsor=sponsor,
+            txins=[sponsor_in],
+            txouts=[clusterlib.TxOut(address=sponsor.address, amount=sponsor_in.amount - 500_000)],
+            children=[child],
+        )
+        refused_parent = pl.Path(f"{name}_canonical_parent.signed")
+        with pytest.raises(clusterlib.CLIError) as excinfo:
+            cluster.cli(
+                [
+                    "transaction",
+                    "sign",
+                    "--tx-body-file",
+                    str(parent.out_file),
+                    "--signing-key-file",
+                    str(sponsor.skey_file),
+                    "--out-canonical-cbor",
+                    "--out-file",
+                    str(refused_parent),
+                ]
+            )
+        error = str(excinfo.value)
+        with common.allow_unstable_error_messages():
+            assert child.txid in error and "auxiliary data" in error, error
+        assert not refused_parent.exists()
+        assert sorted(cluster.g_query.get_utxo(utxo=[child_in, sponsor_in])) == sorted(
+            [child_in, sponsor_in]
+        )
+        assert not cluster.g_query.get_utxo(tx_raw_output=parent)
+        assert not cluster.g_query.get_utxo(txin=f"{child.txid}#0")
+
+        cluster.g_transaction.submit_tx(tx_file=signed, txins=[sponsor_in])
+        assert not cluster.g_query.get_utxo(utxo=[child_in, sponsor_in])
+        sub_tx_utils.check_child_outputs(cluster=cluster, child=child)
+        assert child.signed_file.read_bytes() == child_bytes
+        assert [u.amount for u in cluster.g_query.get_utxo(tx_raw_output=parent)] == [
+            sponsor_in.amount - parent.fee
+        ]
+        node_consistency.check_tx_on_all_nodes(cluster_obj=cluster, tx_raw_output=parent)
+        dbsync_utils.check_tx(cluster_obj=cluster, tx_raw_output=parent)
+
+
+    @allure.link(helpers.get_vcs_link())
+    @pytest.mark.testnets
+    @pytest.mark.smoke
+    @pytest.mark.dbsync
     def test_signed_noncanonical_child_is_not_rewritten(
         self,
         cluster: clusterlib.ClusterLib,
