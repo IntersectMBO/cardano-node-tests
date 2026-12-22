@@ -2,6 +2,7 @@
 
 import dataclasses
 import datetime
+import functools
 import json
 import pathlib as pl
 import typing as tp
@@ -21,6 +22,7 @@ from cardano_node_tests.tests.tests_dijkstra import account_utils
 from cardano_node_tests.tests.tests_dijkstra import sub_tx_utils
 from cardano_node_tests.utils import clusterlib_utils
 from cardano_node_tests.utils import dbsync_utils
+from cardano_node_tests.utils import governance_utils
 from cardano_node_tests.utils import helpers
 from cardano_node_tests.utils import node_consistency
 
@@ -389,7 +391,6 @@ class TestPlutusSubTransactionGuards:
                 _check_confirmed(
                     cluster, parent, signed, [child], spent=[owner_input], unspent=[collateral]
                 )
-
 
     @allure.link(helpers.get_vcs_link())
     @pytest.mark.testnets
@@ -1483,6 +1484,198 @@ class TestPlutusSubTransactionAccountPurposes:
             lock_resources=[helpers.checksum(CONTEXT_SCRIPT)],
             use_resources=[cluster_management.Resources.PLUTUS],
         )
+
+    @allure.link(helpers.get_vcs_link())
+    @markers.SKIPIF_ON_TESTNET
+    @pytest.mark.dbsync
+    @pytest.mark.parametrize("by_reference", (False, True), ids=("witness", "reference"))
+    def test_child_vote_is_visible_to_enclosing_guard(
+        self,
+        cluster_plutus: clusterlib.ClusterLib,
+        cluster_manager: cluster_management.ClusterManager,
+        participants: list[clusterlib.AddressRecord],
+        request: pytest.FixtureRequest,
+        by_reference: bool,
+    ):
+        """Check child-local and enclosing aggregate views of a V4 script vote.
+
+        Put a script DRep's vote only in the independently signed child. The
+        voting script verifies that local vote; the enclosing guard verifies
+        the aggregate sees it but the parent's ordinary vote map does not.
+        Reject a wrong aggregate expectation before confirming the exact vote.
+        """
+        cluster = cluster_plutus
+        name = common.get_test_id(cluster)
+        voter, ref_owner, sponsor, _, collateral_owner, _ = participants
+        collateral = cluster.g_query.get_utxo_with_highest_amount(collateral_owner.address)
+        signer_keys = [sponsor.skey_file, collateral_owner.skey_file]
+        action_deposit = cluster.g_query.get_gov_action_deposit()
+        proposer = addrs_common.get_payment_addr(
+            name_template=f"{name}_proposer",
+            cluster_manager=cluster_manager,
+            cluster_obj=cluster,
+            amount=action_deposit + 15_000_000,
+            min_amount=action_deposit + 10_000_000,
+            caching_key=helpers.get_current_line_str(),
+        )
+        return_address = account_utils.register_key_account(cluster, proposer, f"{name}_return")
+        anchor = governance_utils.get_default_anchor_data()
+        action = cluster.g_governance.action.create_info(
+            action_name=name,
+            deposit_amt=action_deposit,
+            anchor_url=anchor.url,
+            anchor_data_hash=anchor.hash,
+            deposit_return_stake_vkey_file=return_address.vkey_file,
+        )
+        proposal = cluster.g_transaction.send_tx(
+            src_address=proposer.address,
+            tx_name=f"{name}_propose",
+            tx_files=clusterlib.TxFiles(
+                proposal_files=[action.action_file], signing_key_files=[proposer.skey_file]
+            ),
+            deposit=action_deposit,
+        )
+        proposal_id = cluster.g_transaction.get_txid(tx_body_file=proposal.out_file)
+        script_hash = cluster.g_transaction.get_policyid(script_file=CONTEXT_SCRIPT)
+        drep = governance_utils.get_script_drep_reg_record(
+            cluster_obj=cluster, name_template=f"{name}_drep", script_hash=script_hash
+        )
+        cert_redeemer = pl.Path(f"{name}_cert.cbor")
+        cert_redeemer.write_bytes(cbor2.dumps(_constr(0, _constr(3), [])))
+        retirement = cluster.g_governance.drep.gen_retirement_cert(
+            cert_name=f"{name}_retire", deposit_amt=drep.deposit, drep_script_hash=script_hash
+        )
+
+        def _certify(label: str, certificate: pl.Path, amount: int) -> None:
+            cluster.g_transaction.send_tx(
+                src_address=sponsor.address,
+                tx_name=f"{name}_{label}",
+                tx_files=clusterlib.TxFiles(signing_key_files=signer_keys),
+                complex_certs=[
+                    clusterlib.ComplexCert(
+                        certificate_file=certificate,
+                        script_file=CONTEXT_SCRIPT,
+                        execution_units=EXECUTION_UNITS,
+                        redeemer_cbor_file=cert_redeemer,
+                        collaterals=[collateral],
+                    )
+                ],
+                deposit=amount,
+                fee=FEE,
+            )
+
+        _certify("register", drep.registration_cert, drep.deposit)
+        request.addfinalizer(functools.partial(_certify, "retire", retirement, -drep.deposit))
+        reference = None
+        if by_reference:
+            account_utils.require_cli_flag("--vote-tx-in-reference", child=True)
+            template = clusterlib.TxOut(
+                address=ref_owner.address, amount=3_000_000, reference_script_file=CONTEXT_SCRIPT
+            )
+            minimum = cluster.g_transaction.calculate_min_req_utxo(txouts=[template]).value
+            setup = cluster.g_transaction.send_tx(
+                src_address=ref_owner.address,
+                tx_name=f"{name}_reference",
+                tx_files=clusterlib.TxFiles(signing_key_files=[ref_owner.skey_file]),
+                txouts=[dataclasses.replace(template, amount=minimum)],
+            )
+            (reference,) = [
+                u for u in cluster.g_query.get_utxo(tx_raw_output=setup) if u.reference_script
+            ]
+
+        vote = cluster.g_governance.vote.create_drep(
+            vote_name=name,
+            action_txid=proposal_id,
+            action_ix=0,
+            vote=clusterlib.Votes.YES,
+            drep_script_hash=script_hash,
+        )
+        voter_data = _constr(1, _constr(1, bytes.fromhex(script_hash)))
+        action_data = (bytes.fromhex(proposal_id), 0)
+        yes = _constr(0, _constr(1))
+        child_redeemer = pl.Path(f"{name}_vote.cbor")
+        child_redeemer.write_bytes(
+            cbor2.dumps(
+                _constr(
+                    0,
+                    _constr(4),
+                    [
+                        _constr(5, voter_data, action_data, yes),
+                        _constr(2, [_input_ref(reference)] if reference else []),
+                    ],
+                )
+            )
+        )
+        sponsor_in = cluster.g_query.get_utxo_with_highest_amount(sponsor.address)
+        voter_in = cluster.g_query.get_utxo_with_highest_amount(voter.address)
+        output = cluster.g_sub_transaction.build_raw_tx_bare(
+            out_file=f"{name}_child.body",
+            txins=[voter_in],
+            txouts=[clusterlib.TxOut(address=voter.address, amount=voter_in.amount)],
+            script_votes=[
+                clusterlib.ScriptVote(
+                    vote_file=vote.vote_file,
+                    script_file="" if reference else CONTEXT_SCRIPT,
+                    reference_txin=reference,
+                    reference_type=clusterlib.ScriptTypes.PLUTUS_V4 if reference else "",
+                    redeemer_cbor_file=child_redeemer,
+                    execution_units=EXECUTION_UNITS,
+                )
+            ],
+        )
+        child_file = cluster.g_sub_transaction.sign_tx(
+            sub_tx_file=output.out_file,
+            tx_name=f"{name}_child",
+            signing_key_files=[voter.skey_file],
+        )
+        child = sub_tx_utils.SignedChild(
+            output=output,
+            signed_file=child_file,
+            txid=cluster.g_sub_transaction.get_txid(signed_sub_tx_file=child_file),
+        )
+
+        def _votes() -> dict[str, str]:
+            state = governance_utils.lookup_proposal(
+                gov_state=cluster.g_query.get_gov_state(), action_txid=proposal_id, action_ix=0
+            )
+            assert state, f"Missing proposal {proposal_id}#0"
+            return tp.cast("dict[str, str]", state["dRepVotes"])
+
+        assert not _votes()
+        unspent = [collateral, reference] if reference else [collateral]
+        for variant, expected in (("absent", _constr(1)), ("present", yes)):
+            parent, signed = _build_parent(
+                cluster,
+                f"{name}_{variant}",
+                sponsor,
+                sponsor_in,
+                collateral_owner,
+                collateral,
+                [child],
+                guard_script=CONTEXT_SCRIPT,
+                guard_reference=reference,
+                fee_lovelace=1_000_000,
+                redeemer=_constr(
+                    0,
+                    _constr(7, 0, [_constr(6, voter_data, action_data, expected)]),
+                    [_constr(5, voter_data, action_data, _constr(1))],
+                ),
+            )
+            if variant == "absent":
+                _check_rejected(
+                    cluster,
+                    parent,
+                    signed,
+                    [child],
+                    [voter_in, sponsor_in, *unspent],
+                    script_info="GuardingScript 0 (Just",
+                )
+                assert not _votes()
+            else:
+                _check_confirmed(
+                    cluster, parent, signed, [child], spent=[voter_in], unspent=unspent
+                )
+                assert _votes() == {f"scriptHash-{script_hash}": "VoteYes"}
 
     @allure.link(helpers.get_vcs_link())
     @pytest.mark.testnets
