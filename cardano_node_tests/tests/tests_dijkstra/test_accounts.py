@@ -355,3 +355,40 @@ class TestAccountBalanceIntervals:
                 accounts=(address,),
             )
         assert account_utils.balance(cluster, address) == ACCOUNT_BALANCE
+
+    @allure.link(helpers.get_vcs_link())
+    @pytest.mark.testnets
+    @pytest.mark.smoke
+    @pytest.mark.parametrize(
+        ("interval", "valid"),
+        (("=0", True), (">=0,<1", True), ("<0", False), (">=0,<0", False), (">=1,<0", False)),
+    )
+    def test_zero_and_unsatisfiable_intervals(
+        self,
+        cluster: clusterlib.ClusterLib,
+        payer: clusterlib.AddressRecord,
+        interval: str,
+        valid: bool,
+    ):
+        """Check exact zero and reject representable intervals with no possible balance."""
+        account_utils.require_cli_flag("--account-balance-interval")
+        temp_template = common.get_test_id(cluster)
+        account = account_utils.register_key_account(cluster, payer, f"{temp_template}_receiver")
+        output, signed = account_utils.build_payment(
+            cluster,
+            name=f"{temp_template}_assert",
+            payer=payer,
+            txin=account_utils.get_payment_input(cluster, payer),
+            intervals={account.address: interval},
+        )
+        if valid:
+            account_utils.submit_payment(cluster, output, signed)
+        else:
+            account_utils.reject_payment(
+                cluster,
+                output,
+                signed,
+                errors=("BalancesOutsideAccountBalanceIntervals",),
+                accounts=(account.address,),
+            )
+        assert account_utils.balance(cluster, account.address) == 0
