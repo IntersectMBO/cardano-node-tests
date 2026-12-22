@@ -1247,6 +1247,106 @@ class TestAccountWireFormat:
     @allure.link(helpers.get_vcs_link())
     @pytest.mark.testnets
     @pytest.mark.smoke
+    def test_account_operations_require_payment_input(
+        self,
+        cluster: clusterlib.ClusterLib,
+        payer: clusterlib.AddressRecord,
+        funded_account: clusterlib.AddressRecord,
+    ):
+        """Account credits and withdrawals cannot replace a spending input or carry a datum."""
+        name = common.get_test_id(cluster)
+        sender = funded_account.address
+        receiver = account_utils.register_key_account(cluster, payer, f"{name}_receiver").address
+        debit = 3_000_000
+        credit = 100_000
+        account_utils.deposit_to_account(
+            cluster, payer, name=f"{name}_fund", address=sender, amount=debit
+        )
+        txin = cluster.g_query.get_utxo_with_highest_amount(payer.address)
+        output, signed = account_utils.build_payment(
+            cluster,
+            name=f"{name}_valid",
+            payer=payer,
+            txin=txin,
+            deposits={receiver: credit},
+            withdrawals={sender: debit},
+            signing_keys=(funded_account.skey_file,),
+        )
+
+        # Remove the input and its contribution to change, keeping value conserved.
+        empty_inputs = sub_tx_utils.replace_body_field(
+            tx_file=output.out_file,
+            out_file=pl.Path(f"{name}_empty_inputs.body"),
+            key=0,
+            value_cbor=cbor2.dumps(cbor2.CBORTag(258, [])),
+        )
+        no_input = sub_tx_utils.replace_body_field(
+            tx_file=empty_inputs,
+            out_file=pl.Path(f"{name}_no_input.body"),
+            key=1,
+            value_cbor=cbor2.dumps(
+                [[bytes.fromhex(helpers.decode_bech32(payer.address)), debit - credit - output.fee]]
+            ),
+        )
+        no_input_signed = cluster.g_transaction.sign_tx(
+            tx_body_file=no_input,
+            tx_name=f"{name}_no_input",
+            signing_key_files=[funded_account.skey_file],
+        )
+        account_utils.reject_payment(
+            cluster,
+            dataclasses.replace(output, out_file=no_input),
+            no_input_signed,
+            # Node 11.3 rejects an empty spending set in its mempool precheck.
+            errors=("AllInputsAreSpent", "InputSetEmptyUTxO"),
+            accounts=(sender, receiver),
+        )
+
+        # Neither the deposit coin nor a reward address can encode a datum-bearing output.
+        datum_deposit = sub_tx_utils.replace_body_field(
+            tx_file=output.out_file,
+            out_file=pl.Path(f"{name}_datum_deposit.body"),
+            key=25,
+            value_cbor=cbor2.dumps({bytes.fromhex(helpers.decode_bech32(receiver)): [credit, 0]}),
+        )
+        with pytest.raises(clusterlib.CLIError) as excinfo:
+            cluster.g_transaction.sign_tx(
+                tx_body_file=datum_deposit,
+                tx_name=f"{name}_datum_deposit",
+                signing_key_files=output.tx_files.signing_key_files,
+            )
+        error = str(excinfo.value)
+        with common.allow_unstable_error_messages():
+            assert "DeserialiseFailure" in error, error
+
+        with pytest.raises(clusterlib.CLIError) as excinfo:
+            cluster.cli(
+                [
+                    "transaction",
+                    "build-raw",
+                    "--tx-in",
+                    f"{txin.utxo_hash}#{txin.utxo_ix}",
+                    "--tx-out",
+                    f"{receiver}+2000000",
+                    "--tx-out-inline-datum-value",
+                    "0",
+                    "--fee",
+                    str(output.fee),
+                    "--out-file",
+                    f"{name}_reward_output.body",
+                ]
+            )
+        error = str(excinfo.value)
+        with common.allow_unstable_error_messages():
+            assert "invalid address" in error and "--tx-out" in error, error
+
+        account_utils.submit_payment(cluster, output, signed)
+        assert account_utils.balance(cluster, sender) == ACCOUNT_BALANCE
+        assert account_utils.balance(cluster, receiver) == credit
+
+    @allure.link(helpers.get_vcs_link())
+    @pytest.mark.testnets
+    @pytest.mark.smoke
     def test_account_interval_cddl(
         self,
         cluster: clusterlib.ClusterLib,
