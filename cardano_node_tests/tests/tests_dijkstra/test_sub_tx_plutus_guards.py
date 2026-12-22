@@ -1,5 +1,6 @@
 """Plutus V4 guard policies and script contexts in nested transactions."""
 
+import dataclasses
 import datetime
 import json
 import pathlib as pl
@@ -272,6 +273,101 @@ def _check_confirmed(
 @pytest.mark.usefixtures("require_sub_cli")
 class TestPlutusSubTransactionGuards:
     """Exercise signed settlement terms and transaction-local V4 guards."""
+
+    @allure.link(helpers.get_vcs_link())
+    @pytest.mark.testnets
+    @pytest.mark.smoke
+    @pytest.mark.dbsync
+    def test_required_guard_needs_parent_entry_and_redeemer(
+        self, cluster_plutus: clusterlib.ClusterLib, participants: list[clusterlib.AddressRecord]
+    ):
+        """Require the parent guard entry and redeemer even if the child uses the same script.
+
+        Independently sign a child with both a local guard and a requirement
+        for the same enclosing guard. Reject a wrapper with no parent guard
+        and one with no parent redeemer. Confirm the parent containing both.
+        """
+        cluster = cluster_plutus
+        name = common.get_test_id(cluster)
+        owner, _, sponsor, _, collateral_owner, _ = participants
+        owner_input, sponsor_input, collateral = [
+            cluster.g_query.get_utxo_with_highest_amount(a.address)
+            for a in (owner, sponsor, collateral_owner)
+        ]
+        child = _build_child(
+            cluster,
+            f"{name}_child",
+            owner,
+            owner_input,
+            [clusterlib.TxOut(address=owner.address, amount=owner_input.amount)],
+            guards=(
+                clusterlib.TxGuard(
+                    script_file=REDEEMER_GUARD, redeemer_value="42", execution_units=EXECUTION_UNITS
+                ),
+            ),
+            requirement=clusterlib.RequiredTopLevelGuard(
+                script_file=REDEEMER_GUARD, datum_value="17"
+            ),
+        )
+        change = clusterlib.TxOut(address=sponsor.address, amount=sponsor_input.amount - FEE)
+        keys = [sponsor.skey_file, collateral_owner.skey_file]
+        no_guard, no_guard_signed = sub_tx_utils.build_parent(
+            cluster=cluster,
+            name=f"{name}_no_enclosing_guard",
+            sponsor=sponsor,
+            txins=[sponsor_input],
+            txouts=[change],
+            children=[child],
+            collateral_inputs=[collateral],
+            fee_lovelace=FEE,
+            signing_keys=keys,
+        )
+        good, good_signed = _build_parent(
+            cluster,
+            f"{name}_good",
+            sponsor,
+            sponsor_input,
+            collateral_owner,
+            collateral,
+            [child],
+            guard_script=REDEEMER_GUARD,
+            redeemer=42,
+        )
+        witnesses = clusterlib_utils.load_envelope_cbor(envelope_file=good.out_file)[1]
+        assert witnesses.pop(5)
+        # Drop only the parent's redeemer; keep the child and guard entry intact.
+        without_redeemer = sub_tx_utils.replace_witnesses(
+            tx_file=good.out_file,
+            out_file=pl.Path(f"{name}_no_parent_redeemer.body"),
+            witnesses=witnesses,
+        )
+        without_redeemer_signed = cluster.g_transaction.sign_tx(
+            tx_body_file=without_redeemer,
+            tx_name=f"{name}_no_parent_redeemer",
+            signing_key_files=keys,
+        )
+        for parent, signed, expected in (
+            (no_guard, no_guard_signed, "MissingRequiredGuards"),
+            (
+                dataclasses.replace(good, out_file=without_redeemer),
+                without_redeemer_signed,
+                "MissingRedeemers",
+            ),
+        ):
+            with pytest.raises(clusterlib.CLIError) as excinfo:
+                cluster.g_transaction.submit_tx_bare(tx_file=signed)
+            error = str(excinfo.value)
+            with common.allow_unstable_error_messages():
+                assert expected in error, error
+
+            inputs = [owner_input, sponsor_input, collateral]
+            assert sorted(cluster.g_query.get_utxo(utxo=inputs)) == sorted(inputs)
+            assert not cluster.g_query.get_utxo(tx_raw_output=parent)
+            assert not cluster.g_query.get_utxo(txin=f"{child.txid}#0")
+
+        _check_confirmed(
+            cluster, good, good_signed, [child], spent=[owner_input], unspent=[collateral]
+        )
 
     @allure.link(helpers.get_vcs_link())
     @pytest.mark.testnets
