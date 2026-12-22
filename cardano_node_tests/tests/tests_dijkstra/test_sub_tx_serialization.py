@@ -223,6 +223,7 @@ class TestSubTransactionCanonicalWorkflows:
         expected = {"datum": "datums", "redeemer": "redeemers", "native_script": "native script"}[
             component
         ]
+        rewrite_error = f"canonicalisation would change {expected} bytes"
         refused_child = pl.Path(f"{name}_canonical_child.body")
         with pytest.raises(clusterlib.CLIError) as excinfo:
             cluster.g_sub_transaction.build_raw_tx_bare(
@@ -230,7 +231,7 @@ class TestSubTransactionCanonicalWorkflows:
             )
         error = str(excinfo.value)
         with common.allow_unstable_error_messages():
-            assert "non-canonical" in error and expected in error, error
+            assert rewrite_error in error, error
         assert not refused_child.exists()
 
         output = cluster.g_sub_transaction.build_raw_tx_bare(
@@ -282,7 +283,7 @@ class TestSubTransactionCanonicalWorkflows:
             )
         error = str(excinfo.value)
         with common.allow_unstable_error_messages():
-            assert child.txid in error and expected in error and "non-canonical" in error, error
+            assert child.txid in error and rewrite_error in error, error
         assert not refused_parent.exists()
         inputs = [locked, sponsor_input, *collateral]
         assert sorted(cluster.g_query.get_utxo(utxo=inputs)) == sorted(inputs)
