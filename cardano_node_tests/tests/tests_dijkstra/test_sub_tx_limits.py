@@ -1,5 +1,6 @@
 """Measured transaction-size and fee boundaries for complete nested batches."""
 
+import dataclasses
 import fractions
 import json
 import math
@@ -388,3 +389,126 @@ class TestSubTransactionPlutusLimits:
         node_consistency.check_tx_on_all_nodes(cluster_obj=cluster, tx_raw_output=exact_output)
         if db_tx := dbsync_utils.get_tx(cluster_obj=cluster, tx_raw_output=exact_output):
             assert db_tx.fee == minimum_fee
+
+    @allure.link(helpers.get_vcs_link())
+    @markers.SKIPIF_PLUTUSV4_UNUSABLE
+    @pytest.mark.plutus
+    @pytest.mark.testnets
+    @pytest.mark.smoke
+    @pytest.mark.dbsync
+    def test_child_only_collateral_boundaries(
+        self,
+        cluster_plutus: clusterlib.ClusterLib,
+        plutus_addrs: list[clusterlib.AddressRecord],
+        subtests: pytest_subtests.SubTests,
+    ):
+        """Enforce exact collateral amount and count for a child-only script.
+
+        Prepare just enough declared collateral and exactly the maximum
+        allowed inputs. Reject one lovelace below the required amount and one
+        input above the limit, adjusting collateral return in both cases.
+        Settle the original signed action at both boundaries.
+        """
+        cluster = cluster_plutus
+        name = common.get_test_id(cluster)
+        owner, _, sponsor, collateral_owner = plutus_addrs
+        params = cluster.g_query.get_protocol_params()
+        max_inputs = params["maxCollateralInputs"]
+        if not max_inputs:
+            pytest.skip("The cluster does not allow collateral inputs")
+        fee = 500_000
+        required = (fee * params["collateralPercentage"] + 99) // 100
+        if not required:
+            pytest.skip("The cluster has no minimum collateral amount")
+
+        # Use a single funding transaction to make distinct ADA-only collateral UTxOs.
+        script = plutus_common.ALWAYS_SUCCEEDS_PLUTUS_V4
+        script_address = cluster.g_address.gen_payment_addr(
+            addr_name=f"{name}_script", payment_script_file=script
+        )
+        collateral_template = clusterlib.TxOut(address=collateral_owner.address, amount=0)
+        min_return = cluster.g_transaction.calculate_min_req_utxo(
+            txouts=[dataclasses.replace(collateral_template, amount=2_000_000)]
+        ).value
+        collateral_amount = required + 2 * min_return
+        collateral_outputs = max_inputs + 1
+        funding = cluster.g_transaction.send_tx(
+            src_address=collateral_owner.address,
+            tx_name=f"{name}_fund",
+            tx_files=clusterlib.TxFiles(signing_key_files=[collateral_owner.skey_file]),
+            txouts=[
+                *(
+                    dataclasses.replace(collateral_template, amount=collateral_amount)
+                    for _ in range(collateral_outputs)
+                ),
+                clusterlib.TxOut(address=script_address, amount=2_000_000, inline_datum_value="0"),
+            ],
+            join_txouts=False,
+        )
+        funded = cluster.g_query.get_utxo(tx_raw_output=funding)
+        (locked,) = clusterlib.filter_utxos(funded, address=script_address)
+        collateral = [
+            u
+            for u in funded
+            if u.address == collateral_owner.address and u.utxo_ix < collateral_outputs
+        ]
+        assert len(collateral) == collateral_outputs
+        owner_in = cluster.g_query.get_utxo_with_highest_amount(owner.address)
+        sponsor_in = cluster.g_query.get_utxo_with_highest_amount(sponsor.address)
+        child = account_utils.build_child_payment(
+            cluster,
+            name=f"{name}_child",
+            payer=owner,
+            txin=owner_in,
+            script_spend=clusterlib.ScriptTxIn(
+                txins=[locked],
+                script_file=script,
+                inline_datum_present=True,
+                redeemer_cbor_file=plutus_common.REDEEMER_42_CBOR,
+                execution_units=(1_000_000, 10_000),
+            ),
+        )
+
+        for variant, count, charge, error in (
+            ("below_amount", max_inputs, required - 1, "InsufficientCollateral"),
+            ("over_count", max_inputs + 1, required, "TooManyCollateralInputs"),
+            ("exact", max_inputs, required, ""),
+        ):
+            with subtests.test(variant=variant):
+                selected = collateral[:count]
+                returned = clusterlib.calculate_utxos_balance(selected) - charge
+                output = cluster.g_transaction.build_raw_tx(
+                    src_address=sponsor.address,
+                    tx_name=f"{name}_{variant}",
+                    txins=[sponsor_in],
+                    txouts=[
+                        clusterlib.TxOut(address=sponsor.address, amount=sponsor_in.amount - fee)
+                    ],
+                    fee=fee,
+                    collateral_txins=selected,
+                    total_collateral_amount=charge,
+                    return_collateral_txouts=[
+                        dataclasses.replace(collateral_template, amount=returned)
+                    ],
+                    sub_transaction_files=[child.signed_file],
+                )
+                signed = cluster.g_transaction.sign_tx(
+                    tx_body_file=output.out_file,
+                    tx_name=f"{name}_{variant}",
+                    signing_key_files=[sponsor.skey_file, collateral_owner.skey_file],
+                )
+                if error:
+                    account_utils.reject_payment(
+                        cluster, output, signed, errors=(error,), accounts=(), children=(child,)
+                    )
+                else:
+                    account_utils.submit_payment(cluster, output, signed, children=(child,))
+                    node_consistency.check_tx_on_all_nodes(
+                        cluster_obj=cluster, tx_raw_output=output
+                    )
+                    if db_tx := dbsync_utils.get_tx(cluster_obj=cluster, tx_raw_output=output):
+                        assert db_tx.fee == fee
+
+                assert sorted(cluster.g_query.get_utxo(utxo=collateral)) == sorted(collateral)
+                parent_id = cluster.g_transaction.get_txid(tx_file=signed)
+                assert not cluster.g_query.get_utxo(txin=f"{parent_id}#{output.txouts_count}")
