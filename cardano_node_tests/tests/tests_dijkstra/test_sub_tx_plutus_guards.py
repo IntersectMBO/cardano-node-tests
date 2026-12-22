@@ -1280,25 +1280,45 @@ class TestPlutusSubTransactionGuards:
     @pytest.mark.testnets
     @pytest.mark.smoke
     @pytest.mark.dbsync
+    @pytest.mark.parametrize("by_reference", (False, True), ids=("witness", "reference"))
     def test_spending_requires_local_guard(
         self,
         cluster_plutus: clusterlib.ClusterLib,
         participants: list[clusterlib.AddressRecord],
         subtests: pytest_subtests.SubTests,
+        by_reference: bool,
     ):
         """Check that the spending and guarding scripts enforce their separate conditions.
 
         Lock an output with the required guard hash. Reject spending with the
         guard only in the parent and with the wrong child guard redeemer.
         Settle with independent, correct guard executions at both levels.
+        Supply the guard through local script witnesses or an original reference.
         """
         cluster = cluster_plutus
         name = common.get_test_id(cluster)
-        owner, _, sponsor, _, collateral_owner, recipient = participants
+        owner, ref_owner, sponsor, _, collateral_owner, recipient = participants
         script_address = cluster.g_address.gen_payment_addr(
             addr_name=f"{name}_script", payment_script_file=GUARDED_SPEND
         )
         guard_hash = cluster.g_transaction.get_policyid(script_file=REDEEMER_GUARD)
+        reference = None
+        if by_reference:
+            account_utils.require_cli_flag("--guard-tx-in-reference")
+            template = clusterlib.TxOut(
+                address=recipient.address, amount=3_000_000, reference_script_file=REDEEMER_GUARD
+            )
+            minimum = cluster.g_transaction.calculate_min_req_utxo(txouts=[template]).value
+            setup = cluster.g_transaction.send_tx(
+                src_address=ref_owner.address,
+                tx_name=f"{name}_reference",
+                tx_files=clusterlib.TxFiles(signing_key_files=[ref_owner.skey_file]),
+                txouts=[dataclasses.replace(template, amount=minimum)],
+            )
+            (reference,) = [
+                u for u in cluster.g_query.get_utxo(tx_raw_output=setup) if u.reference_script
+            ]
+
         datum = pl.Path(f"{name}_guard_hash.cbor")
         datum.write_bytes(cbor2.dumps(bytes.fromhex(guard_hash)))
         funding = cluster.g_transaction.send_tx(
@@ -1329,6 +1349,7 @@ class TestPlutusSubTransactionGuards:
             redeemer_value="0",
             execution_units=EXECUTION_UNITS,
         )
+        unspent = [collateral, reference] if reference else [collateral]
 
         for variant, redeemer, script_info in (
             ("parent_only", None, "SpendingScript"),
@@ -1339,7 +1360,8 @@ class TestPlutusSubTransactionGuards:
                 guards = (
                     (
                         clusterlib.TxGuard(
-                            script_file=REDEEMER_GUARD,
+                            script_file="" if reference else REDEEMER_GUARD,
+                            script_hash=guard_hash if reference else "",
                             redeemer_value=str(redeemer),
                             execution_units=EXECUTION_UNITS,
                         ),
@@ -1355,6 +1377,7 @@ class TestPlutusSubTransactionGuards:
                     outputs,
                     guards=guards,
                     script_txins=(spend,),
+                    reference_inputs=(reference,) if reference else (),
                 )
                 parent, signed = _build_parent(
                     cluster,
@@ -1365,6 +1388,7 @@ class TestPlutusSubTransactionGuards:
                     collateral,
                     [child],
                     guard_script=REDEEMER_GUARD,
+                    guard_reference=reference,
                     redeemer=42,
                 )
                 if script_info:
@@ -1373,7 +1397,7 @@ class TestPlutusSubTransactionGuards:
                         parent,
                         signed,
                         [child],
-                        [owner_in, locked, sponsor_in, collateral],
+                        [owner_in, locked, sponsor_in, *unspent],
                         script_info=script_info,
                     )
                 else:
@@ -1383,7 +1407,7 @@ class TestPlutusSubTransactionGuards:
                         signed,
                         [child],
                         spent=[owner_in, locked],
-                        unspent=[collateral],
+                        unspent=unspent,
                     )
 
     @allure.link(helpers.get_vcs_link())
