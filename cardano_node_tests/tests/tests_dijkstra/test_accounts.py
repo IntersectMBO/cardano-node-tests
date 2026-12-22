@@ -8,6 +8,7 @@ from cardano_node_tests.cluster_management import cluster_management
 from cardano_node_tests.tests import addrs_common
 from cardano_node_tests.tests import common
 from cardano_node_tests.tests.tests_dijkstra import account_utils
+from cardano_node_tests.tests.tests_dijkstra import sub_tx_utils
 from cardano_node_tests.utils import dbsync_utils
 from cardano_node_tests.utils import helpers
 from cardano_node_tests.utils.versions import VERSIONS
@@ -66,3 +67,93 @@ class TestAccountDeposits:
             expected_balance += amount
             assert account_utils.balance(cluster, account.address) == expected_balance
             dbsync_utils.check_tx(cluster_obj=cluster, tx_raw_output=output)
+
+    @allure.link(helpers.get_vcs_link())
+    @pytest.mark.testnets
+    @pytest.mark.smoke
+    @pytest.mark.parametrize("child", (False, True), ids=("parent", "child"))
+    @pytest.mark.parametrize("wrong_network", (False, True), ids=("missing", "wrong_network"))
+    def test_direct_deposit_invalid_recipient(
+        self,
+        cluster_manager: cluster_management.ClusterManager,
+        cluster: clusterlib.ClusterLib,
+        payer: clusterlib.AddressRecord,
+        child: bool,
+        wrong_network: bool,
+    ):
+        """Reject an unregistered recipient or a registered one with the wrong network tag.
+
+        Fund the same amount to a registered local account as a valid control
+        at the same transaction level.
+        """
+        account_utils.require_cli_flag("--direct-deposit", child=child)
+        temp_template = common.get_test_id(cluster)
+        registered = account_utils.register_key_account(cluster, payer, f"{temp_template}_receiver")
+        unregistered = cluster.g_stake_address.gen_stake_addr_and_keys(
+            name=f"{temp_template}_unregistered"
+        )
+        recipient = (
+            account_utils.other_network(registered.address)
+            if wrong_network
+            else unregistered.address
+        )
+        participant = (
+            addrs_common.get_payment_addr(
+                name_template=f"{temp_template}_child",
+                cluster_manager=cluster_manager,
+                cluster_obj=cluster,
+                amount=8_000_000,
+                min_amount=5_000_000,
+                caching_key=helpers.get_current_line_str(),
+            )
+            if child
+            else payer
+        )
+        amount = 100_000
+        parent_input = account_utils.get_payment_input(cluster, payer)
+        deposit_input = account_utils.get_payment_input(cluster, participant)
+
+        for label, address in (("bad", recipient), ("good", registered.address)):
+            children = ()
+            deposits = {address: amount}
+            if child:
+                children = (
+                    sub_tx_utils.build_child(
+                        cluster=cluster,
+                        name=f"{temp_template}_{label}_child",
+                        txins=[deposit_input],
+                        txouts=[
+                            clusterlib.TxOut(
+                                address=participant.address, amount=deposit_input.amount - amount
+                            )
+                        ],
+                        signing_keys=[participant.skey_file],
+                        direct_deposits=[clusterlib.TxOut(address=address, amount=amount)],
+                    ),
+                )
+            output, signed = account_utils.build_payment(
+                cluster,
+                name=f"{temp_template}_{label}_parent",
+                payer=payer,
+                txin=parent_input,
+                deposits=None if child else deposits,
+                children=children,
+            )
+            if label == "bad":
+                # The earlier names predate the Dijkstra predicate failure rename.
+                errors = (
+                    ("DirectDepositAddressesWithWrongNetwork", "WrongNetworkInDirectDeposits")
+                    if wrong_network
+                    else ("DirectDepositAccountsMissing", "MissingAccountsInDirectDeposits")
+                )
+                account_utils.reject_payment(
+                    cluster,
+                    output,
+                    signed,
+                    errors=errors,
+                    accounts=(registered.address, unregistered.address),
+                    children=children,
+                )
+            else:
+                account_utils.submit_payment(cluster, output, signed, children=children)
+                assert account_utils.balance(cluster, registered.address) == amount

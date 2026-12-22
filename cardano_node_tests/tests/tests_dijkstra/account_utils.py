@@ -5,7 +5,10 @@ import pathlib as pl
 import pytest
 from cardano_clusterlib import clusterlib
 
+from cardano_node_tests.tests import common
+from cardano_node_tests.tests.tests_dijkstra import sub_tx_utils
 from cardano_node_tests.utils import clusterlib_utils
+from cardano_node_tests.utils import helpers
 
 
 def require_cli_flag(flag: str, *, child: bool = False) -> None:
@@ -29,6 +32,7 @@ def build_payment(
     payer: clusterlib.AddressRecord,
     txin: clusterlib.UTXOData,
     deposits: dict[str, int] | None = None,
+    children: tuple[sub_tx_utils.SignedChild, ...] = (),
 ) -> tuple[clusterlib.TxRawOutput, pl.Path]:
     """Build and sign a payment with an exact change output and account credits."""
     deposits = deposits or {}
@@ -50,6 +54,8 @@ def build_payment(
     ]
     for address, amount in deposits.items():
         args.extend(["--direct-deposit", f"{address}+{amount}"])
+    for child in children:
+        args.extend(["--signed-sub-tx-file", str(child.signed_file)])
 
     # The CLI exposes the account fields before clusterlib's top-level builder does.
     cluster.cli(args)
@@ -65,12 +71,17 @@ def build_payment(
         fee=fee,
         build_args=args,
         era=cluster.era_in_use,
+        signed_sub_tx_files=[child.signed_file for child in children],
     )
     return output, signed
 
 
 def submit_payment(
-    cluster: clusterlib.ClusterLib, output: clusterlib.TxRawOutput, signed: pl.Path
+    cluster: clusterlib.ClusterLib,
+    output: clusterlib.TxRawOutput,
+    signed: pl.Path,
+    *,
+    children: tuple[sub_tx_utils.SignedChild, ...] = (),
 ) -> None:
     """Confirm a payment and check the consumed input and exact change."""
     cluster.g_transaction.submit_tx(tx_file=signed, txins=output.txins)
@@ -78,6 +89,46 @@ def submit_payment(
     assert [(u.address, u.amount) for u in cluster.g_query.get_utxo(tx_raw_output=output)] == [
         (o.address, o.amount) for o in output.txouts
     ]
+    for child in children:
+        assert not cluster.g_query.get_utxo(utxo=child.output.txins)
+        sub_tx_utils.check_child_outputs(cluster=cluster, child=child)
+
+
+def reject_payment(
+    cluster: clusterlib.ClusterLib,
+    output: clusterlib.TxRawOutput,
+    signed: pl.Path,
+    *,
+    errors: tuple[str, ...],
+    accounts: tuple[str, ...],
+    children: tuple[sub_tx_utils.SignedChild, ...] = (),
+) -> None:
+    """Require the node to reject a signed body without applying account or UTxO effects."""
+    inputs = [*output.txins, *output.collateral_txins]
+    for child in children:
+        inputs.extend(child.output.txins)
+    before_inputs = cluster.g_query.get_utxo(utxo=inputs)
+    before_accounts = [cluster.g_query.get_stake_addr_info(address) for address in accounts]
+
+    with pytest.raises(clusterlib.CLIError) as excinfo:
+        cluster.g_transaction.submit_tx_bare(tx_file=signed)
+    error = str(excinfo.value)
+    with common.allow_unstable_error_messages():
+        assert any(expected in error for expected in errors), error
+
+    assert cluster.g_query.get_utxo(utxo=inputs) == before_inputs
+    assert [cluster.g_query.get_stake_addr_info(address) for address in accounts] == before_accounts
+    assert not cluster.g_query.get_utxo(tx_raw_output=output)
+    for child in children:
+        refs = [f"{child.txid}#{ix}" for ix in range(child.output.txouts_count)]
+        assert not cluster.g_query.get_utxo(txin=refs)
+
+
+def other_network(address: str) -> str:
+    """Change the reward address network tag while keeping the credential identical."""
+    encoded = helpers.decode_bech32(address)
+    prefix, network = ("stake", "1") if address.startswith("stake_test") else ("stake_test", "0")
+    return helpers.encode_bech32(prefix=prefix, data=f"{encoded[0]}{network}{encoded[2:]}")
 
 
 def balance(cluster: clusterlib.ClusterLib, address: str) -> int:
