@@ -248,7 +248,8 @@ ledger_6102 = blockers.GH(
 ledger_6245 = blockers.GH(
     issue=6245,
     repo="IntersectMBO/cardano-ledger",
-    fixed_in="11.3.0",
+    # 11.3.0 returns placeholder pool IDs; 11.3.1 is provisional pending ledger #6381.
+    fixed_in="11.3.1",
     message="Leios committee query does not identify committee members.",
 )
 
