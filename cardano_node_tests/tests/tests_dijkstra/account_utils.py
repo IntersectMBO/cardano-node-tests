@@ -47,6 +47,37 @@ def _script_withdrawal_args(
     return args
 
 
+def _account_args(
+    deposits: dict[str, int], withdrawals: dict[str, int], intervals: dict[str, str] | None
+) -> list[str]:
+    args = []
+    for address, amount in deposits.items():
+        args.extend(["--direct-deposit", f"{address}+{amount}"])
+    for address, amount in withdrawals.items():
+        args.extend(["--withdrawal", f"{address}+{amount}"])
+    for address, interval in (intervals or {}).items():
+        args.extend(["--account-balance-interval", f"{address}{interval}"])
+    return args
+
+
+def _script_spend_args(cluster: clusterlib.ClusterLib, spend: clusterlib.ScriptTxIn) -> list[str]:
+    (txin,) = spend.txins
+    cluster.create_pparams_file()
+    return [
+        "--tx-in",
+        f"{txin.utxo_hash}#{txin.utxo_ix}",
+        "--tx-in-script-file",
+        str(spend.script_file),
+        "--tx-in-inline-datum-present",
+        "--tx-in-redeemer-cbor-file",
+        str(spend.redeemer_cbor_file),
+        "--tx-in-execution-units",
+        str(spend.execution_units),
+        "--protocol-params-file",
+        str(cluster.pparams_file),
+    ]
+
+
 def build_payment(
     cluster: clusterlib.ClusterLib,
     *,
@@ -99,15 +130,10 @@ def build_payment(
         str(fee),
         "--out-file",
         str(body),
+        *_account_args(deposits, withdrawals, intervals),
     ]
-    for address, amount in deposits.items():
-        args.extend(["--direct-deposit", f"{address}+{amount}"])
-    for address, amount in withdrawals.items():
-        args.extend(["--withdrawal", f"{address}+{amount}"])
     for child in children:
         args.extend(["--signed-sub-tx-file", str(child.signed_file)])
-    for address, interval in (intervals or {}).items():
-        args.extend(["--account-balance-interval", f"{address}{interval}"])
     for address, interval in (starting_intervals or {}).items():
         args.extend(["--starting-account-balance-interval", f"{address}{interval}"])
     for certificate in certificates:
@@ -119,23 +145,7 @@ def build_payment(
     for txout in collateral:
         args.extend(["--tx-in-collateral", f"{txout.utxo_hash}#{txout.utxo_ix}"])
     if script_spend:
-        script_input = script_spend.txins[0]
-        cluster.create_pparams_file()
-        args.extend(
-            [
-                "--tx-in",
-                f"{script_input.utxo_hash}#{script_input.utxo_ix}",
-                "--tx-in-script-file",
-                str(script_spend.script_file),
-                "--tx-in-inline-datum-present",
-                "--tx-in-redeemer-cbor-file",
-                str(script_spend.redeemer_cbor_file),
-                "--tx-in-execution-units",
-                str(script_spend.execution_units),
-                "--protocol-params-file",
-                str(cluster.pparams_file),
-            ]
-        )
+        args.extend(_script_spend_args(cluster, script_spend))
 
     # The CLI exposes the account fields before clusterlib's top-level builder does.
     cluster.cli(args)
@@ -176,11 +186,21 @@ def build_child_payment(
     signing_keys: tuple[pl.Path, ...] = (),
     certificates: tuple[pl.Path, ...] = (),
     protocol_deposit: int = 0,
+    script_spend: clusterlib.ScriptTxIn | None = None,
 ) -> sub_tx_utils.SignedChild:
     """Build and independently sign a child's account changes and assertions."""
     deposits = deposits or {}
     withdrawals = withdrawals or {}
-    change = txin.amount - sum(deposits.values()) + sum(withdrawals.values()) - protocol_deposit
+    script_input_amount = (
+        clusterlib.calculate_utxos_balance(script_spend.txins) if script_spend else 0
+    )
+    change = (
+        txin.amount
+        + script_input_amount
+        - sum(deposits.values())
+        + sum(withdrawals.values())
+        - protocol_deposit
+    )
     body = pl.Path(f"{name}.body")
     tx_files = clusterlib.TxFiles(
         signing_key_files=[payer.skey_file, *signing_keys], certificate_files=list(certificates)
@@ -194,15 +214,12 @@ def build_child_payment(
         f"{payer.address}+{change}",
         "--out-file",
         str(body),
+        *_account_args(deposits, withdrawals, intervals),
     ]
-    for address, amount in deposits.items():
-        args.extend(["--direct-deposit", f"{address}+{amount}"])
-    for address, amount in withdrawals.items():
-        args.extend(["--withdrawal", f"{address}+{amount}"])
-    for address, interval in (intervals or {}).items():
-        args.extend(["--account-balance-interval", f"{address}{interval}"])
     for certificate in certificates:
         args.extend(["--certificate-file", str(certificate)])
+    if script_spend:
+        args.extend(_script_spend_args(cluster, script_spend))
     cluster.cli(args)
     signed = cluster.g_sub_transaction.sign_tx(
         sub_tx_file=body, signing_key_files=tx_files.signing_key_files, tx_name=name
@@ -217,6 +234,7 @@ def build_child_payment(
             build_args=args,
             direct_deposits=[clusterlib.TxOut(address=a, amount=n) for a, n in deposits.items()],
             withdrawals=[clusterlib.TxOut(address=a, amount=n) for a, n in withdrawals.items()],
+            script_txins=[script_spend] if script_spend else (),
         ),
         signed_file=signed,
         txid=cluster.g_sub_transaction.get_txid(signed_sub_tx_file=signed),
@@ -242,6 +260,8 @@ def submit_payment(
     ]
     for child in children:
         assert not cluster.g_query.get_utxo(utxo=child.output.txins)
+        for script_input in child.output.script_txins:
+            assert not cluster.g_query.get_utxo(utxo=script_input.txins)
         sub_tx_utils.check_child_outputs(cluster=cluster, child=child)
 
 
@@ -264,6 +284,8 @@ def reject_payment(
         inputs.extend(script_input.txins)
     for child in children:
         inputs.extend(child.output.txins)
+        for script_input in child.output.script_txins:
+            inputs.extend(script_input.txins)
     before_inputs = cluster.g_query.get_utxo(utxo=inputs)
     before_accounts = [cluster.g_query.get_stake_addr_info(address) for address in accounts]
 
