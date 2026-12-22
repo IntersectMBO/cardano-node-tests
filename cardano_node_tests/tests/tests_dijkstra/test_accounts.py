@@ -1,5 +1,8 @@
 """End-to-end tests for Dijkstra account addresses."""
 
+import dataclasses
+import pathlib as pl
+
 import allure
 import pytest
 import pytest_subtests
@@ -577,14 +580,21 @@ class TestAccountBalanceIntervals:
     @pytest.mark.testnets
     @pytest.mark.smoke
     @pytest.mark.parametrize(
-        ("interval", "valid"),
-        (("=0", True), (">=0,<1", True), ("<0", False), (">=0,<0", False), (">=1,<0", False)),
+        ("interval", "raw_bounds", "valid"),
+        (
+            ("=0", None, True),
+            (">=0,<1", None, True),
+            ("<0", None, False),
+            ("", (0, 0), False),
+            ("", (1, 0), False),
+        ),
     )
     def test_zero_and_unsatisfiable_intervals(
         self,
         cluster: clusterlib.ClusterLib,
         payer: clusterlib.AddressRecord,
         interval: str,
+        raw_bounds: tuple[int, int] | None,
         valid: bool,
     ):
         """Check exact zero and reject representable intervals with no possible balance."""
@@ -596,8 +606,23 @@ class TestAccountBalanceIntervals:
             name=f"{temp_template}_assert",
             payer=payer,
             txin=account_utils.get_payment_input(cluster, payer),
-            intervals={account.address: interval},
+            intervals={account.address: interval} if interval else None,
         )
+        if raw_bounds is not None:
+            # The CLI's interval parser rejects equal or inverted bounds before signing.
+            address_bytes = bytes.fromhex(helpers.decode_bech32(account.address))
+            raw_body = sub_tx_utils.append_body_field(
+                tx_file=output.out_file,
+                out_file=pl.Path(f"{temp_template}_raw_interval.body"),
+                key=26,
+                value={address_bytes: list(raw_bounds)},
+            )
+            output = dataclasses.replace(output, out_file=raw_body)
+            signed = cluster.g_transaction.sign_tx(
+                tx_body_file=raw_body,
+                signing_key_files=[payer.skey_file],
+                tx_name=f"{temp_template}_raw_interval",
+            )
         if valid:
             account_utils.submit_payment(cluster, output, signed)
         else:
