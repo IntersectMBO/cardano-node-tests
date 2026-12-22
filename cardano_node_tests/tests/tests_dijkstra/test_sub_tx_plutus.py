@@ -1,5 +1,6 @@
 """Plutus execution and sponsorship in independently signed children."""
 
+import dataclasses
 import datetime
 import functools
 import json
@@ -818,6 +819,102 @@ class TestSubTransactionPhaseOne:
 
 class TestSubTransactionDatums:
     """Keep required spending datums local despite batch-wide script supply."""
+
+    @allure.link(helpers.get_vcs_link())
+    @markers.SKIPIF_PLUTUSV4_UNUSABLE
+    @pytest.mark.plutus
+    @pytest.mark.testnets
+    @pytest.mark.smoke
+    @pytest.mark.dbsync
+    def test_child_spending_datum_does_not_authorize_parent_supplement(
+        self, cluster_plutus: clusterlib.ClusterLib, payment_addrs: list[clusterlib.AddressRecord]
+    ):
+        """A child spending input does not justify an otherwise unrelated parent datum.
+
+        Fund a hash-locked V4 input and supply its datum in the spending child.
+        A duplicate datum in the parent is rejected when it only relates to the
+        child's spending input. Preserve the signed child and confirm it with
+        the same parent datum justified by an explicitly matching output.
+        """
+        cluster = cluster_plutus
+        name = common.get_test_id(cluster)
+        user, sponsor, collateral_owner, recipient = payment_addrs
+        script = plutus_common.ALWAYS_SUCCEEDS_PLUTUS_V4
+        address = cluster.g_address.gen_payment_addr(
+            addr_name=f"{name}_script", payment_script_file=script
+        )
+        setup = cluster.g_transaction.send_tx(
+            src_address=user.address,
+            tx_name=f"{name}_lock",
+            tx_files=clusterlib.TxFiles(signing_key_files=[user.skey_file]),
+            txouts=[clusterlib.TxOut(address=address, amount=1_500_000, datum_hash_value="42")],
+        )
+        (locked,) = clusterlib.filter_utxos(
+            cluster.g_query.get_utxo(tx_raw_output=setup), address=address
+        )
+        sponsor_input, collateral = [
+            cluster.g_query.get_utxo_with_highest_amount(a.address)
+            for a in (sponsor, collateral_owner)
+        ]
+        child_out = cluster.g_sub_transaction.build_raw_tx_bare(
+            out_file=f"{name}_child.body",
+            txouts=[clusterlib.TxOut(address=recipient.address, amount=locked.amount)],
+            script_txins=[
+                clusterlib.ScriptTxIn(
+                    txins=[locked],
+                    script_file=script,
+                    datum_value="42",
+                    redeemer_value="0",
+                    execution_units=(1_000_000, 10_000),
+                )
+            ],
+        )
+        child_file = cluster.g_sub_transaction.sign_tx(
+            sub_tx_file=child_out.out_file, tx_name=f"{name}_child"
+        )
+        child = sub_tx_utils.SignedChild(
+            output=child_out,
+            signed_file=child_file,
+            txid=cluster.g_sub_transaction.get_txid(signed_sub_tx_file=child_file),
+        )
+        fee = 500_000
+        parent = cluster.g_transaction.build_raw_tx(
+            src_address=sponsor.address,
+            tx_name=f"{name}_parent",
+            txins=[sponsor_input],
+            txouts=[
+                clusterlib.TxOut(
+                    address=recipient.address,
+                    amount=sponsor_input.amount - fee,
+                    datum_embed_value="42",
+                )
+            ],
+            collateral_txins=[collateral],
+            sub_transaction_files=[child.signed_file],
+            fee=fee,
+        )
+        body = sub_tx_utils.remove_output_datum_hash(
+            tx_file=parent.out_file, out_file=pl.Path(f"{name}_without_parent_hash.body")
+        )
+        keys = [sponsor.skey_file, collateral_owner.skey_file]
+        rejected = cluster.g_transaction.sign_tx(
+            tx_body_file=body, tx_name=f"{name}_rejected", signing_key_files=keys
+        )
+        account_utils.reject_payment(
+            cluster,
+            dataclasses.replace(parent, out_file=body),
+            rejected,
+            errors=("NotAllowedSupplementalDatums",),
+            accounts=(),
+            children=(child,),
+        )
+        signed = cluster.g_transaction.sign_tx(
+            tx_body_file=parent.out_file, tx_name=f"{name}_accepted", signing_key_files=keys
+        )
+        account_utils.submit_payment(cluster, parent, signed, children=(child,))
+        node_consistency.check_tx_on_all_nodes(cluster_obj=cluster, tx_raw_output=parent)
+        if db_tx := dbsync_utils.get_tx(cluster_obj=cluster, tx_raw_output=parent):
+            assert db_tx.fee == fee
 
     @allure.link(helpers.get_vcs_link())
     @markers.SKIPIF_PLUTUSV4_UNUSABLE
