@@ -400,7 +400,7 @@ elif [ "$step" = "step3" ]; then
   # the target protocol version, e.g. for PV11 with node < 11.0.0, or for PV12 with
   # node < 12.0.0.
   experimental_enabled=false
-  if [ "$node_ver" -lt "$target_node_ver" ]; then
+  if ! is_truthy "${TARGET_DISABLE_EXPERIMENTAL:-false}" && [ "$node_ver" -lt "$target_node_ver" ]; then
     experimental_enabled=true
   fi
 
