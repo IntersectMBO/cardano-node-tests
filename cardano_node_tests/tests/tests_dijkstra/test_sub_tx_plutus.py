@@ -268,6 +268,13 @@ class TestSubTransactionSponsorship:
         The donation accumulator is not exposed by the node query.
         """
         cluster, submit_cmd = cluster_collateral
+        peer_timeout_sec = 120
+        epoch_start_sec = 5
+        # Allow the peer exchange and block inclusion before the treasury can change.
+        epoch_stop_sec = common.get_epoch_stop_sec_buffer(cluster_obj=cluster) - peer_timeout_sec
+        if cluster.epoch_length_sec + epoch_stop_sec <= epoch_start_sec:
+            pytest.skip("The epoch is too short for peer submission with a treasury declaration")
+
         name = common.get_test_id(cluster)
         first, second, collateral_owner = addrs_common.get_payment_addrs(
             name_template=name,
@@ -365,7 +372,7 @@ class TestSubTransactionSponsorship:
         returned = collateral.amount - charged
         donation = 1_000
         clusterlib_utils.wait_for_epoch_interval(
-            cluster_obj=cluster, start=5, stop=common.get_epoch_stop_sec_buffer(cluster_obj=cluster)
+            cluster_obj=cluster, start=epoch_start_sec, stop=epoch_stop_sec
         )
         treasury = cluster.g_query.get_treasury()
         output = cluster.g_transaction.build_raw_tx(
@@ -412,7 +419,15 @@ class TestSubTransactionSponsorship:
         # A pool can include the failing batch. Require confirmation of its exact return.
         response = json.loads(
             helpers.run_command(
-                [*submit_cmd, "--network-magic", str(cluster.network_magic), "--tx-file", signed]
+                [
+                    *submit_cmd,
+                    "--timeout-secs",
+                    str(peer_timeout_sec),
+                    "--network-magic",
+                    str(cluster.network_magic),
+                    "--tx-file",
+                    signed,
+                ]
             )
         )
         assert response == {"tx_id": txid, "status": "acknowledged"}, response
