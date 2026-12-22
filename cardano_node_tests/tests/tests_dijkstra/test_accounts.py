@@ -1247,6 +1247,95 @@ class TestAccountWireFormat:
     @allure.link(helpers.get_vcs_link())
     @pytest.mark.testnets
     @pytest.mark.smoke
+    def test_account_interval_cddl(
+        self,
+        cluster: clusterlib.ClusterLib,
+        payer: clusterlib.AddressRecord,
+        child_payers: list[clusterlib.AddressRecord],
+        funded_account: clusterlib.AddressRecord,
+        subtests: pytest_subtests.SubTests,
+    ):
+        """Check malformed account field decoding and submit legal boundary values."""
+        account_utils.require_cli_flag("--starting-account-balance-interval")
+        account_utils.require_cli_flag("--account-balance-interval", child=True)
+        name = common.get_test_id(cluster)
+        empty_account = account_utils.register_key_account(cluster, payer, f"{name}_empty")
+        address = funded_account.address
+        account_bytes = bytes.fromhex(helpers.decode_bech32(address))
+        empty_bytes = bytes.fromhex(helpers.decode_bech32(empty_account.address))
+        maximum = 2**64 - 1
+        txin = cluster.g_query.get_utxo_with_highest_amount(payer.address)
+        seed, _ = account_utils.build_payment(cluster, name=f"{name}_seed", payer=payer, txin=txin)
+
+        # These bodies are structurally malformed and must fail before authorization.
+        cases: tuple[tuple[str, int, dict[bytes, object], str], ...] = (
+            ("no_bounds", 26, {account_bytes: [None, None]}, "bounds cannot be nil"),
+            ("negative", 26, {account_bytes: -1}, "expected list"),
+            ("too_large", 26, {account_bytes: maximum + 1}, "expected list"),
+            ("wrong_shape", 26, {account_bytes: [0, 1, 2]}, "Size mismatch"),
+            ("empty_deposits", 25, {}, "must be non-empty"),
+            ("empty_intervals", 26, {}, "must be non-empty"),
+            ("empty_start", 27, {}, "must be non-empty"),
+        )
+        for label, field, value, reason in cases:
+            with subtests.test(cddl=label):
+                body = sub_tx_utils.append_body_field(
+                    tx_file=seed.out_file,
+                    out_file=pl.Path(f"{name}_{label}.body"),
+                    key=field,
+                    value=value,
+                )
+                with pytest.raises(clusterlib.CLIError) as excinfo:
+                    cluster.g_transaction.sign_tx(
+                        tx_body_file=body,
+                        tx_name=f"{name}_{label}",
+                        signing_key_files=[payer.skey_file],
+                    )
+                error = str(excinfo.value)
+                with common.allow_unstable_error_messages():
+                    assert "DeserialiseFailure" in error and reason in error, error
+
+        participant = child_payers[0]
+        child = account_utils.build_child_payment(
+            cluster,
+            name=f"{name}_child",
+            payer=participant,
+            txin=cluster.g_query.get_utxo_with_highest_amount(participant.address),
+        )
+        child_body = sub_tx_utils.append_body_field(
+            tx_file=child.output.out_file,
+            out_file=pl.Path(f"{name}_child_starting.body"),
+            key=27,
+            value={empty_bytes: 0},
+        )
+        with pytest.raises(clusterlib.CLIError) as excinfo:
+            cluster.g_sub_transaction.sign_tx(
+                sub_tx_file=child_body,
+                tx_name=f"{name}_child_starting",
+                signing_key_files=[participant.skey_file],
+            )
+        error = str(excinfo.value)
+        with common.allow_unstable_error_messages():
+            assert "DeserialiseFailure" in error and "27" in error, error
+
+        output, signed = account_utils.build_payment(
+            cluster,
+            name=f"{name}_valid",
+            payer=payer,
+            txin=txin,
+            intervals={address: f"<{maximum}", empty_account.address: "=0"},
+            starting_intervals={empty_account.address: "=0"},
+        )
+        body = cbor2.loads(bytes.fromhex(json.loads(signed.read_text())["cborHex"]))[0]
+        assert body[26] == {account_bytes: [None, maximum], empty_bytes: 0}
+        assert body[27] == {empty_bytes: 0}
+        account_utils.submit_payment(cluster, output, signed)
+        assert account_utils.balance(cluster, address) == ACCOUNT_BALANCE
+        assert account_utils.balance(cluster, empty_account.address) == 0
+
+    @allure.link(helpers.get_vcs_link())
+    @pytest.mark.testnets
+    @pytest.mark.smoke
     def test_account_fields_round_trip(
         self,
         cluster: clusterlib.ClusterLib,
