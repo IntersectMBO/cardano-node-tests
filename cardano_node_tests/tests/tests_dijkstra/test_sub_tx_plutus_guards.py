@@ -1428,7 +1428,8 @@ class TestPlutusSubTransactionGuards:
         and the distinct signed arguments associated with each child ID.
         Reject swapped arguments and a moved child, then settle the same
         executing child at its original index with a replacement sibling and
-        a different sponsor.
+        a different sponsor. The replacement executes its own guard at index
+        zero even though the first child's guard is at index two.
         """
         cluster = cluster_plutus
         name = common.get_test_id(cluster)
@@ -1514,12 +1515,29 @@ class TestPlutusSubTransactionGuards:
                 script_file=CONTEXT_SCRIPT, datum_value="47"
             ),
         )
+        replacement_redeemer = pl.Path(f"{name}_replacement_guard.cbor")
+        replacement_redeemer.write_bytes(
+            cbor2.dumps(
+                _constr(
+                    0,
+                    _constr(6, 0),
+                    [_constr(0, _constr(0, 1)), _constr(1, [_input_ref(second_in)])],
+                )
+            )
+        )
         replacement_child = _build_child(
             cluster,
             f"{name}_replacement",
             second,
             second_in,
             [clusterlib.TxOut(address=recipient.address, amount=second_in.amount)],
+            guards=(
+                clusterlib.TxGuard(
+                    script_file=CONTEXT_SCRIPT,
+                    redeemer_cbor_file=replacement_redeemer,
+                    execution_units=EXECUTION_UNITS,
+                ),
+            ),
             requirement=clusterlib.RequiredTopLevelGuard(
                 script_file=CONTEXT_SCRIPT, datum_value="47"
             ),
@@ -1531,6 +1549,7 @@ class TestPlutusSubTransactionGuards:
         # Keep the script-bearing child unchanged. The parent always expects the actual
         # order, so only the child's local index expectation is wrong when moved.
         refs_by_child = (first_refs, [_input_ref(second_in)])
+        fee = 900_000
         for variant, order, arguments, fee_payer, fee_input, script_info in (
             ("swapped_arguments", (0, 1), (47, 31), sponsor, sponsor_in, "GuardingScript 0 (Just"),
             ("moved_child", (1, 0), (31, 47), sponsor, sponsor_in, "SpendingScript"),
@@ -1544,7 +1563,7 @@ class TestPlutusSubTransactionGuards:
                 outputs_by_child = (first_output, sibling_output)
                 children = [signed_children[ix] for ix in order]
                 local_input = _input_ref(fee_input)
-                local_output = _ada_output(_key_address(cluster, fee_payer), fee_input.amount - FEE)
+                local_output = _ada_output(_key_address(cluster, fee_payer), fee_input.amount - fee)
                 batch_checks = [
                     _constr(0, [child_ids[ix] for ix in order]),
                     _constr(1, dict(zip(child_ids, arguments, strict=True))),
@@ -1561,6 +1580,7 @@ class TestPlutusSubTransactionGuards:
                     collateral,
                     children,
                     guard_script=CONTEXT_SCRIPT,
+                    fee_lovelace=fee,
                     redeemer=_constr(
                         0,
                         _constr(7, 0, batch_checks),
