@@ -403,13 +403,47 @@ class TestLegacyAccountWithdrawals:
         child_input = account_utils.get_payment_input(cluster, independent_payer)
         accounts = (account.address, key_account.address)
 
+        # The child builder rejects legacy scripts locally. Transfer the script
+        # witness and integrity hash from an equivalent unsigned parent.
+        legacy_source, _ = account_utils.build_payment(
+            cluster,
+            name=f"{temp_template}_legacy_source",
+            payer=independent_payer,
+            txin=child_input,
+            script_withdrawal=account.withdrawal(0),
+            signing_keys=account.signing_keys,
+        )
+        child = account_utils.build_child_payment(
+            cluster,
+            name=f"{temp_template}_legacy_seed",
+            payer=independent_payer,
+            txin=child_input,
+            withdrawals={account.address: 0},
+        )
+        source = cbor2.loads(
+            bytes.fromhex(json.loads(legacy_source.out_file.read_text())["cborHex"])
+        )
+        integrity_body = sub_tx_utils.append_body_field(
+            tx_file=child.output.out_file,
+            out_file=pl.Path(f"{temp_template}_legacy_hash.body"),
+            key=11,
+            value=source[0][11],
+        )
+        child_body = sub_tx_utils.replace_witnesses(
+            tx_file=integrity_body,
+            out_file=pl.Path(f"{temp_template}_legacy_child.body"),
+            witnesses=source[1],
+        )
+        child_signed = cluster.g_sub_transaction.sign_tx(
+            sub_tx_file=child_body,
+            signing_key_files=[independent_payer.skey_file],
+            tx_name=f"{temp_template}_legacy_child",
+        )
         children = (
-            account_utils.build_child_payment(
-                cluster,
-                name=f"{temp_template}_legacy_child",
-                payer=independent_payer,
-                txin=child_input,
-                script_withdrawal=account.withdrawal(0),
+            sub_tx_utils.SignedChild(
+                output=dataclasses.replace(child.output, out_file=child_body),
+                signed_file=child_signed,
+                txid=cluster.g_sub_transaction.get_txid(signed_sub_tx_file=child_signed),
             ),
         )
         output, signed = account_utils.build_payment(
