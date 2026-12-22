@@ -149,6 +149,22 @@ def script_account(
             assert not cluster.g_query.get_stake_addr_info(address)
 
 
+@pytest.fixture
+def independent_payer(
+    cluster_manager: cluster_management.ClusterManager, script_account: ScriptAccount
+) -> clusterlib.AddressRecord:
+    """Fund a payer with a separate input for a child or third-party deposit."""
+    cluster = script_account.cluster
+    return addrs_common.get_payment_addr(
+        name_template=f"{common.get_test_id(cluster)}_participant",
+        cluster_manager=cluster_manager,
+        cluster_obj=cluster,
+        amount=8_000_000,
+        min_amount=5_000_000,
+        caching_key=helpers.get_current_line_str(),
+    )
+
+
 class TestScriptAccountDeposits:
     """Verify that direct deposits do not authorize against the receiving script."""
 
@@ -249,6 +265,98 @@ class TestScriptAccountWithdrawals:
 
 class TestLegacyAccountWithdrawals:
     """Keep legacy script execution compatible with account funding and nesting."""
+
+    @allure.link(helpers.get_vcs_link())
+    @pytest.mark.plutus
+    @pytest.mark.testnets
+    @pytest.mark.parametrize("script_version", LEGACY_VERSIONS)
+    def test_isolate_deposits_from_legacy_context(
+        self, script_account: ScriptAccount, independent_payer: clusterlib.AddressRecord
+    ):
+        """Put new account operations in a child while executing legacy Plutus in the parent."""
+        account = script_account
+        cluster = account.cluster
+        temp_template = common.get_test_id(cluster)
+        account_utils.require_cli_flag("--direct-deposit", child=True)
+        key_account = account_utils.register_key_account(
+            cluster, account.payer, f"{temp_template}_key_account"
+        )
+        account_utils.deposit_to_account(
+            cluster,
+            account.payer,
+            name=f"{temp_template}_seed",
+            address=key_account.address,
+            amount=100,
+        )
+        txin = account_utils.get_payment_input(cluster, account.payer)
+        child_input = account_utils.get_payment_input(cluster, independent_payer)
+        accounts = (account.address, key_account.address)
+
+        children = (
+            account_utils.build_child_payment(
+                cluster,
+                name=f"{temp_template}_legacy_child",
+                payer=independent_payer,
+                txin=child_input,
+                script_withdrawal=account.withdrawal(0),
+            ),
+        )
+        output, signed = account_utils.build_payment(
+            cluster,
+            name=f"{temp_template}_legacy_child_parent",
+            payer=account.payer,
+            txin=txin,
+            children=children,
+            collateral=account.collateral,
+            signing_keys=account.signing_keys,
+        )
+        account_utils.reject_payment(
+            cluster,
+            output,
+            signed,
+            errors=("UnsupportedScriptInSubTx",),
+            accounts=accounts,
+            children=children,
+        )
+
+        # A parent with legacy execution cannot directly use the direct deposit field.
+        output, signed = account_utils.build_payment(
+            cluster,
+            name=f"{temp_template}_parent_deposit",
+            payer=account.payer,
+            txin=txin,
+            deposits={account.address: 1},
+            script_withdrawal=account.withdrawal(0),
+            signing_keys=account.signing_keys,
+        )
+        account_utils.reject_payment(
+            cluster, output, signed, errors=("DirectDepositsNotSupported",), accounts=accounts
+        )
+
+        # Both levels balance independently. The older script sees only the parent withdrawal.
+        children = (
+            account_utils.build_child_payment(
+                cluster,
+                name=f"{temp_template}_account_child",
+                payer=independent_payer,
+                txin=child_input,
+                deposits={account.address: 1},
+                withdrawals={key_account.address: 40},
+                signing_keys=(key_account.skey_file,),
+            ),
+        )
+        output, signed = account_utils.build_payment(
+            cluster,
+            name=f"{temp_template}_compatible_parent",
+            payer=account.payer,
+            txin=txin,
+            children=children,
+            script_withdrawal=account.withdrawal(0),
+            signing_keys=account.signing_keys,
+        )
+        account_utils.submit_payment(cluster, output, signed, children=children)
+        assert account_utils.balance(cluster, account.address) == 1
+        assert account_utils.balance(cluster, key_account.address) == 60
 
     @allure.link(helpers.get_vcs_link())
     @pytest.mark.plutus

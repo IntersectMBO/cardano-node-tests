@@ -151,11 +151,19 @@ def build_child_payment(
     signing_keys: tuple[pl.Path, ...] = (),
     certificates: tuple[pl.Path, ...] = (),
     protocol_deposit: int = 0,
+    script_withdrawal: clusterlib.ScriptWithdrawal | None = None,
 ) -> sub_tx_utils.SignedChild:
     """Build and independently sign a child's account changes and assertions."""
     deposits = deposits or {}
     withdrawals = withdrawals or {}
-    change = txin.amount - sum(deposits.values()) + sum(withdrawals.values()) - protocol_deposit
+    script_amount = script_withdrawal.txout.amount if script_withdrawal else 0
+    change = (
+        txin.amount
+        - sum(deposits.values())
+        + sum(withdrawals.values())
+        + script_amount
+        - protocol_deposit
+    )
     body = pl.Path(f"{name}.body")
     tx_files = clusterlib.TxFiles(
         signing_key_files=[payer.skey_file, *signing_keys], certificate_files=list(certificates)
@@ -178,6 +186,8 @@ def build_child_payment(
         args.extend(["--account-balance-interval", f"{address}{interval}"])
     for certificate in certificates:
         args.extend(["--certificate-file", str(certificate)])
+    if script_withdrawal:
+        args.extend(_script_withdrawal_args(cluster, script_withdrawal))
     cluster.cli(args)
     signed = cluster.g_sub_transaction.sign_tx(
         sub_tx_file=body, signing_key_files=tx_files.signing_key_files, tx_name=name
@@ -191,7 +201,11 @@ def build_child_payment(
             out_file=body,
             build_args=args,
             direct_deposits=[clusterlib.TxOut(address=a, amount=n) for a, n in deposits.items()],
-            withdrawals=[clusterlib.TxOut(address=a, amount=n) for a, n in withdrawals.items()],
+            withdrawals=[
+                *(clusterlib.TxOut(address=a, amount=n) for a, n in withdrawals.items()),
+                *([script_withdrawal.txout] if script_withdrawal else []),
+            ],
+            script_withdrawals=[script_withdrawal] if script_withdrawal else (),
         ),
         signed_file=signed,
         txid=cluster.g_sub_transaction.get_txid(signed_sub_tx_file=signed),
