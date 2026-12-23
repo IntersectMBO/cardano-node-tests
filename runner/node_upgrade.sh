@@ -6,8 +6,9 @@
 # BASE_REVISION - revision of cardano-node to upgrade from (alternative to BASE_TAR_URL)
 # UPGRADE_REVISION - revision of cardano-node to upgrade to
 # UPGRADE_CLI_REVISION - revision of cardano-cli to upgrade to (optional)
-# UPGRADE_PROT_VER - protocol version to upgrade to (optional); defaults to the base protocol
-#   version (no hard fork), base version + 1 performs a hard fork (e.g. 12 for Dijkstra)
+# BASE_PROT_VER - starting protocol version: 11 (Conway, default) or 12 (Dijkstra)
+# UPGRADE_PROT_VER - target protocol version; defaults to BASE_PROT_VER (binary-only upgrade).
+#   Set BASE_PROT_VER=11 and UPGRADE_PROT_VER=12 to hard-fork from Conway to Dijkstra.
 
 set -Eeuo pipefail
 # shellcheck disable=SC2016
@@ -28,6 +29,8 @@ retval=0
 REPODIR="$(cd "$(dirname "$0")/.." && pwd)" || { echo "Cannot determine repo dir, exiting." >&2; exit 1; }
 export REPODIR
 cd "$REPODIR"
+
+./runner/node_upgrade_pytest.sh validate || exit "$?"
 
 export WORKDIR="$REPODIR/run_workdir"
 

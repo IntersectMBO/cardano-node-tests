@@ -27,8 +27,13 @@ on:
         required: false
         type: string
         default: ""
+      base_prot_ver:
+        description: "Starting protocol version (11 = Conway, 12 = Dijkstra)"
+        required: false
+        type: string
+        default: "11"
       upgrade_prot_ver:
-        description: "Target protocol version; defaults to the base version, and 12 triggers a hard fork to Dijkstra"
+        description: "Target protocol version; defaults to the base version. Base 11 and target 12 trigger a hard fork."
         required: false
         type: string
         default: ""
@@ -63,6 +68,7 @@ env:
   BASE_TAR_URL: ${{ inputs.base_tar_url }}
   UPGRADE_REVISION: ${{ inputs.upgrade_rev }}
   UPGRADE_CLI_REVISION: ${{ inputs.upgrade_cli_rev }}
+  BASE_PROT_VER: ${{ inputs.base_prot_ver }}
   UPGRADE_PROT_VER: ${{ inputs.upgrade_prot_ver }}
   CI_BYRON_CLUSTER: ${{ inputs.byron_cluster }}
 

@@ -7,8 +7,8 @@ The run directory is `{RUN_DIR}` (path is relative to the current working direct
 A node upgrade run executes the same smoke-test suite three times against an evolving cluster:
 
 - **step1** — cluster built from the **base** node revision; pre-upgrade baseline.
-- **step2** — cluster partially upgraded (pool3 still on base binary, other nodes on upgrade binary, old config).
-- **step3** — all nodes on upgrade binary, new config + hard fork to the new protocol version.
+- **step2** — cluster partially upgraded: pool3 keeps its base binary and config, and the other nodes use the upgrade binary and regenerated configs. The protocol version stays at the base version.
+- **step3** — all nodes on upgrade binary with new configs; hard fork only if the target protocol version differs from the base.
 
 Inputs available under `{RUN_DIR}/` (use only what exists):
 
