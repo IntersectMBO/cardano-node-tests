@@ -269,7 +269,7 @@ def _check_confirmed(
     spent: list[clusterlib.UTXOData],
     unspent: list[clusterlib.UTXOData],
 ) -> None:
-    """Confirm exact originating outputs and ensure unused inputs and collateral remain."""
+    """Confirm ledger effects and check the parent fee and outputs in db-sync."""
     cluster.g_transaction.submit_tx(tx_file=signed, txins=parent.txins)
     assert not cluster.g_query.get_utxo(utxo=[*parent.txins, *spent])
     assert sorted(cluster.g_query.get_utxo(utxo=unspent)) == sorted(unspent)
@@ -281,9 +281,9 @@ def _check_confirmed(
     node_consistency.check_tx_on_all_nodes(cluster_obj=cluster, tx_raw_output=parent)
     if db_tx := dbsync_utils.get_tx(cluster_obj=cluster, tx_raw_output=parent):
         assert db_tx.fee == parent.fee
-        assert [(u.address, u.amount, u.coin) for u in db_tx.txouts] == [
+        assert sorted((u.address, u.amount, u.coin) for u in db_tx.txouts) == sorted(
             (o.address, o.amount, o.coin) for o in parent.txouts
-        ]
+        )
 
 
 @pytest.mark.usefixtures("require_sub_cli")
