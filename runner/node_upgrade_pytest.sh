@@ -68,6 +68,17 @@ check_protocol_version() {
   fi
 }
 
+# Resolve a migrated copy to avoid comparing the old and new config parsers. Keep the
+# copy beside the original so relative genesis paths still resolve to the active files.
+validate_active_genesis() (
+  local config="$1"
+  local check_config
+  check_config="$(mktemp "${config%/*}/.genesis-check.XXXXXX.json")" || return 1
+  trap 'rm -f -- "$check_config"' EXIT
+  cardano-node config migrate "$config" > "$check_config" || return 1
+  cardano-node config resolve --config "$check_config" --with-geneses > /dev/null
+)
+
 # Set the Dijkstra genesis path and hash for regenerated configs. The live chain must
 # already have been checked against the base protocol version.
 prepare_dijkstra_genesis() {
@@ -80,6 +91,10 @@ prepare_dijkstra_genesis() {
       echo "Missing active Dijkstra genesis file or hash in $config" >&2
       return 1
     fi
+    validate_active_genesis "$config" || {
+      echo "The upgrade node must be able to read the original Dijkstra genesis in $step: $state_cluster/$dijkstra_genesis_file" >&2
+      return 1
+    }
     return 0
   fi
 

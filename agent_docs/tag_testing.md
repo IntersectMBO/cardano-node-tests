@@ -188,6 +188,9 @@ The default is `11`. `UPGRADE_PROT_VER` (workflow input `upgrade_prot_ver`) defa
 | `11` | `12` | Conway to Dijkstra, hard fork in step 3 |
 | `12` | `12` or unset | Dijkstra to Dijkstra, binary upgrade only; keep the original Dijkstra genesis in both restarts |
 
+PV12-to-PV12 upgrades require the upgraded node to support the original Dijkstra genesis format,
+including its Plutus V4 cost model. The runner checks this before restarting the cluster.
+
 Steps 2 and 3 run `test_ignore_log_errors` first to register expected upgrade log messages.
 `test_verify_cost_models` checks the live parameter lengths before the smoke tests, even when
 the update was skipped.

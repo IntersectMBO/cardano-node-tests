@@ -209,6 +209,11 @@ if [ ! -e "$WORKDIR/.nix_setup" ]; then
   exit 1
 fi
 
+# Early runner failures can happen before pytest has collected any node logs.
+if [ "$retval" -gt 1 ]; then
+  collect_cluster_logs "$WORKDIR" "$ARTIFACTS_DIR" || :
+fi
+
 # grep testing artifacts for errors
 ./runner/grep_errors.sh "$ARTIFACTS_DIR" "${WORKDIR}/errors_all.log"
 
