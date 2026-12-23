@@ -1,6 +1,7 @@
 """Batch value conservation, minimum-ADA outputs, and atomic state transitions."""
 
 import dataclasses
+import functools
 import json
 import pathlib as pl
 import typing as tp
@@ -13,6 +14,8 @@ from cardano_clusterlib import clusterlib
 from cardano_node_tests.cluster_management import cluster_management
 from cardano_node_tests.tests import addrs_common
 from cardano_node_tests.tests import common
+from cardano_node_tests.tests import markers
+from cardano_node_tests.tests.tests_dijkstra import account_utils
 from cardano_node_tests.tests.tests_dijkstra import sub_tx_utils
 from cardano_node_tests.utils import clusterlib_utils
 from cardano_node_tests.utils import dbsync_utils
@@ -148,6 +151,100 @@ def registered_account(
 
 class TestSubTransactionConservation:
     """Enforce ADA and native-asset conservation over the complete batch."""
+
+    @allure.link(helpers.get_vcs_link())
+    @pytest.mark.testnets
+    @pytest.mark.smoke
+    @pytest.mark.dbsync
+    @pytest.mark.usefixtures("require_direct_deposit")
+    def test_withdrawal_funds_child_deposit_and_parent_donation(
+        self,
+        cluster_treasury: clusterlib.ClusterLib,
+        atomicity_addrs: list[clusterlib.AddressRecord],
+        registered_account: clusterlib.AddressRecord,
+        subtests: pytest_subtests.SubTests,
+    ):
+        """Count a withdrawal, direct deposit and donation in the same batch balance.
+
+        Use a confirmed account balance to fund a sibling's credit and the
+        parent's donation. Reject one lovelace of extra or missing change,
+        leaving the children and account unchanged. Confirm the exact balance
+        and resulting account credit without changing the signed children.
+        """
+        cluster = cluster_treasury
+        name = common.get_test_id(cluster)
+        withdrawer, depositor, sponsor, _, _ = atomicity_addrs
+        address = registered_account.address
+        credit, donation = 200_000, 100_000
+        withdrawal = credit + donation
+        fee = 500_000
+        account_utils.deposit_to_account(
+            cluster, sponsor, name=f"{name}_fund", address=address, amount=withdrawal
+        )
+        assert account_utils.balance(cluster, address) == withdrawal
+
+        # Leave each child's UTxO value unchanged. The withdrawal covers the other
+        # child's deposit and the parent's donation; the sponsor pays the fee.
+        withdraw_in, deposit_in, sponsor_in = [
+            cluster.g_query.get_utxo_with_highest_amount(owner.address)
+            for owner in (withdrawer, depositor, sponsor)
+        ]
+        withdraw_child = sub_tx_utils.build_child(
+            cluster=cluster,
+            name=f"{name}_withdraw",
+            txins=[withdraw_in],
+            txouts=[clusterlib.TxOut(address=withdrawer.address, amount=withdraw_in.amount)],
+            withdrawals=[clusterlib.TxOut(address=address, amount=withdrawal)],
+            signing_keys=[withdrawer.skey_file, registered_account.skey_file],
+        )
+        deposit_child = sub_tx_utils.build_child(
+            cluster=cluster,
+            name=f"{name}_deposit",
+            txins=[deposit_in],
+            txouts=[clusterlib.TxOut(address=depositor.address, amount=deposit_in.amount)],
+            direct_deposits=[clusterlib.TxOut(address=address, amount=credit)],
+            signing_keys=[depositor.skey_file],
+        )
+        children = (withdraw_child, deposit_child)
+        clusterlib_utils.wait_for_epoch_interval(
+            cluster_obj=cluster, start=5, stop=common.get_epoch_stop_sec_buffer(cluster_obj=cluster)
+        )
+        treasury = cluster.g_query.get_treasury()
+        for label, delta in (("too_much", 1), ("too_little", -1), ("exact", 0)):
+            parent = cluster.g_transaction.build_raw_tx(
+                src_address=sponsor.address,
+                tx_name=f"{name}_{label}",
+                txins=[sponsor_in],
+                txouts=[
+                    clusterlib.TxOut(
+                        address=sponsor.address, amount=sponsor_in.amount - fee + delta
+                    )
+                ],
+                sub_transaction_files=[child.signed_file for child in children],
+                current_treasury_value=treasury,
+                treasury_donation=donation,
+                fee=fee,
+            )
+            signed = cluster.g_transaction.sign_tx(
+                tx_body_file=parent.out_file,
+                tx_name=f"{name}_{label}_signed",
+                signing_key_files=[sponsor.skey_file],
+            )
+            if delta:
+                with subtests.test(change=label):
+                    account_utils.reject_payment(
+                        cluster,
+                        parent,
+                        signed,
+                        errors=("ValueNotConservedUTxO",),
+                        accounts=(address,),
+                        children=children,
+                    )
+            else:
+                account_utils.submit_payment(cluster, parent, signed, children=children)
+                assert account_utils.balance(cluster, address) == credit
+                node_consistency.check_tx_on_all_nodes(cluster_obj=cluster, tx_raw_output=parent)
+                dbsync_utils.check_tx(cluster_obj=cluster, tx_raw_output=parent)
 
     @allure.link(helpers.get_vcs_link())
     @pytest.mark.testnets
@@ -410,7 +507,7 @@ class TestSubTransactionAtomicity:
 
         Omit a required key witness in either child position or the parent.
         Separately, put a fully authorized output one lovelace below its
-        minimum in the later child or parent while preserving batch balance.
+        minimum in either child position or the parent while preserving batch balance.
         Check owned inputs (including separate collateral), absent outputs and
         an unregistered stake credential after each rejection. Then confirm the
         fully authorized batch with exact-minimum outputs and refund the deposit.
@@ -477,6 +574,7 @@ class TestSubTransactionAtomicity:
             ("first_child_witness", [missing_child, state_child]),
             ("last_child_witness", [state_child, missing_child]),
             ("parent_witness", [state_child, valid_child]),
+            ("first_child_output", [small_child, state_child]),
             ("last_child_output", [state_child, small_child]),
             ("parent_output", [state_child, valid_child]),
             ("authorized", [state_child, valid_child]),
@@ -690,6 +788,107 @@ class TestSubTransactionCertificates:
 
 class TestSubTransactionAccounts:
     """Account operations must respect original reward balances across the batch."""
+
+    @allure.link(helpers.get_vcs_link())
+    @markers.SKIPIF_ON_TESTNET
+    @pytest.mark.usefixtures("require_sub_cli")
+    @pytest.mark.smoke
+    @pytest.mark.dbsync
+    @pytest.mark.parametrize(
+        "delegate_first", (True, False), ids=("delegate_first", "withdraw_first")
+    )
+    def test_delegation_and_withdrawal_order(
+        self,
+        cluster_use_pool: tuple[clusterlib.ClusterLib, str],
+        cluster_manager: cluster_management.ClusterManager,
+        request: pytest.FixtureRequest,
+        delegate_first: bool,
+    ):
+        """Check that the original account balance bounds withdrawal in both orders.
+
+        Fund an undelegated account with a direct deposit, delegate it in one
+        child and withdraw in another. Reject an excess withdrawal and preserve
+        the undelegated state. Confirm exact withdrawal and delegation in
+        either order under the normal Dijkstra rules.
+        """
+        cluster, pool = cluster_use_pool
+        name = common.get_test_id(cluster)
+        account_utils.require_cli_flag("--direct-deposit")
+        delegator, withdrawer, sponsor = addrs_common.get_payment_addrs(
+            name_template=name,
+            cluster_manager=cluster_manager,
+            cluster_obj=cluster,
+            num=3,
+            amount=8_000_000,
+            min_amount=5_000_000,
+            caching_key=helpers.get_current_line_str(),
+        )
+        account = account_utils.register_key_account(cluster, sponsor, f"{name}_account")
+        deposit = cluster.g_query.get_stake_addr_info(account.address).registration_deposit
+        request.addfinalizer(
+            functools.partial(
+                clusterlib_utils.deregister_stake_address,
+                cluster_obj=cluster,
+                pool_user=clusterlib.PoolUser(payment=sponsor, stake=account),
+                name_template=f"{name}_cleanup",
+                deposit_amt=deposit,
+            )
+        )
+        balance = 300_000
+        account_utils.deposit_to_account(
+            cluster, sponsor, name=f"{name}_seed_balance", address=account.address, amount=balance
+        )
+        before = cluster.g_query.get_stake_addr_info(account.address)
+        assert before.reward_account_balance == balance and not before.delegation
+        cold = cluster_manager.cache.addrs_data[pool]["cold_key_pair"]
+        pool_id = cluster.g_stake_pool.get_stake_pool_id(cold_vkey_file=cold.vkey_file)
+        certificate = cluster.g_stake_address.gen_stake_addr_delegation_cert(
+            addr_name=f"{name}_delegate",
+            stake_vkey_file=account.vkey_file,
+            cold_vkey_file=cold.vkey_file,
+        )
+        delegate_in, withdraw_in, sponsor_in = [
+            cluster.g_query.get_utxo_with_highest_amount(a.address)
+            for a in (delegator, withdrawer, sponsor)
+        ]
+        delegation = account_utils.build_child_payment(
+            cluster,
+            name=f"{name}_delegation",
+            payer=delegator,
+            txin=delegate_in,
+            certificates=(certificate,),
+            signing_keys=(account.skey_file,),
+        )
+        for variant, amount in (("excess", balance + 1), ("exact", balance)):
+            withdrawal = account_utils.build_child_payment(
+                cluster,
+                name=f"{name}_{variant}_withdrawal",
+                payer=withdrawer,
+                txin=withdraw_in,
+                withdrawals={account.address: amount},
+                signing_keys=(account.skey_file,),
+            )
+            children = (delegation, withdrawal) if delegate_first else (withdrawal, delegation)
+            parent, signed = account_utils.build_payment(
+                cluster, name=f"{name}_{variant}", payer=sponsor, txin=sponsor_in, children=children
+            )
+            if variant == "excess":
+                account_utils.reject_payment(
+                    cluster,
+                    parent,
+                    signed,
+                    errors=("WithdrawalAmountsExceedingOriginalBalance",),
+                    accounts=(account.address,),
+                    children=children,
+                )
+            else:
+                account_utils.submit_payment(cluster, parent, signed, children=children)
+                after = cluster.g_query.get_stake_addr_info(account.address)
+                assert after.delegation == pool_id
+                assert after.reward_account_balance == 0
+                assert after.registration_deposit == deposit
+                node_consistency.check_tx_on_all_nodes(cluster_obj=cluster, tx_raw_output=parent)
+                dbsync_utils.check_tx(cluster_obj=cluster, tx_raw_output=parent)
 
     @allure.link(helpers.get_vcs_link())
     @pytest.mark.testnets
