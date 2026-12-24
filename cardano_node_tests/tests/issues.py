@@ -252,6 +252,11 @@ ledger_6245 = blockers.GH(
     fixed_in="11.3.1",
     message="Leios committee query does not identify committee members.",
 )
+ledger_6390 = blockers.GH(
+    issue=6390,
+    repo="IntersectMBO/cardano-ledger",
+    message="Conway PV11 genesis staking leaves `psVRFKeyHashes` uninitialized.",
+)
 
 network_5281 = blockers.GH(
     issue=5281,
