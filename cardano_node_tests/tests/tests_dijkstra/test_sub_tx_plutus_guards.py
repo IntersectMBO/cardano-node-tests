@@ -708,13 +708,20 @@ class TestPlutusSubTransactionGuards:
             cluster.g_query.get_utxo_with_highest_amount(a.address)
             for a in (owner, sibling_owner, sponsor, collateral_owner)
         ]
+
+        # Keep the datum-bearing output out of the cached funding addresses.
+        sibling_recipient = cluster.g_address.gen_payment_addr_and_keys(
+            name=f"{name}_sibling_recipient"
+        )
         sibling = sub_tx_utils.build_child(
             cluster=cluster,
             name=f"{name}_sibling",
             txins=[sibling_in],
             txouts=[
                 clusterlib.TxOut(
-                    address=sibling_owner.address, amount=sibling_in.amount, datum_embed_value="47"
+                    address=sibling_recipient.address,
+                    amount=sibling_in.amount,
+                    datum_embed_value="47",
                 )
             ],
             signing_keys=[sibling_owner.skey_file],
