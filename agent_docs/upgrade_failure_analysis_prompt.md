@@ -7,14 +7,15 @@ The run directory is `{RUN_DIR}` (path is relative to the current working direct
 A node upgrade run executes the same smoke-test suite three times against an evolving cluster:
 
 - **step1** — cluster built from the **base** node revision; pre-upgrade baseline.
-- **step2** — cluster partially upgraded (pool3 still on base binary, other nodes on upgrade binary, old config).
-- **step3** — all nodes on upgrade binary, new config + hard fork to the new protocol version.
+- **step2** — cluster partially upgraded: pool3 keeps its base binary and config, and the other nodes use the upgrade binary and regenerated configs. The protocol version stays at the base version.
+- **step3** — all nodes on upgrade binary with new configs; hard fork only if the target protocol version differs from the base.
 
 Inputs available under `{RUN_DIR}/` (use only what exists):
 
 - `{RUN_DIR}/allure-results-step1/`, `{RUN_DIR}/allure-results-step2/`, `{RUN_DIR}/allure-results-step3/` — one JSON per test per step (`status`, `statusDetails.message`, `statusDetails.trace`, stdout/stderr attachments listed by name)
 - `{RUN_DIR}/testrun-report-step1.html`, `…-step2.html`, `…-step3.html` — self-contained HTML reports (large; prefer the per-step allure JSON above)
 - `{RUN_DIR}/testing_artifacts/` — per-test artifact dirs, cluster instance artifacts and scripts (shared across all steps)
+- `{RUN_DIR}/testing_artifacts/cluster_logs/state-cluster<N>/` — node and supervisor logs saved on early runner failure or cancellation, even when pytest did not run
 - `{RUN_DIR}/testing_artifacts/pytest-*/cluster_artifacts/state-cluster<N>_<instance-id>/` — saved state dir of one cluster instance: per-node `*.stdout`/`*.stderr` and their rotated `*.stdout.<n>`/`*.stderr.<n>` (`bft1` for the first node, `pool<N>` for the rest; the pool count comes from the testnet config, don't assume three), `start-cluster.log`, `supervisord.log`, `config-*.json`, `topology-*.json`, `pparams.json`, plus the `nodes/` and `shelley/` subdirs (per-node dirs, genesis files and keys). There is one such dir per instance start, so a respun instance number has several; `<instance-id>` matches the `started cluster instance '<id>'` line in `scheduling.log` - a name carrying an extra random suffix, or one with no matching `scheduling.log` line, is a fallback name used when the instance id was unavailable or the dir name already existed. Each step has its own `pytest-*` dir, so use the same oldest-first ordering as for `cm-status.db` to tell which step a dir belongs to
 - `{RUN_DIR}/errors_all.log` — output of `runner/grep_errors.sh`: case-insensitive grep for `:error:|failed|failure` in `*.stdout`/`*.stderr` files under `testing_artifacts/`, with paths relative to that dir (covers all steps). Rotated logs (`*.stdout.<n>`, `*.stderr.<n>`) are **not** grepped, so a thin or empty `errors_all.log` doesn't prove there were no errors - grep the rotated logs directly when an early crash is suspected
 - `{RUN_DIR}/scheduling.log` — cluster instance manager log
