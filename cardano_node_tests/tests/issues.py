@@ -248,14 +248,18 @@ ledger_6102 = blockers.GH(
 ledger_6245 = blockers.GH(
     issue=6245,
     repo="IntersectMBO/cardano-ledger",
-    # 11.3.0 returns placeholder pool IDs; 11.3.1 is provisional pending ledger #6381.
-    fixed_in="11.3.1",
+    fixed_in="12.0.0",  # Ledger #6381 replaced the placeholder pool IDs.
     message="Leios committee query does not identify committee members.",
 )
 ledger_6390 = blockers.GH(
     issue=6390,
     repo="IntersectMBO/cardano-ledger",
     message="Conway PV11 genesis staking leaves `psVRFKeyHashes` uninitialized.",
+)
+
+# Replace this placeholder once there is a ledger issue for the missing distinction.
+local_leios_committee_key_state = blockers.Local(
+    message="Leios committee query does not distinguish an expired BLS key from a missing key.",
 )
 
 network_5281 = blockers.GH(

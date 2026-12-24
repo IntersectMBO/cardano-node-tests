@@ -17,6 +17,19 @@ LOGGER = logging.getLogger(__name__)
 gh_issue.GHIssue.TOKEN = os.environ.get("GITHUB_TOKEN")
 
 
+class Local:
+    """Track a known issue that does not yet have a GitHub reference."""
+
+    def __init__(self, message: str) -> None:
+        self.message = message
+
+    def finish_test(self) -> tp.NoReturn:
+        """Report the issue as an expected failure."""
+        reason = f"Local issue: {self.message}"
+        LOGGER.warning("XFAIL: %s", reason)
+        pytest.xfail(reason)
+
+
 class GH:
     """Methods for working with GitHub issues.
 
