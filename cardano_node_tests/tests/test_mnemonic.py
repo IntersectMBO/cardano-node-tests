@@ -5,6 +5,7 @@ import logging
 import pathlib as pl
 import shutil
 import stat
+import tempfile
 import typing as tp
 
 import allure
@@ -88,16 +89,16 @@ class BadMnemonicCase:
 
 ascii_word = st.text(
     alphabet=st.characters(min_codepoint=0x61, max_codepoint=0x7A),  # a-z
-    min_size=3,
+    min_size=9,  # English BIP39 words are at most eight letters.
     max_size=10,
-).filter(lambda s: s not in _VALID_BIP39_SUBSET)
+)
 
 weird_sep = st.sampled_from([" \u00a0 ", ",", ", ", ";"])
 
 bad_token = st.one_of(
     ascii_word,  # Unknown word
     st.text(min_size=1, max_size=8).filter(
-        lambda s: any(not c.isalpha() for c in s)
+        lambda s: any(not c.isalpha() and not c.isspace() for c in s)
     ),  # Punctuation/digits
     st.sampled_from(["Über", "naïve", "résumé", "café"]),  # Diacritics / non-ASCII
     st.sampled_from(["🚀", "🔥", "🙂"]),  # Emoji
@@ -187,15 +188,16 @@ def unknown_word_files(draw: st.DrawFn) -> BadMnemonicCase:
 
 @st.composite
 def separator_mess_files(draw: st.DrawFn) -> BadMnemonicCase:
-    """Only separators/newlines/tabs/comma issues (often two+ separators between words)."""
+    """Insert punctuation between words without changing the whitespace-delimited count."""
     count = draw(st.sampled_from(sorted(_ALLOWED_COUNTS)))
     tokens = draw(word_sequence(count=count, ensure_invalid=False))  # type: ignore[missing-argument]
-    # Force messy separators (multiple mixed separators)
-    weird_line = draw(join_with_weirdness(tokens=tokens))  # type: ignore[missing-argument]
-    content = draw(maybe_reencode(weird_line))
+
+    # The CLI accepts whitespace separators, including non-breaking spaces.
+    separator_index = draw(st.integers(min_value=0, max_value=count - 2))
+    tokens[separator_index] += draw(st.sampled_from([",", ";"]))
     return BadMnemonicCase(
         name=f"separator_mess_{count}",
-        content_bytes=content,
+        content_bytes=" ".join(tokens).encode("utf-8"),
         kind="file",
     )
 
@@ -207,11 +209,11 @@ def encoding_garbage_files(draw: st.DrawFn) -> BadMnemonicCase:
     tokens = draw(word_sequence(count=count, ensure_invalid=False))  # type: ignore[missing-argument]
     line = draw(join_with_weirdness(tokens=tokens))  # type: ignore[missing-argument]
     content = draw(maybe_reencode(line))
-    # Strengthen likelihood of binary by maybe wrapping with extra random bytes:
+    # Keep a NUL even when Hypothesis shrinks the random bytes to empty.
     blob = draw(st.binary(min_size=0, max_size=32))
     return BadMnemonicCase(
         name=f"encoding_garbage_{count}",
-        content_bytes=blob + content + blob,
+        content_bytes=blob + content + b"\x00" + blob,
         kind="file",
     )
 
@@ -484,6 +486,7 @@ class TestNegativeMnemonic:
         with common.allow_unstable_error_messages():
             assert "Invalid mnemonic size" in exc_value, exc_value
 
+    @allure.link(helpers.get_vcs_link())
     @common.hypothesis_settings(max_examples=500)
     @hypothesis.given(bad_case=invalid_mnemonic_files)
     def test_rejects_noncompliant_mnemonics(
@@ -502,8 +505,9 @@ class TestNegativeMnemonic:
         * Check that derivation fails with error about reading mnemonic file or
           converting mnemonic into a key
         """
-        temp_template = f"{common.get_test_id(cluster)}_{common.unique_time_str()}"
-        target = _materialize_case(tmp_dir=tmp_case_path, case=bad_case)
+        example_dir = pl.Path(tempfile.mkdtemp(dir=tmp_case_path))
+        temp_template = f"{common.get_test_id(cluster)}_{example_dir.name}"
+        target = _materialize_case(tmp_dir=example_dir, case=bad_case)
 
         with pytest.raises(clusterlib.CLIError) as excinfo:
             cluster.g_key.derive_from_mnemonic(
