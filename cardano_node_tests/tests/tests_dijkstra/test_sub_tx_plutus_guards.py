@@ -1078,17 +1078,18 @@ class TestPlutusSubTransactionGuards:
             cluster.g_query.get_utxo_with_highest_amount(owner.address)
             for owner in (first, second, sponsor, collateral_owner)
         ]
-        start = datetime.datetime.fromisoformat(cluster.genesis["systemStart"])
+
+        # Whole seconds fall on slot boundaries on local_fast. Let the node
+        # account for earlier eras, then use the current slot length for nearby bounds.
         slot_ms = round(cluster.slot_length * 1_000)
         now = datetime.datetime.now(tz=datetime.UTC).replace(microsecond=0)
         slot = cluster.g_query.get_slot_number(now)
-        # The local chain starts Shelley at genesis. Check against the node's
-        # time-to-slot query before using the inverse for exact bounds.
-        assert int((now - start).total_seconds() * 1_000) // slot_ms == slot
-        start_ms = round(start.timestamp() * 1_000)
+        slot_start_ms = int(now.timestamp()) * 1_000
 
         def _range(lower: int, upper: int) -> list[cbor2.CBORTag]:
-            return [_constr(0, start_ms + bound * slot_ms) for bound in (lower, upper)]
+            return [
+                _constr(0, slot_start_ms + (bound - slot) * slot_ms) for bound in (lower, upper)
+            ]
 
         window = 20_000 // slot_ms
         parent_bounds = (max(0, slot - 1), slot + 2 * window)
