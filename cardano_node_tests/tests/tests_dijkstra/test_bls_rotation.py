@@ -604,6 +604,49 @@ def check_seat_keyless(
         )
 
 
+def _check_raw_nonvoting_seat(
+    *,
+    cluster: clusterlib.ClusterLib,
+    pool_id: str,
+    registered_vkey: str | None,
+    subtests: pytest_subtests.SubTests,
+) -> None:
+    """Check how the raw query distinguishes an expired key from no registration."""
+    pool_id_hex = helpers.get_pool_id_hex(pool_id)
+    if not clusterlib_utils.cli_has(f"{cluster.command_era} query leios-committee"):
+        with subtests.test(pool_id=pool_id_hex):
+            pytest.skip("The CLI does not support query leios-committee")
+        return
+
+    committees = json.loads(cluster.g_query.query_cli(["leios-committee"]))
+    for committee_name in ("currentLeiosCommittee", "futureLeiosCommittee"):
+        with subtests.test(committee=committee_name, pool_id=pool_id_hex):
+            committee = committees[committee_name]
+            if committee is None and committee_name == "futureLeiosCommittee":
+                pytest.skip("The future Leios committee is not available yet")
+            if any(s.get("poolId") in (None, "", "0" * 56) for s in committee):
+                issues.ledger_6245.finish_test()
+            seat = next((s for s in committee if s["poolId"] == pool_id_hex), None)
+            assert seat is not None, f"Pool {pool_id_hex} has no seat in {committee_name}"
+
+            if "vKey" in seat:
+                assert seat["vKey"] is None, f"Non-voting pool has a usable key: {seat}"
+            if "voting" in seat or "vKey" not in seat:
+                assert seat.get("voting") is False, f"Pool is not reported as non-voting: {seat}"
+
+            key_state = seat.get("key")
+            if registered_vkey is None:
+                assert "key" in seat or "vKey" in seat, f"No key state reported: {seat}"
+                assert key_state is None, f"Unregistered pool reports a BLS key: {seat}"
+            else:
+                if key_state is None:
+                    issues.local_leios_committee_key_state.finish_test()
+                assert isinstance(key_state, dict), f"Invalid BLS key state: {seat}"
+                assert bls.get_bls_pub_key(bls_key_state=key_state) == registered_vkey, (
+                    f"Expired seat does not report its registered BLS key: {seat}"
+                )
+
+
 def rotate_bls_key(
     *,
     cluster_obj: clusterlib.ClusterLib,
@@ -939,7 +982,7 @@ class TestBlsKeyRotation:
           carries no BLS key
         * Check that after the epoch boundary the pool has no registered BLS key
         * Check that once the update reaches the committee, the pool still holds a seat
-          with no key and cannot vote, if the query identifies keyless seats
+          with no key and cannot vote, including in the raw committee query
         * Re-register the pool with a freshly generated BLS key
         * Check that after the epoch boundary the pool holds the new key again
         """
@@ -1022,6 +1065,10 @@ class TestBlsKeyRotation:
                 f"The keyless pool is voting in epoch {this_epoch}: {seat}"
             )
 
+        _check_raw_nonvoting_seat(
+            cluster=cluster_obj, pool_id=pool_id, registered_vkey=None, subtests=subtests
+        )
+
         # Rotating a key in is the way back out of the keyless state
         clusterlib_utils.wait_for_epoch_interval(
             cluster_obj=cluster_obj,
@@ -1069,6 +1116,7 @@ class TestBlsKeyExpiration:
         self,
         cluster_short_bls_keyage: clusterlib.ClusterLib,
         cluster_manager: cluster_management.ClusterManager,
+        subtests: pytest_subtests.SubTests,
     ):
         """Test that a BLS key expires, and that rotating it in time prevents that.
 
@@ -1085,7 +1133,7 @@ class TestBlsKeyExpiration:
           that the rotated pool is voting with its new key
         * Check that in the expiration epoch the pools that didn't rotate are still
           seated, with their key reported and not voting, while the rotated pool keeps
-          voting
+          voting. Check whether the raw query retains a known expired key.
         """
         cluster = cluster_short_bls_keyage
         temp_template = common.get_test_id(cluster)
@@ -1112,6 +1160,8 @@ class TestBlsKeyExpiration:
             for p in cluster_management.Resources.ALL_POOLS
             if p != rotated_pool_name
         }
+        if not expired_pool_ids:
+            pytest.skip("The BLS expiry test needs a second pool whose key can expire")
 
         # The keys the pools registered on cluster startup all expire at the same epoch.
         # The test puts every pool on that one schedule, which holds only while they
@@ -1119,6 +1169,7 @@ class TestBlsKeyExpiration:
         # `expire_epoch - 1` and the check that none of them does in `expire_epoch` are
         # contradictory as soon as the stamps differ, so it is asserted and not assumed.
         reg_epochs: dict[str, int] = {}
+        registered_vkeys: dict[str, str] = {}
         for pool_name, pool_id in (
             (rotated_pool_name, rotated_pool_id),
             *expired_pool_ids.items(),
@@ -1126,6 +1177,9 @@ class TestBlsKeyExpiration:
             pool_bls_key = bls.get_registered_bls_key(cluster_obj=cluster, pool_id=pool_id)
             assert pool_bls_key, f"The pool '{pool_name}' has no registered BLS key"
             reg_epochs[pool_name] = pool_bls_key["bksRegisteredIn"]
+            vkey = bls.get_bls_pub_key(bls_key_state=pool_bls_key)
+            assert vkey, f"The pool '{pool_name}' has no registered verification key"
+            registered_vkeys[pool_name] = vkey
 
         assert len(set(reg_epochs.values())) == 1, (
             "The pools registered their BLS keys in different epochs, so their keys don't "
@@ -1269,6 +1323,14 @@ class TestBlsKeyExpiration:
             )
 
         assert not errors, "\n".join(errors)
+
+        expired_pool = next(iter(expired_pool_ids))
+        _check_raw_nonvoting_seat(
+            cluster=cluster,
+            pool_id=expired_pool_ids[expired_pool],
+            registered_vkey=registered_vkeys[expired_pool],
+            subtests=subtests,
+        )
 
 
 class TestBlsKeyRotationVoting:

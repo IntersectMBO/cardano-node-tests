@@ -258,7 +258,7 @@ def skip_unsupported_committee(reason: str) -> tp.NoReturn:
     """Skip a committee check that the available query schemas cannot support.
 
     Feature branches report different committee schemas under the same version. The
-    raw query's missing details are covered separately by the ledger issue 6245 test.
+    raw query is checked in `test_leios_queries.py` and `test_bls_rotation.py`.
 
     Args:
         reason: The committee capability that the current CLI cannot report.
@@ -390,8 +390,8 @@ def get_committee(
     the set stake distribution when pool identities or required key and voting
     details are missing, decoding debug keys when necessary.
 
-    Missing capabilities skip the affected check. The raw query's missing details are
-    covered separately by the ledger issue 6245 test, without using this workaround.
+    Missing capabilities skip the affected check. `test_leios_queries.py` and
+    `test_bls_rotation.py` check the raw query without using this workaround.
     An advertised command failing, or malformed JSON, is always a failure.
 
     Args:
