@@ -2410,8 +2410,7 @@ class TestNegative:
 
     @allure.link(helpers.get_vcs_link())
     # The test takes the VRF key of a cluster pool, which exists only on a local cluster.
-    # The `leios` marker is what selects it for the regression that runs a cluster
-    # starting in Dijkstra, which is the setup the xfail below is about.
+    # The `leios` marker also selects it for the regression that starts in Dijkstra.
     @pytest.mark.leios
     @pytest.mark.smoke
     def test_pool_registration_used_vrf_key(
@@ -2429,14 +2428,10 @@ class TestNegative:
         keeps an occurrence count of every registered one in `psVRFKeyHashes` and rejects
         a registration that reuses a key another pool holds.
 
-        The rule is enforced against that map, not against the registered pools, so it
-        only covers pools the map knows about. A pool that entered the ledger state
-        through the genesis is not one of them: genesis staking injection fills
-        `psStakePools` and records no VRF occurrence, and the map is otherwise populated
-        only by the Conway PV11 hardfork and the Conway to Dijkstra translation. On a
-        cluster that starts in Dijkstra at slot 0 neither runs, the map stays empty, and
-        this registration is accepted - a pool ends up sharing the VRF key of a cluster
-        pool.
+        Conway populates the index when it transitions to PV11. A cluster that starts
+        directly at Conway PV11 skips that transition and accepts the registration
+        (#6390). Dijkstra had the same gap at genesis until its initializer was fixed
+        to populate the index (#6102).
 
         Conclusive only while the key is unclaimed: the registration this test's failure
         mode creates is itself recorded, so a run against the same instance while the
@@ -2444,7 +2439,7 @@ class TestNegative:
         with the genesis gap. `POOLREAP` drops the occurrence again when a pool retires,
         so the deregistration this test schedules puts the state back.
 
-        Expect failure.
+        Expect the duplicate registration to be rejected.
         """
         cluster = cluster_use_pool1
         temp_template = common.get_test_id(cluster)
@@ -2514,7 +2509,12 @@ class TestNegative:
 
         request.addfinalizer(_deregister)
 
-        issues.ledger_6102.finish_test()
+        genesis_protocol_ver = cluster.genesis["protocolParams"]["protocolVersion"]["major"]
+        if protocol_ver == genesis_protocol_ver == VRF_UNIQUENESS_PV:
+            issues.ledger_6390.finish_test()
+        if protocol_ver == genesis_protocol_ver == VERSIONS.DIJKSTRA_FIRST:
+            issues.ledger_6102.finish_test()
+        pytest.fail("Pool registration was accepted with a VRF key already in use.")
 
     @allure.link(helpers.get_vcs_link())
     @pytest.mark.smoke
