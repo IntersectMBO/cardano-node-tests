@@ -83,16 +83,17 @@ class TestHardfork:
         * Vote to approve the action
         * Check that the action is ratified
         * Try to disapprove the ratified action, this shouldn't have any effect
-        * Check that the action is enacted
-        * Check that it's not possible to vote on enacted action
+        * Check in the target era that the action is enacted and the deposit is returned
+        * Check that it's not possible to vote on the enacted action in the target era
         """
         cluster, governance_data = cluster_singleton_governance
         temp_template = common.get_test_id(cluster)
 
         prot_ver_init = clusterlib_utils.get_protocol_version(cluster_obj=cluster)
         prot_ver_target = prot_ver_init + 1
+        target_era = VERSIONS.MAP.get(prot_ver_target)
 
-        if VERSIONS.MAP.get(prot_ver_target) is None:
+        if target_era is None:
             pytest.skip(
                 "The target protocol version needs to be known. "
                 f"Current protocol version: {prot_ver_init}, "
@@ -104,7 +105,9 @@ class TestHardfork:
         ) as in_json:
             is_experimental_enabled = bool(json.load(in_json).get("ExperimentalHardForksEnabled"))
         if not is_experimental_enabled:
-            pytest.skip("Experimental hard-forks are not enabled on the cluster.")
+            skip_reason = "Experimental hard-forks are not enabled on the cluster."
+            LOGGER.warning(skip_reason)
+            pytest.skip(skip_reason)
         common.skip_on_long_epochs(cluster_obj=cluster, epochs=2)
 
         init_return_account_balance = cluster.g_query.get_stake_addr_info(
@@ -284,7 +287,9 @@ class TestHardfork:
         with logfiles.expect_messages(expected_msgs, state_dir=state_dir):
             enact_epoch = cluster.wait_for_epoch(epoch_no=init_epoch + 2, padding_seconds=15)
 
-        enact_gov_state = cluster.g_query.get_gov_state()
+        # Live queries and transactions must use the ledger era after the fork.
+        target_cluster = cluster_nodes.get_cluster_type().get_cluster_obj(command_era=target_era)
+        enact_gov_state = target_cluster.g_query.get_gov_state()
         conway_common.save_gov_state(
             gov_state=enact_gov_state, name_template=f"{temp_template}_enact_{enact_epoch}"
         )
@@ -299,7 +304,7 @@ class TestHardfork:
         assert enact_prev_action_rec.txid == action_txid, "Incorrect previous action Txid"
         assert enact_prev_action_rec.ix == action_ix, "Incorrect previous action index"
 
-        enact_deposit_returned = cluster.g_query.get_stake_addr_info(
+        enact_deposit_returned = target_cluster.g_query.get_stake_addr_info(
             pool_user_sg.stake.address
         ).reward_account_balance
 
@@ -310,7 +315,7 @@ class TestHardfork:
         # Try to vote on enacted action
         with pytest.raises(clusterlib.CLIError) as excinfo:
             conway_common.cast_vote(
-                cluster_obj=cluster,
+                cluster_obj=target_cluster,
                 governance_data=governance_data,
                 name_template=f"{temp_template}_enacted",
                 payment_addr=pool_user_sg.payment,
