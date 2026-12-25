@@ -1108,6 +1108,9 @@ class TestPlutusSubTransactionGuards:
         lower, upper = parent_bounds[0], slot + window
         local_checks = [_constr(9, _range(*parent_bounds))]
 
+        # Mempool validation is based on the chain tip, which can lag behind wall time.
+        cluster.wait_for_slot(slot=lower)
+
         for variant, batch_range in (
             ("early_start", _range(lower - 1, upper)),
             ("late_end", _range(lower, upper + 1)),

@@ -139,9 +139,11 @@ class TestNoConfidence:
             ],
         )
 
-        # Make sure we have enough time to submit the proposal in one epoch
+        # Leave time for the proposal and votes before cast_vote's submission window closes.
         clusterlib_utils.wait_for_epoch_interval(
-            cluster_obj=cluster, start=1, stop=common.get_epoch_stop_sec_buffer(cluster_obj=cluster)
+            cluster_obj=cluster,
+            start=1,
+            stop=common.get_epoch_stop_sec_buffer(cluster_obj=cluster) - 30,
         )
         init_epoch = cluster.g_query.get_epoch()
 
