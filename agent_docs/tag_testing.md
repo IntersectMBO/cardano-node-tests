@@ -41,9 +41,8 @@ Ways to launch it:
 | `./runner/runc.sh -- <ENV=val ...> ./runner/regression.sh` | Same run in a container (podman/docker); the only supported way to test on a specific Linux distro. |
 | `<ENV=val ...> ./runner/regression.sh` | Directly on a host that has Nix. |
 
-The purpose-built scripts (`scripts/test_rollbacks.sh`, `scripts/test_node_reconnect.sh`,
-`scripts/test_block_production.sh`) are thin wrappers that set the right environment and call
-`runner/regression.sh`.
+The purpose-built scripts (`scripts/test_rollbacks.sh` and `scripts/test_block_production.sh`)
+are thin wrappers that set the right environment and call `runner/regression.sh`.
 
 **Upgrade testing is the exception.** It does not use `runner/regression.sh` at all - it has its
 own driver, `runner/node_upgrade.sh` (workflow `03 Upgrade tests`), which builds both the base
@@ -232,13 +231,11 @@ re-synchronizes cleanly.
 **How it runs:**
 
 ```sh
-TEST_RECONNECT=1 ./scripts/test_node_reconnect.sh
-# or
-TEST_METRICS_RECONNECT=1 ./scripts/test_node_reconnect.sh
+./runner/load-gh-env.sh runner/env_reconnect ./runner/regression.sh
 ```
 
-`mainnet_fast` variant, one cluster, no parallelism, tests in
-`cardano_node_tests/tests/test_reconnect.py`.
+Both tests in `cardano_node_tests/tests/test_reconnect.py` run in parallel. Each
+worker gets its own `mainnet_fast` cluster with three pools.
 
 - `test_reconnect` - 10 iterations of: stop `pool2`, submit a Tx on `pool1`, start `pool2`,
   submit a Tx on `pool2`, wait for two blocks and check that both nodes know both transactions.
