@@ -6,15 +6,18 @@ dedicated Leios tests in `cardano_node_tests/tests/tests_dijkstra/test_leios_blo
 
 ## The Leios Setup
 
-The setup lives in [`runner/env_leios`](https://github.com/IntersectMBO/cardano-node-tests/blob/master/runner/env_leios), except `NODE_REV`, which the launcher and the CI workflow default:
+The Leios preset lives in [`runner/env_leios`](https://github.com/IntersectMBO/cardano-node-tests/blob/master/runner/env_leios):
 
 | Variable              | Value                                  | Why                                                     |
 | --------------------- | -------------------------------------- | ------------------------------------------------------- |
-| `NODE_REV`            | `leios-main`                           | The node branch that has Leios.                         |
 | `TESTNET_VARIANT`     | `leios_fast`                           | Starts in Dijkstra, block rate slow enough to see EBs.  |
 | `PROTOCOL_VERSION`    | `12`                                   | Dijkstra protocol version.                              |
 | `ENABLE_TX_FIREHOSE`  | `true`                                 | Tx load generator, needed to fill the mempool.          |
 | `TX_TPS`              | `15`                                   | Tx rate ceiling of the load generator.                  |
+| `SESSION_TIMEOUT`     | `8h`                                   | Pytest session timeout for the full regression run.     |
+
+`cardano-node` defaults to `master`. The `tx-firehose` load generator is built separately
+and still defaults to `leios-main`.
 
 ## Running in CI
 
@@ -32,7 +35,7 @@ Inputs:
 
 | Input                       | Default            | Description                                            |
 | --------------------------- | ------------------ | ------------------------------------------------------ |
-| `node_rev`                  | `leios-main`       | `cardano-node` revision.                               |
+| `node_rev`                  | `master`           | `cardano-node` revision.                               |
 | `cli_rev`                   | (empty)            | `cardano-cli` revision, optional.                      |
 | `allow_unstable_error_msgs` | `false`            | Let tests pass with unstable error messages.           |
 
@@ -45,31 +48,24 @@ Run the commands below from the repo root.
 Inside a container. Preferred, as no local Nix is needed.
 
 ```sh
-./runner/runc.sh -- ./scripts/test_leios.sh
+./runner/runc.sh --env-file=runner/env_leios -- ./runner/regression.sh
 ```
 
 Or directly on the host. Local Nix is needed.
 
 ```sh
-./scripts/test_leios.sh
+./runner/load-gh-env.sh runner/env_leios ./runner/regression.sh
 ```
 
-Any variable from `runner/env_leios` can be overridden, but **only as a `VAR=VALUE`
-argument** - the env file is loaded on top of the environment, so an exported value would be
-overwritten:
+Pass `VAR=VALUE` arguments before `./runner/regression.sh` to override preset values
+such as `TX_TPS` and `SESSION_TIMEOUT`, or to select a different node revision:
 
 ```sh
-./scripts/test_leios.sh TX_TPS=10
+./runner/runc.sh --env-file=runner/env_leios -- TX_TPS=10 ./runner/regression.sh
+./runner/load-gh-env.sh runner/env_leios NODE_REV=my-leios-branch SESSION_TIMEOUT=10h \
+  ./runner/regression.sh
 ```
 
-The exceptions are `NODE_REV` and `SESSION_TIMEOUT` (default `8h`) - there an already
-exported value wins, so the node branch can be switched without touching the setup:
-
-```sh
-NODE_REV=my-leios-branch ./scripts/test_leios.sh
-```
-
-Only `VAR=VALUE` arguments are accepted; anything else is rejected with a usage message.
 Results land in `run_workdir`.
 
 ## Analyzing Failures
