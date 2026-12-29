@@ -105,8 +105,9 @@ class TestSubTransactionScriptSupply:
         owner, sponsor, _, recipient, _ = payment_addrs
         is_start = timelock == "after"
         tip_slot = cluster.g_query.get_slot_no()
+        # Allow time for funding and batch confirmation on slow or loaded clusters.
         lock_slot = (
-            max(2, tip_slot) if is_start else tip_slot + math.ceil(120 / cluster.slot_length)
+            max(2, tip_slot) if is_start else tip_slot + math.ceil(600 / cluster.slot_length)
         )
         outside_slot = lock_slot - 1 if is_start else lock_slot + 1
         key_hash = cluster.g_address.get_payment_vkey_hash(payment_vkey_file=owner.vkey_file)
