@@ -270,20 +270,26 @@ class TestGetStalledNodes:
 
 
 @pytest.mark.parametrize(
-    ("enabled", "status", "resume"),
+    ("enabled", "status", "resume", "delay", "expected_delay"),
     [
-        (True, "RUNNING", True),
-        (True, "STARTING", True),
-        (True, "STOPPED", False),
-        (True, "EXITED", False),
-        (True, None, False),
-        (False, None, False),
+        (True, "RUNNING", True, 5, 60),
+        (True, "RUNNING", True, 90, 90),
+        (True, "STARTING", True, 5, 60),
+        (True, "STOPPED", False, 5, 5),
+        (True, "EXITED", False, 5, 5),
+        (True, None, False, 5, 5),
+        (False, None, False, 5, 5),
     ],
 )
 def test_restart_all_nodes_firehose(
-    monkeypatch: pytest.MonkeyPatch, enabled: bool, status: str | None, resume: bool
+    monkeypatch: pytest.MonkeyPatch,
+    enabled: bool,
+    status: str | None,
+    resume: bool,
+    delay: int,
+    expected_delay: int,
 ):
-    """Stop only active firehose services and resume them after the node startup delay."""
+    """Wait for transaction relay before resuming firehose and honor longer caller delays."""
     calls: list[tuple[str, ...]] = []
 
     def _supervisorctl(
@@ -305,12 +311,12 @@ def test_restart_all_nodes_firehose(
         cluster_nodes.time, "sleep", lambda delay: calls.append(("sleep", str(delay)))
     )
 
-    cluster_nodes.restart_all_nodes(instance_num=2, delay=5)
+    cluster_nodes.restart_all_nodes(instance_num=2, delay=delay)
 
     expected = [("status", "all")] if enabled else []
     if resume:
         expected.append(("stop", "tx_firehose"))
-    expected.extend([("restart", "nodes:"), ("sleep", "5")])
+    expected.extend([("restart", "nodes:"), ("sleep", str(expected_delay))])
     if resume:
         expected.append(("start", "tx_firehose"))
     assert calls == expected
