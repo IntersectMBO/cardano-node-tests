@@ -93,11 +93,34 @@ Counting the worst-case `N`:
 
 ## Node Restarts
 
-The networking code (ouroboros-network) has hard-coded, non-configurable timings for re-establishing a lost connection to a peer. They are tuned for mainnet and public testnet epochs and security parameter `k` (`securityParam` in Shelley genesis). On local testnets with short epochs and small `k`, a single restarted node may never reconnect to its peers.
+Use `cluster_nodes.restart_all_nodes()` on local testnets, even when a config change only affects
+one node. Ouroboros Network's peer reconnection timings are tuned for mainnet-like epochs and
+security parameter `k` (`securityParam` in the Shelley genesis). On a testnet with short epochs and
+small `k`, restarting just one node can leave it unable to reconnect.
 
-- When a test needs to restart a node on a local testnet, restart all nodes of the cluster instance with `cluster_nodes.restart_all_nodes()`, even when only a single node needs the restart (e.g. after changing its config). Don't use `cluster_nodes.restart_nodes()` or `stop_nodes()` / `start_nodes()` for a subset of nodes.
-- Tests that specifically need to restart or disconnect only some of the nodes (reconnection, rollback tests) must run on the `mainnet_fast` testnet variant, which has mainnet-like epoch length and `k`. Skip them on other variants with `"mainnet_fast" not in configuration.TESTNET_VARIANT` (see `test_reconnect.py`).
-- Restarting nodes changes the state of the whole cluster instance, so the test must use the `cluster_singleton` fixture (see `agent_docs/resource_management.md`).
+- Use `cluster_singleton` or a custom fixture that locks `Resources.CLUSTER`. A restart affects
+  the whole instance. See [Resource Management](resource_management.md).
+- For tests that specifically exercise partial outages or reconnection, use `mainnet_fast` and
+  skip on other variants with `"mainnet_fast" not in configuration.TESTNET_VARIANT`. Some Leios
+  recovery tests also allow `leios_fast` so they can restart a subset while keeping the firehose
+  submission node online. See [`test_leios_storage.py`](../cardano_node_tests/tests/tests_dijkstra/test_leios_storage.py).
+
+### Transaction Submission Delay
+
+New node-to-node transaction submission sessions wait before requesting transactions from peers.
+The node's `TxSubmissionInitDelay` defaults to 60 seconds. A restart recreates peer sessions, so
+the delay applies again. Nodes can answer `query tip`, accept transactions on their local sockets,
+and exchange blocks while peer transaction relay is still waiting.
+
+- Keep the `restart_all_nodes()` default (`configuration.TX_SUBMISSION_DELAY`, 60 seconds) if the
+  next operation submits a transaction that needs to reach a block producer. To overlap that
+  delay with block or epoch waits, use a shorter restart delay, set a `time.monotonic()` deadline
+  after the restart, and sleep only for the remaining time. Blocks and epoch boundaries can
+  arrive before relay is ready.
+- A shorter delay such as `delay=5` is fine for tests that only need local queries or that poll
+  for chain or protocol recovery with a bounded timeout. Use the condition the test actually needs.
+- If firehose was active, `restart_all_nodes()` stops it before restarting the nodes and resumes
+  it after waiting at least `configuration.TX_SUBMISSION_DELAY`. It still honors a longer `delay`.
 
 ## Summary Checklist
 
@@ -113,7 +136,7 @@ When writing a new E2E test, or making larger changes to an existing one, ensure
 - [ ] Appropriate pytest markers are set (see Pytest Markers above)
 - [ ] Version-dependent node/CLI message assertions use `common.allow_unstable_error_messages()` without weakening exception or state checks
 - [ ] Tests that wait for epochs call `common.skip_on_long_epochs` (see Epoch Waits above)
-- [ ] Node restarts on local testnets restart all nodes (see Node Restarts above)
+- [ ] Node restarts follow the [Node Restarts](#node-restarts) guidance
 - [ ] db-sync checks are added where results are verifiable in db-sync (see `agent_docs/dbsync.md`)
 - [ ] Code follows Google Python Style Guide
 - [ ] Linters pass

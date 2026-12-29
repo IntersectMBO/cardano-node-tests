@@ -409,11 +409,16 @@ def start_cluster(cmd: str, args: list[str]) -> clusterlib.ClusterLib:
 def restart_all_nodes(
     *, instance_num: int | None = None, delay: int = configuration.TX_SUBMISSION_DELAY
 ) -> None:
-    """Restart all Cardano nodes and resume firehose if it was active."""
+    """Restart all Cardano nodes and resume firehose if it was active.
+
+    Args:
+        instance_num: Cluster instance to restart, or the current instance if omitted.
+        delay: Seconds to wait after restarting the nodes. If firehose was active,
+            wait at least the default transaction relay delay.
+    """
     LOGGER.info("Restarting all cluster nodes.")
 
-    # The firehose wrapper can exhaust its retry budget across planned restarts.
-    # Stop it first so the socket disconnect cannot trigger another retry.
+    # Pause firehose so the socket disconnect does not consume its retry budget.
     firehose_active = configuration.ENABLE_TX_FIREHOSE and any(
         s.name == "tx_firehose" and s.status in ("RUNNING", "STARTING")
         for s in services_status(instance_num=instance_num)
@@ -427,12 +432,12 @@ def restart_all_nodes(
         msg = "Failed to restart cluster nodes."
         raise Exception(msg) from exc
 
-    # Wait for nodes to start
-    if delay > 0:
-        time.sleep(delay)
-
     if firehose_active:
+        # Local submission can resume before new peer sessions start relaying transactions.
+        time.sleep(max(delay, configuration.TX_SUBMISSION_DELAY))
         services_action(["tx_firehose"], action="start", instance_num=instance_num)
+    elif delay > 0:
+        time.sleep(delay)
 
 
 def services_action(
