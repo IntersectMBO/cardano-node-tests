@@ -5,6 +5,7 @@ import json
 import logging
 import pathlib as pl
 import shutil
+import time
 
 import allure
 import pytest
@@ -21,6 +22,7 @@ from cardano_node_tests.tests.tests_dijkstra import account_utils
 from cardano_node_tests.tests.tests_dijkstra import bls
 from cardano_node_tests.utils import cluster_nodes
 from cardano_node_tests.utils import clusterlib_utils
+from cardano_node_tests.utils import configuration
 from cardano_node_tests.utils import faucet
 from cardano_node_tests.utils import governance_setup
 from cardano_node_tests.utils import governance_utils
@@ -655,10 +657,15 @@ class TestSetup:
             ignore_file_id=worker_id,
         )
         cluster_nodes.restart_all_nodes(delay=5)
+        relay_ready_at = time.monotonic() + configuration.TX_SUBMISSION_DELAY
         cluster.wait_for_new_block(new_blocks=2)
 
         # The pool update takes effect on the next epoch boundary
         cluster.wait_for_new_epoch(padding_seconds=5)
+
+        # Allow transaction relay to start before later upgrade tests submit transactions.
+        time.sleep(max(0.0, relay_ready_at - time.monotonic()))
+
         errors = []
         for pool_name, key_pair in bls_key_pairs.items():
             registered_key = bls.get_bls_pub_key(
