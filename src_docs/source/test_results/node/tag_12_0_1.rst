@@ -1,0 +1,242 @@
+12.0.1
+======
+
+* Release notes - <https://github.com/IntersectMBO/cardano-node/releases/tag/12.0.1>
+
+
+What Was Tested
+---------------
+
+``cardano-node`` 12.0.1 was the pre-release used for the Preview testnet's
+`hard fork to Dijkstra <https://x.com/IntersectMBO/status/2137354582648869106>`__
+at 00:00 UTC on December 28, 2026. It corrected the minimum stake pool margin
+(``minPoolMargin``) in the Dijkstra genesis files from 1.5% to 0%. The release
+was intended for Preview and was not recommended for Mainnet.
+
+Release testing focused on Dijkstra readiness at protocol version 12 (PV12),
+Linear Leios on a local testnet, and a staged upgrade from 11.2.4 that exercised
+the Conway-to-Dijkstra hard fork and Plutus cost model updates. A separate
+upgrade stayed on Conway at protocol version 11 (PV11) to check that the new
+binary also worked before the hard fork.
+
+A |:heavy_check_mark:| means the activity finished without unexpected failures.
+Allure reports expected failures as *broken* and tests that did not run as
+*skipped*.
+
+
+Release Testing Checklists
+--------------------------
+
+.. list-table:: Regression Testsuite
+   :widths: 64 7
+   :header-rows: 0
+
+   * - `Dijkstra PV12 <https://cardano-tests-reports-3-74-115-22.nip.io/local/12.0.1-dijkstra_default_01/>`__
+     - |:heavy_check_mark:|
+   * - `Dijkstra with LSM disk UTxO backend <https://cardano-tests-reports-3-74-115-22.nip.io/local/12.0.1-dijkstra_disk_01/>`__
+     - |:heavy_check_mark:|
+   * - `Dijkstra with Genesis consensus mode <https://cardano-tests-reports-3-74-115-22.nip.io/local/12.0.1-dijkstra_disk_01/>`__
+     - |:heavy_check_mark:|
+   * - `Full Leios testrun <https://cardano-tests-reports-3-74-115-22.nip.io/local/12.0.1-leios_02/>`__
+     - |:heavy_check_mark:|
+   * - `Conway PV11 <https://cardano-tests-reports-3-74-115-22.nip.io/local/12.0.1-conway_default_01/>`__
+     - |:heavy_check_mark:|
+   * - `Conway with LSM disk UTxO backend <https://cardano-tests-reports-3-74-115-22.nip.io/local/12.0.1-conway_disk_02/>`__
+     - |:heavy_check_mark:|
+   * - `Conway with Genesis consensus mode <https://cardano-tests-reports-3-74-115-22.nip.io/local/12.0.1-conway_disk_02/>`__
+     - |:heavy_check_mark:|
+
+.. list-table:: Other Testing
+   :widths: 64 7
+   :header-rows: 0
+
+   * - Upgrade testing Conway -> Conway (11.2.4 to 12.0.1)
+     - |:heavy_check_mark:|
+   * - Upgrade testing Conway -> Dijkstra (11.2.4 to 12.0.1)
+     - |:heavy_check_mark:|
+   * - `Rollback testing in Conway <https://cardano-tests-reports-3-74-115-22.nip.io/local/12.0.1-conway_rollback_01/>`__
+     - |:heavy_check_mark:|
+   * - `Rollback testing in Dijkstra <https://cardano-tests-reports-3-74-115-22.nip.io/local/12.0.1-dijkstra_rollback_01/>`__
+     - |:heavy_check_mark:|
+   * - `Reconnection testing in Dijkstra <https://cardano-tests-reports-3-74-115-22.nip.io/local/12.0.1-dijkstra_reconnect_01/>`__
+     - |:heavy_check_mark:|
+   * - Release asset smoke testing on Ubuntu, Debian, and Linux Mint
+     - |:heavy_check_mark:|
+   * - Byron to Conway 11 hard-fork testing
+     - |:heavy_check_mark:|
+
+
+Regression Testsuite Results
+----------------------------
+
+Each linked regression report lists 2,546 cases, including skips. Both eras
+were tested with the default in-memory UTxO backend and with the LSM disk
+backend. In each era, the disk run also used Ouroboros Genesis chain selection,
+so those two checklist rows link to the same report. The Dijkstra runs covered
+features such as nested transactions and Plutus V4; the Leios run used a
+separate Dijkstra configuration set up to produce endorser blocks.
+
+.. list-table::
+   :widths: 50 10 10 10 10 10
+   :header-rows: 1
+
+   * - Configuration
+     - Passed
+     - Broken
+     - Skipped
+     - Failed
+     - Time
+   * - Dijkstra PV12, default UTxO backend
+     - 2,246
+     - 4
+     - 296
+     - 0
+     - 88 min
+   * - Dijkstra PV12, LSM disk UTxO backend and Genesis consensus mode
+     - 2,246
+     - 4
+     - 296
+     - 0
+     - 99 min
+   * - Dijkstra PV12, Leios enabled
+     - 2,231
+     - 3
+     - 312
+     - 0
+     - 5 h 13 min
+   * - Conway PV11, default UTxO backend
+     - 1,935
+     - 9
+     - 602
+     - 0
+     - 82 min
+   * - Conway PV11, LSM disk UTxO backend and Genesis consensus mode
+     - 1,935
+     - 9
+     - 602
+     - 0
+     - 83 min
+
+These runs used local testnet clusters with three stake pools each. The disk
+runs allowed up to five concurrent tests per cluster; the others allowed eight.
+
+The following expected failures account for all *broken* results:
+
+.. list-table::
+   :widths: 70 10 10 10
+   :header-rows: 1
+
+   * - Issue
+     - Per Conway run
+     - Per Dijkstra run [1]_
+     - Leios run
+   * - `cardano-ledger#4566 <https://github.com/IntersectMBO/cardano-ledger/issues/4566>`__:
+       duplicate certificates are silently stripped
+     - 6
+     - 0
+     - 0
+   * - `cardano-ledger#6390 <https://github.com/IntersectMBO/cardano-ledger/issues/6390>`__:
+       Conway genesis staking leaves ``psVRFKeyHashes`` uninitialized
+     - 1
+     - 0
+     - 0
+   * - `cardano-node#4002 <https://github.com/IntersectMBO/cardano-node/issues/4002>`__:
+       ``PastHorizon`` error in ``query leadership-schedule``
+     - 1
+     - 1
+     - 1
+   * - `cardano-node#4488 <https://github.com/IntersectMBO/cardano-node/issues/4488>`__:
+       Plutus debug output omits the evaluation error
+     - 1
+     - 1
+     - 1
+   * - `ouroboros-consensus#2603 <https://github.com/IntersectMBO/ouroboros-consensus/issues/2603>`__:
+       the node accepts an endorser-block reference cap above the wire limit at startup
+     - 0
+     - 1
+     - 1
+   * - The Leios committee query does not distinguish an expired BLS key from a missing key
+     - 0
+     - 1
+     - 0
+
+.. [1] The Dijkstra column refers to each of the two standard PV12 runs.
+
+
+Linear Leios Results
+--------------------
+
+The full Leios run exercised production, propagation, voting, and certification
+of endorser blocks. It verified that payments and Plutus script spends in
+certified endorser blocks had the expected ledger effects. It also covered
+stake pool BLS voting key rotation, committee membership queries and changes,
+governance updates to committee size and quorum, and recovery after losing
+voting quorum. Storage tests passed for a SQLite-backed Leios database restart
+and for retrieving a previously certified endorser block after resetting a
+node's database.
+
+The three endorser-block packing-cap cases (references, closure, and execution)
+were skipped because the tests could not establish the committee state they
+needed. The check for votes before committee activation was also skipped:
+the test configuration supplied BLS keys in genesis, so the committee was
+active from epoch zero.
+
+
+Staged Upgrade Results
+----------------------
+
+Both upgrade paths started with a four-pool local testnet running 11.2.4 on
+Conway PV11. In the second stage, one pool kept 11.2.4 while the other nodes
+switched to 12.0.1. Tests submitted transactions prepared on the old version
+and verified the live Conway cost models. No cost model update was needed at
+that stage. In the final stage, the last pool upgraded and resynchronized.
+Two pools used Genesis mode with ledger peer snapshots taken on the old and
+new versions, respectively.
+
+* **Conway to Conway:** The network stayed on PV11. The Plutus V3 cost model
+  was updated to include parameters for the batch 7 builtins. The updated
+  costs did not make those builtins available in Conway.
+* **Conway to Dijkstra:** After all nodes upgraded, the hard-fork test checked
+  ratification and enactment of the governance action. The runner verified
+  that PV12 was active before continuing with post-fork setup, which included
+  registering pool BLS keys if needed. The Plutus V3 and V4 cost model update
+  passed, the live parameters were verified, and smoke tests ran in Dijkstra.
+
+The archived Allure results record 1,820 passing cases in each of the first
+two stages of both paths. The final stage recorded 1,822 passing cases on
+Conway and 2,100 on Dijkstra. None of the six stages recorded a failed or
+broken case. The runner executes the hard-fork action before collecting the
+final-stage results, so the action is not counted in those totals.
+
+
+Rollback, Reconnection, and Release Asset Results
+-------------------------------------------------
+
+* **Rollback testing:** The linked Conway and Dijkstra reports each show a
+  passing rollback scenario on a 10-pool cluster. After a temporary network
+  split, the nodes reconnected before the rollback limit and converged on one
+  chain.
+* **Reconnection testing:** Both Dijkstra cases passed. The restarted producer
+  rejoined and resynchronized, and peer metrics returned to their expected
+  values.
+* **Release asset smoke testing:** The
+  `12.0.1 Linux amd64 release tarball <https://github.com/IntersectMBO/cardano-node/releases/download/12.0.1/cardano-node-12.0.1-linux-amd64.tar.gz>`__
+  passed the smoke suite without Nix in Ubuntu 24.04, Debian Bookworm, and
+  Linux Mint containers. The three reports each recorded 1,806 passing cases
+  and no failures or errors.
+* **Byron to Conway hard-fork testing:** A separate local testnet started in
+  Byron and exercised the intervening hard forks through Conway PV11. The
+  Conway-to-Dijkstra upgrade covered the final transition to PV12 separately.
+
+
+Scope and Limits
+----------------
+
+* The public Preview hard fork is the deployment context. The regression and
+  staged upgrade results on this page come from local testnets; the checklist
+  does not record a separate end-to-end run on the public Preview network or a
+  full Mainnet sync.
+* The Leios run checks functional behavior with three local stake pools. It
+  does not measure throughput or quorum behavior at public-network scale.
+* The release asset results cover the Linux amd64 tarball in the three
+  container environments listed above.
