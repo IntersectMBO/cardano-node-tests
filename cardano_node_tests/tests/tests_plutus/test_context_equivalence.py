@@ -313,11 +313,15 @@ class TestContextEquivalence:
         _create_redeemer(
             context_tool_cmd=context_tool_cmd, cluster=cluster, redeemer_file=dummy_file
         )
+        # Only build-raw uses the manual budget. For build, check the evaluated units below.
+        execution_units = (
+            (_MINT_BUDGET.per_time, _MINT_BUDGET.per_space) if build_method == "build-raw" else None
+        )
         mint = clusterlib.Mint(
             txouts=[asset],
             script_file=_MINT_SCRIPT,
             collaterals=collateral_utxos,
-            execution_units=(_MINT_BUDGET.per_time, _MINT_BUDGET.per_space),
+            execution_units=execution_units,
             redeemer_file=dummy_file,
         )
 
